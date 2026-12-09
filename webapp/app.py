@@ -1019,11 +1019,15 @@ class Desk:
         route=engine.release_chain(local,meta,platform,**options)
         reached=route[-1]["version"] if route else current
         if target and not engine.within_limit(limit,reached):
+            download_errors=[]
             try:
-                with job_reports.step(folder,"Загрузка отсутствующих пакетов",method="Каталог 1С:ИТС"):
+                with job_reports.step(folder,"Загрузка отсутствующих пакетов",method="Каталог 1С:ИТС") as step:
                     download_dir=Path(policy["download_dir"]) if policy["download_dir"] else self.root/"downloads"
                     downloaded=releases.download_release(update,policy["its_login"],policy["its_password"],download_dir,
-                        local=local,covered={row["version"] for row in route},maximum=limit)
+                        local=local,covered={row["version"] for row in route},maximum=limit,on_error=download_errors.append)
+                    if download_errors:
+                        step.update(status="warning",output="\n".join(download_errors))
+                        reason="Не удалось получить все пакеты ИТС. Используются доступные файлы обновлений."
             except releases.CATALOG_ERRORS as exc:
                 reason=f"Загрузка из ИТС недоступна. Используются локальные пакеты. {exc}"
             else:

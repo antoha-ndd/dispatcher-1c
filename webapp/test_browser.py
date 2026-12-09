@@ -145,6 +145,7 @@ def verify(root):
             menu_button.click()
             menu.get_by_role("button",name="Настройки",exact=True).click()
             assert dialog.get_by_role("button",name="Изменить карточку",exact=True).is_visible()
+            assert dialog.get_by_role("button",name="Обновить из файла",exact=True).is_visible()
             dialog.get_by_role("button",name="Закрыть").click()
             page.set_viewport_size(dict(width=1280,height=800))
             menu_button.click()
@@ -171,6 +172,13 @@ def verify(root):
                     "source":"Локальный пакет","platform":"8.3.27.2074","requirements":[],"bsp":False}},
             }))
             base_row.get_by_role("button",name="Обновить",exact=True).click()
+            page.locator("#notice").get_by_text("Обновление поставлено в очередь.",exact=False).wait_for()
+            assert submitted==[{"base_id":base,"action":"update_latest","confirm":True}]
+            assert not dialog.is_visible()
+            submitted.clear()
+            selected=page.get_by_role("checkbox",name="Отметить базу «Учебная А»")
+            selected.check()
+            page.get_by_role("button",name="Обновить выбранные",exact=True).click()
             dialog.get_by_text("3.0.121.2 → 3.0.122.1",exact=True).wait_for()
             assert not dialog.locator("form").evaluate("(form) => form.checkValidity()")
             dialog.locator('[name="confirm"]').check()
@@ -180,6 +188,7 @@ def verify(root):
                 {"base_id":base,"action":"plan_update","prepare":True},
                 {"base_id":base,"preview_id":preview_id,"action":"update_latest","confirm":True},
             ]
+            selected.uncheck()
             page.unroute("**/api/jobs")
             assert page.get_by_role("checkbox",name="Отметить базу «Веб-публикация»").is_disabled()
             page.get_by_role("checkbox",name="Отметить базу «Учебная Б»").check()
@@ -326,13 +335,18 @@ def verify(root):
             ]}))
             dialog.get_by_label("Сервер СУБД").fill("db.example")
             dialog.locator('select[name="kind"]').select_option("mssql")
+            certificate=dialog.locator('input[name="trust_server_certificate"]')
+            assert not certificate.is_checked()
+            certificate.check()
             with page.expect_response(lambda r:r.url.endswith("/api/sql-profiles/check")) as checked:
                 dialog.get_by_role("button",name="Проверить подключение",exact=True).click()
-            assert checked.value.request.post_data_json["settings"]["kind"]=="mssql"
+            sent=checked.value.request.post_data_json["settings"]
+            assert sent["kind"]=="mssql" and sent["trust_server_certificate"] is True
             dialog.get_by_text("Сервер отклонил подключение.",exact=True).wait_for()
             assert dialog.get_by_label("Название").input_value()==""
             dialog.get_by_label("Название").fill("Тестовый PostgreSQL")
             dialog.locator('select[name="kind"]').select_option("postgres")
+            assert not certificate.is_visible()
             with page.expect_response(lambda r:r.url.endswith("/api/sql-profiles")) as response:
                 dialog.get_by_role("button",name="Сохранить",exact=True).click()
             assert response.value.ok

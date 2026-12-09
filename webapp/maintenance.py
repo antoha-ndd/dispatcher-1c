@@ -94,19 +94,17 @@ def check_database(base,platform,folder,mode,step):
 def sqlcmd(base,query):
     if base["kind"]!="server" or base["sql_kind"]!="mssql" or not base["sql_host"] or base["sql_host"].startswith("-"):
         raise ValueError("Для MAXDOP заполните параметры MS SQL Server в карточке базы.")
-    from native_backups import utility
-    arguments=[utility("sqlcmd"),"-b","-x","-h","-1","-W","-S",base["sql_host"]]
+    from native_backups import connection_options, sqlcmd_text, utility
     env=os.environ.copy()
-    if base["sql_user"]:
-        arguments.extend(["-U",base["sql_user"]])
-        secret=engine.protect(base["sql_secret"] or b"",decrypt=True).decode()
-        env["SQLCMDPASSWORD"]=secret
-    else:
-        arguments.append("-E")
+    secret=engine.protect(base["sql_secret"] or b"",decrypt=True).decode() if base["sql_user"] else ""
+    arguments=[utility("sqlcmd"),"-b","-x","-h","-1","-W",*connection_options(base,env,secret)]
     result=subprocess.run([*arguments,"-Q","SET NOCOUNT ON; "+query],env=env,capture_output=True,timeout=45,
                           creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
-        raise ValueError("SQL Server отклонил запрос конфигурации MAXDOP.")
+        details=sqlcmd_text(result.stderr)
+        if secret:
+            details=details.replace(secret,"••••")
+        raise ValueError("SQL Server отклонил запрос конфигурации MAXDOP. "+details.strip()[-1400:])
     return result.stdout.decode("ascii",errors="replace")
 
 

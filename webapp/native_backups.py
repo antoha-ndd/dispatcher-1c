@@ -1,3 +1,4 @@
+import ctypes
 import os
 from pathlib import Path
 import re
@@ -38,6 +39,16 @@ def utility(name):
     return executable
 
 
+def sqlcmd_text(data):
+    if data.startswith((b"\xff\xfe",b"\xfe\xff")):
+        return data.decode("utf-16",errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        codepage=ctypes.windll.kernel32.GetOEMCP()
+        return data.decode(f"cp{codepage}",errors="replace")
+
+
 def run(args, env=None, *, timeout=None, password=""):
     try:
         process = subprocess.run(
@@ -47,11 +58,13 @@ def run(args, env=None, *, timeout=None, password=""):
     except subprocess.TimeoutExpired:
         raise ValueError(f"{Path(args[0]).stem}: истекло время ожидания подключения.") from None
     if process.returncode:
-        message = process.stderr.decode("utf-8", errors="replace")
+        command = Path(args[0]).stem
+        message = (sqlcmd_text(process.stderr) if command.casefold()=="sqlcmd"
+                   else process.stderr.decode("utf-8",errors="replace"))
         if password:
             message = message.replace(password,"••••")
         message = message[-1400:].strip()
-        raise ValueError(f"{Path(args[0]).stem}: код {process.returncode}. {message}")
+        raise ValueError(f"{command}: код {process.returncode}. {message}")
 
 
 def postgres_address(value):
@@ -91,6 +104,8 @@ def connection_options(base, env, password):
             env["PGPASSWORD"]=password
         return args
     args=["-S",base["sql_host"]]
+    if base.get("sql_trust_server_certificate"):
+        args.append("-C")
     if base["sql_user"]:
         env["SQLCMDPASSWORD"]=password
         args.extend(["-U",base["sql_user"]])
@@ -160,7 +175,7 @@ def database_backup(base, folder):
         f"RESTORE VERIFYONLY FROM DISK=N'{escaped_path}' WITH CHECKSUM;"
     )
     cmd = [utility("sqlcmd"),"-b","-x","-r","1",*options]
-    run([*cmd, "-Q", query], env)
+    run([*cmd, "-Q", query], env, password=password)
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         copy = Path(temp) / "database.bak"
         shutil.copyfile(shared, copy)

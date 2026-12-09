@@ -212,6 +212,29 @@ class DispatcherTests(unittest.TestCase):
         self.assertIn("Используются локальные пакеты",job["message"])
         self.assertEqual(route,[package])
 
+    def test_latest_keeps_verified_downloads_when_a_file_is_unavailable(self):
+        first=self.release("1.0.1.0","1.0.0.0")
+        second=self.release("1.0.2.0","1.0.1.0",register=False)
+        last=self.release("1.0.4.0","1.0.3.0",register=False)
+        update=dict(configurationVersion="1.0.4.0",programVersionUin="target",upgradeSequence=["step"])
+        items=[dict(templatePath=f"1c/demo/1_0_{n}_0",updateFileName="1cv8.cfu") for n in (2,3,4)]
+        self.desk.post("/api/update/policy",dict(scope="global",values=dict(its_login="test",its_password="test")))
+        with patch("releases.latest",return_value=update), \
+             patch("releases.request",return_value=dict(configurationUpdateDataList=items)), \
+             patch("releases.fetch_package",side_effect=[second,ValueError("HTTP 404"),last]) as fetch:
+            job,route=self.execute_latest()
+        self.assertEqual([call.args[0] for call in fetch.call_args_list],items)
+        self.assertEqual(job["status"],"warning")
+        self.assertIn("1.0.4.0",job["message"])
+        self.assertEqual(route,[first,second])
+        with self.desk.db() as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT path FROM packages WHERE origin='download'")},
+                             {second["path"],last["path"]})
+        with patch("releases.latest",side_effect=TimeoutError("timeout")):
+            offline_job,offline_route=self.execute_latest()
+        self.assertEqual(offline_job["status"],"success")
+        self.assertEqual(offline_route,[first,second])
+
     def test_latest_reports_unreached_target_after_download_failure(self):
         package=self.release("1.0.1.0","1.0.0.0")
         with patch("releases.latest",return_value=dict(configurationVersion="1.0.2.0")), \

@@ -9,6 +9,8 @@ def prepare(db):
     db.execute("""CREATE TABLE IF NOT EXISTS sql_profiles(
         id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
         host TEXT NOT NULL, username TEXT NOT NULL, secret BLOB NOT NULL, share TEXT NOT NULL)""")
+    if "trust_server_certificate" not in {row[1] for row in db.execute("PRAGMA table_info(sql_profiles)")}:
+        db.execute("ALTER TABLE sql_profiles ADD COLUMN trust_server_certificate INTEGER NOT NULL DEFAULT 0")
     columns = {row[1] for row in db.execute("PRAGMA table_info(bases)")}
     for name in ("sql_profile_id", "backup_method"):
         if name not in columns:
@@ -20,10 +22,11 @@ def prepare(db):
     for row in previous:
         values = (row["sql_kind"],row["sql_host"],row["sql_user"],row["sql_secret"] or b"",row["sql_share"])
         match = db.execute("""SELECT id FROM sql_profiles
-            WHERE kind=? AND host=? AND username=? AND secret=? AND share=?""", values).fetchone()
+            WHERE kind=? AND host=? AND username=? AND secret=? AND share=? AND trust_server_certificate=0""", values).fetchone()
         profile_id = match["id"] if match else uuid.uuid4().hex
         if not match:
-            db.execute("INSERT INTO sql_profiles VALUES(?,?,?,?,?,?,?)", (profile_id,row["name"],*values))
+            db.execute("INSERT INTO sql_profiles(id,name,kind,host,username,secret,share) VALUES(?,?,?,?,?,?,?)",
+                       (profile_id,row["name"],*values))
         db.execute("""UPDATE bases SET sql_profile_id=?,sql_kind='',sql_host='',sql_user='',sql_secret=NULL,sql_share=''
             WHERE id=?""", (profile_id,row["id"]))
 
@@ -33,7 +36,8 @@ def defaults(db):
 
 
 def listed(db):
-    return [dict(row) for row in db.execute("""SELECT id,name,kind,host,username,share,length(secret)>0 has_password
+    return [dict(row) for row in db.execute("""SELECT id,name,kind,host,username,share,trust_server_certificate,
+        length(secret)>0 has_password
         FROM sql_profiles ORDER BY name COLLATE NOCASE,id""")]
 
 
@@ -71,7 +75,8 @@ def apply(base, profile):
     if profile is None:
         return base
     return dict(base,sql_kind=profile["kind"],sql_host=profile["host"],sql_user=profile["username"],
-                sql_secret=profile["secret"],sql_share=profile["share"])
+                sql_secret=profile["secret"],sql_share=profile["share"],
+                sql_trust_server_certificate=profile["trust_server_certificate"])
 
 
 def field(data,name,limit):
@@ -88,6 +93,10 @@ def connection_settings(data,old=None):
         raise ValueError("Укажите тип и адрес СУБД.")
     if kind=="postgres":
         postgres_address(host)
+    saved_trust=bool(old and host==old["host"] and old["kind"]=="mssql" and old["trust_server_certificate"])
+    trust=data.get("trust_server_certificate",saved_trust)
+    if type(trust) is not bool:
+        raise ValueError("Укажите признак доверия сертификату SQL Server.")
     password = data.get("password","")
     if not isinstance(password,str) or len(password)>512 or "\0" in password or (password and not user):
         raise ValueError("Проверьте имя пользователя и пароль СУБД.")
@@ -96,7 +105,8 @@ def connection_settings(data,old=None):
         secret = engine.protect(password.encode())
     elif old and (host,kind,user)==(old["host"],old["kind"],old["username"]) and not data.get("clear_password"):
         secret = old["secret"]
-    return dict(kind=kind,host=host,username=user,secret=secret,share="")
+    return dict(kind=kind,host=host,username=user,secret=secret,share="",
+                trust_server_certificate=int(kind=="mssql" and trust))
 
 
 def save(db, data, old=None):
@@ -108,7 +118,9 @@ def save(db, data, old=None):
     if profile["kind"]=="mssql" and (not share.startswith("\\\\") or share.startswith(("\\\\?\\","\\\\.\\"))):
         raise ValueError("Укажите общую UNC-папку для резервных копий SQL Server.")
     profile_id = old["id"] if old else uuid.uuid4().hex
-    db.execute("""INSERT INTO sql_profiles VALUES(:id,:name,:kind,:host,:username,:secret,:share) ON CONFLICT(id) DO UPDATE SET
+    db.execute("""INSERT INTO sql_profiles(id,name,kind,host,username,secret,share,trust_server_certificate)
+        VALUES(:id,:name,:kind,:host,:username,:secret,:share,:trust_server_certificate) ON CONFLICT(id) DO UPDATE SET
         name=excluded.name,kind=excluded.kind,host=excluded.host,username=excluded.username,
-        secret=excluded.secret,share=excluded.share""",dict(profile,id=profile_id,name=name,share=share))
+        secret=excluded.secret,share=excluded.share,trust_server_certificate=excluded.trust_server_certificate""",
+        dict(profile,id=profile_id,name=name,share=share))
     return profile_id

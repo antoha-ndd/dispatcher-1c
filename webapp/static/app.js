@@ -304,7 +304,7 @@ function registryBaseRow(b,index,length,ordering) {
         esc(b.config_version || "—"),
         '<div class="rowtools">' +
         (ordering ? registryMoveButtons("base",b,index,length) :
-        (supportsBatch(b) ? btn("Обновить", "prepare-update", "refresh", "", b.id) : "") +
+        (supportsBatch(b) ? btn("Обновить", "update-base", "refresh", "", b.id) : "") +
         (b.kind!=="web" ? iconBtn("Архивировать", "backup-base", "download", b.id) : "")) +
         baseActions(b) + "</div>",
       ]}
@@ -641,6 +641,9 @@ function sqlProfileForm(profile=null) {
     '"></label><label>Пароль<input name="password" type="password" maxlength="512" autocomplete="new-password"'+
     (profile?.has_password ? ' placeholder="Оставить прежний"' : "")+'></label></div>'+
     (profile?.has_password ? '<label class="risk-check neutral"><input type="checkbox" name="clear_password"><span>Удалить сохранённый пароль</span></label>' : "")+
+    '<label id="sql-profile-trust" class="risk-check neutral"><input type="checkbox" name="trust_server_certificate"'+
+    (profile?.trust_server_certificate ? " checked" : "")+'><span>Доверять сертификату SQL Server'+
+    '<small>Отключает проверку подлинности сертификата для этого подключения.</small></span></label>'+
     '<label id="sql-profile-share">Общая папка для резервной копии'+pathControl('<input name="share" value="'+esc(profile?.share)+
       '" placeholder="\\\\fileserver\\backup">')+'<small>UNC-путь, доступный SQL Server и диспетчеру.</small></label>'+
     connectionFormActions()+'</form>')
@@ -649,8 +652,10 @@ function sqlProfileForm(profile=null) {
 function updateSqlProfileFields(form) {
   const show=form.elements.kind.value==="mssql"
   $("#sql-profile-share").hidden=!show
+  $("#sql-profile-trust").hidden=!show
   form.elements.share.required=show
   form.elements.share.disabled=!show
+  form.elements.trust_server_certificate.disabled=!show
 }
 function connectionFormActions() {
   return '<div class="form" data-connection-result role="status" hidden></div>'+
@@ -663,7 +668,10 @@ function readConnectionFields(name,body) {
     body.agent_port=Number(body.agent_port)
     body.ras_port=body.ras_port ? Number(body.ras_port) : null
     if (body.clear_password) body.cluster_password=""
-  } else if (body.clear_password) body.password=""
+  } else {
+    body.trust_server_certificate=Boolean(body.trust_server_certificate)
+    if (body.clear_password) body.password=""
+  }
   return body
 }
 async function checkFormConnection(button) {
@@ -1147,7 +1155,8 @@ function baseTools(baseId) {
     ["apply_patch","Установить исправление EF"],["revoke_patch","Снять исправление EF"],
   ] : []
   openModal(base.name,'<div class="form"><p class="path">'+esc(base.connection)+'</p><div class="actions">'+
-    btn("Изменить карточку","edit-base","edit","",baseId)+'</div>'+
+    btn("Изменить карточку","edit-base","edit","",baseId)+
+    (supportsBatch(base) ? btn("Обновить из файла","manual-update","folder","",baseId) : "")+'</div>'+
     (tools.length ? '<details><summary>Обслуживание и диагностика</summary><div class="actions">'+tools.map(([action,label])=>
       '<button class="btn" type="button" data-cmd="base-operation" data-id="'+esc(baseId)+'" data-action="'+action+'">'+esc(label)+'</button>').join("")+
       '</div></details>' : "")+'</div>')
@@ -1591,16 +1600,19 @@ document.addEventListener("click", async (ev) => {
       if (b.dataset.action==="apply_patch") manualUpdateForm(id,"apply_patch")
       else operationForm(id,b.dataset.action)
       break
+    case "update-base":
     case "backup-base": {
       const base = idOf(state.bases,id)
       if (!base || pending) break
-      const action = base.kind==="legacy" ? "legacy_zip" : "backup"
+      const updating = b.dataset.cmd==="update-base"
+      const operation = {base_id:id,action:base.kind==="legacy" ? "legacy_zip" : "backup"}
+      if (updating) Object.assign(operation,{action:"update_latest",confirm:true})
       pending=true
       b.disabled=true
       try {
-        const result=await api("/api/jobs",{base_id:id,action})
+        const result=await api("/api/jobs",operation)
         await refresh(true)
-        showNotice("Операция поставлена в очередь.",false,result.id)
+        showNotice(updating ? "Обновление поставлено в очередь." : "Операция поставлена в очередь.",false,result.id)
       } catch (error) {
         showNotice(error.message,true)
       } finally {
@@ -1609,9 +1621,6 @@ document.addEventListener("click", async (ev) => {
       }
       break
     }
-    case "prepare-update":
-      await prepareUpdates([id])
-      break
     case "batch-update":
       await prepareUpdates(state.bases.filter(base=>selectedBaseIds.has(base.id)).map(base=>base.id))
       break
@@ -1714,6 +1723,8 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("input", (ev) => {
   const connectionResult=ev.target.form && $("[data-connection-result]",ev.target.form)
   if (connectionResult) connectionResult.hidden=true
+  if (ev.target.name==="host" && ev.target.form?.elements.trust_server_certificate)
+    ev.target.form.elements.trust_server_certificate.checked=false
   if (ev.target.id === "base-search") {
     searchText = ev.target.value
     $("#base-rows").innerHTML = baseRows()

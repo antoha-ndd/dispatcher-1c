@@ -192,7 +192,7 @@ def download(data, root):
     return download_release(latest(data),login,password,root)
 
 
-def download_release(update, login, password, root, *, local=(), covered=(), maximum=""):
+def download_release(update, login, password, root, *, local=(), covered=(), maximum="", on_error=None):
     require_login(login,password)
     if not update.get("programVersionUin") or not update.get("upgradeSequence"):
         raise ValueError("Сервис не предложил последовательность загрузки.")
@@ -218,8 +218,20 @@ def download_release(update, login, password, root, *, local=(), covered=(), max
     root.mkdir(parents=True,exist_ok=True)
     session=root/uuid.uuid4().hex
     session.mkdir()
+    downloaded=[]
     try:
-        return [fetch_package(item,login,password,session/str(n)) for n,item in enumerate(missing,1)]
+        for n,item in enumerate(missing,1):
+            folder=session/str(n)
+            try:
+                downloaded.append(fetch_package(item,login,password,folder))
+            except CATALOG_ERRORS as exc:
+                if on_error is None:
+                    raise
+                shutil.rmtree(folder,ignore_errors=True)
+                on_error(str(exc))
+        if not downloaded:
+            session.rmdir()
+        return downloaded
     except Exception:
         # This randomly named directory contains only this request's staged downloads.
         shutil.rmtree(session)

@@ -49,13 +49,14 @@ class NativeBackups(unittest.TestCase):
     def test_sql_verification_and_failed_transfer(self):
         share = self.root / "staging"
         share.mkdir()
-        sql = server_base("mssql", sql_database="bracket]test")
+        sql = server_base("mssql", sql_database="bracket]test", sql_trust_server_certificate=True)
         data = b"mock SQL server archive"
-        def sqlcmd(args, env=None):
+        def sqlcmd(args, env=None, **options):
             self.assertIn("BACKUP DATABASE [bracket]]test]", args[-1])
             self.assertIn("WITH COPY_ONLY,CHECKSUM", args[-1])
             self.assertIn("RESTORE VERIFYONLY", args[-1])
             self.assertIn("-E", args)
+            self.assertIn("-C", args)
             (share / "dispatcher-job.bak").write_bytes(data)
         with patch("native_backups.utility", return_value="sqlcmd.exe"), \
              patch("native_backups.sql_share_directory", return_value=share), \
@@ -134,6 +135,7 @@ class NativeBackups(unittest.TestCase):
             args,env=run.call_args.args
             self.assertIn(query,args)
             self.assertIn("fixture",args)
+            self.assertNotIn("-C",args)
             self.assertNotIn("test-profile-password",args)
             self.assertEqual(env[variable],"test-profile-password")
             self.assertEqual(run.call_args.kwargs["timeout"],18)
@@ -142,6 +144,30 @@ class NativeBackups(unittest.TestCase):
         self.assertTrue(result["checks"][0]["ok"])
         self.assertEqual(verify.call_args.args[0]["sql_host"],"draft")
         self.assertEqual(len(desk.state()["sql_profiles"]),2)
+
+    def test_sqlcmd_decodes_oem_errors_and_uses_opt_in_certificate_trust(self):
+        desk=Desk(self.root/"desk")
+        data=dict(name="SQL",kind="mssql",host="secondary",share=r"\\files\backups")
+        profile=desk.post("/api/sql-profiles",data)["id"]
+        with desk.db() as db:
+            db.execute("ALTER TABLE sql_profiles DROP COLUMN trust_server_certificate")
+        desk=Desk(desk.root)
+        self.assertFalse(desk.state()["sql_profiles"][0]["trust_server_certificate"])
+
+        statement="Поставщик SSL: Цепочка сертификатов выпущена центром сертификации, которому нет доверия."
+        process=subprocess.CompletedProcess([],1,stderr=statement.encode("cp866"))
+        with (patch("native_backups.utility",return_value="sqlcmd.exe"),
+              patch("native_backups.ctypes.windll.kernel32.GetOEMCP",return_value=866),
+              patch("native_backups.subprocess.run",return_value=process) as run):
+            check=desk.post("/api/sql-profiles/check",dict(id=profile))["checks"][0]
+            self.assertFalse(check["ok"])
+            self.assertIn(statement,check["message"])
+            self.assertNotIn("-C",run.call_args.args[0])
+
+            desk.post("/api/sql-profiles/edit",dict(data,id=profile,trust_server_certificate=True))
+            desk.post("/api/sql-profiles/check",dict(id=profile))
+            self.assertIn("-C",run.call_args.args[0])
+            self.assertTrue(desk.state()["sql_profiles"][0]["trust_server_certificate"])
 
     def test_vss_archive_and_failed_copy_cleanup(self):
         base = dict(kind="file", connection=str(self.root))

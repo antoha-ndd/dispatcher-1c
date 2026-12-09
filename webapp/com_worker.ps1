@@ -2,12 +2,19 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $script:failure = 'unavailable'
+$script:clusterStage = ''
 
 function Property($object, [string]$name) {
     ,($object.GetType().InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $object, @()))
 }
 
 function Method($object, [string]$name, [object[]]$arguments = @()) {
+    # COM needs the underlying object, not PowerShell's PSObject wrapper.
+    for ($i = 0; $i -lt $arguments.Length; $i++) {
+        if ($null -ne $arguments[$i]) {
+            $arguments[$i] = $arguments[$i].PSObject.BaseObject
+        }
+    }
     ,($object.GetType().InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $object, $arguments))
 }
 
@@ -277,17 +284,22 @@ function Cluster-State($info) {
 }
 
 function Run-Cluster($connector) {
+    $script:clusterStage = 'Подключение к агенту (ConnectAgent)'
     $agent = Method $connector 'ConnectAgent' @([string]$request.endpoint)
+    $script:clusterStage = 'Чтение списка кластеров (GetClusters)'
     $clusters = @((Method $agent 'GetClusters') | Where-Object { [int](Property $_ 'MainPort') -eq $request.cluster_port })
     if ($clusters.Count -ne 1) { throw 'Агент COM должен найти ровно один кластер на указанном порту.' }
     $cluster = $clusters[0]
+    $script:clusterStage = 'Аутентификация в кластере (Authenticate)'
     [void](Method $agent 'Authenticate' @($cluster, [string]$request.agent_user, [string]$request.agent_password))
+    $script:clusterStage = 'Чтение списка информационных баз (GetInfoBases)'
     if ($request.operation -eq 'cluster_connection') {
         [void](Method $agent 'GetInfoBases' @($cluster))
         return $true
     }
     $short = @((Method $agent 'GetInfoBases' @($cluster)) | Where-Object { (Property $_ 'Name') -eq $request.database })
     if ($short.Count -ne 1) { throw 'Кластер COM должен найти ровно одну базу по её имени.' }
+    $script:clusterStage = ''
     if ($request.operation -eq 'cluster_sessions' -or $request.operation -eq 'cluster_terminate') {
         $sessions = @((Method $agent 'GetInfoBaseSessions' @($cluster, $short[0])) | Where-Object { $_ -ne $null })
         if ($request.operation -eq 'cluster_sessions') {
@@ -437,6 +449,8 @@ public static class DispatcherConnector {
     else { $value = Run-Infobase $connector }
     $result = @{ status = 'ok'; value = $value }
 } catch {
-    $result = @{ status = $script:failure; error = Exception-Message $_ }
+    $message = Exception-Message $_
+    if ($script:clusterStage) { $message = "$($script:clusterStage). $message" }
+    $result = @{ status = $script:failure; error = $message }
 }
 [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 8))
