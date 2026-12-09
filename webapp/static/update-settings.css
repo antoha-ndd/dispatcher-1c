@@ -1,0 +1,65 @@
+.update-settings {
+  display: grid;
+  min-width: 0;
+  gap: .55rem;
+  color: var(--ink, #172e31);
+}
+.update-settings [hidden] {display: none !important}
+.update-settings .up-note,.update-settings .up-help {
+  margin: 0;
+  line-height: 1.45;
+  color: var(--muted, #52686a);
+  font-size: .88rem;
+  font-weight: 400;
+}
+.update-settings .up-search,.update-settings .up-label {
+  display: block;
+  font-weight: 600;
+  font-size: .93rem;
+}
+.update-settings .up-control {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: .48rem .6rem;
+  font: inherit;
+  color: var(--ink, #172e31);
+  border: 1px solid #bacac3;
+  border-radius: 6px;
+  background: #fff;
+}
+.update-settings .up-control:disabled {background: #f0f3f1}
+.update-settings textarea.up-control {resize: vertical}
+.update-settings .up-search-input {margin-bottom: .35rem}
+.update-settings .up-tabs {margin-bottom: 0}
+.update-settings .up-field {
+  display: grid;
+  min-width: 0;
+  gap: .35rem;
+  padding: .73rem 0;
+}
+.update-settings .up-field + .up-field {border-top: 1px solid #e4eae6}
+.update-settings label.up-clear {
+  display: flex;
+  align-items: flex-start;
+  gap: .45rem;
+  font-weight: 400;
+  font-size: .88rem;
+}
+.update-settings .up-clear input[type="checkbox"] {
+  width: 1rem;
+  min-height: 0;
+  height: 1rem;
+  margin: .14rem 0 0;
+  accent-color: var(--green, #00695d);
+  flex: none;
+}
+.update-settings :is(.up-control, [role="tab"], input[type="checkbox"]):focus-visible {
+  outline: 3px solid #309c83;
+  outline-offset: 2px;
+}
+@media (max-width: 620px) {
+  .update-settings .up-control {font-size: 1rem}
+}

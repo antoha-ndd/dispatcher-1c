@@ -1,0 +1,287 @@
+"""Explicit Windows acceptance run: python -B test_platform_e2e.py [--keep].
+
+Creates its own supplier configuration, release, extension and customer database.
+No existing infobase, release account or Dispatcher profile is used.
+"""
+import argparse
+from pathlib import Path
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+from unittest.mock import patch
+from xml.dom import minidom
+from xml.etree import ElementTree as ET
+
+from app import Desk
+import engine
+import releases
+
+
+PRODUCT = "DispatcherAcceptance"
+SUPPLIER = "DispatcherTest"
+EXTENSION = "EF_DispatcherTest"
+FIRST = "1.0.0.1"
+SECOND = "1.0.0.2"
+THIRD = "1.0.0.3"
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def create_database(root, name, platform):
+    path = root / name
+    path.mkdir()
+    log = root / (name + "-create.log")
+    result = root / (name + "-create.result")
+    run = subprocess.run(
+        [platform, "CREATEINFOBASE", "File=.;", "/DisableStartupDialogs",
+         "/DisableStartupMessages", "/Out", str(log), "/DumpResult", str(result)],
+        cwd=path, stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+        timeout=120)
+    check(run.returncode == 0 and result.is_file() and engine.read_text(result).strip() == "0",
+          engine.read_text(log) if log.is_file() else f"CREATEINFOBASE {run.returncode}")
+    check((path / "1Cv8.1CD").is_file(), "1C did not create its database")
+    return dict(name=name, kind="file", connection=str(path), platform=platform, user="", secret=b"")
+
+
+def fixture_version(source, version):
+    xml = source / "Configuration.xml"
+    doc = minidom.parse(str(xml))
+    properties = doc.getElementsByTagName("Properties")[0]
+    for key, value in (("Name", PRODUCT), ("Vendor", SUPPLIER), ("Version", version)):
+        node = properties.getElementsByTagName(key)[0]
+        for child in list(node.childNodes):
+            node.removeChild(child)
+        node.appendChild(doc.createTextNode(value))
+    xml.write_bytes(doc.toxml(encoding="UTF-8"))
+
+
+def add_client_probe(source, marker):
+    """Observe the supplied /C argument and the DB version from an actual client."""
+    ext = source / "Ext"
+    ext.mkdir()
+    bsl_path = str(marker).replace('"', '""')
+    (ext / "ManagedApplicationModule.bsl").write_text(f'''
+Процедура ПриНачалеРаботыСистемы()
+    Текст = Новый ЗаписьТекста("{bsl_path}", КодировкаТекста.UTF8);
+    Текст.ЗаписатьСтроку(Метаданные.Версия);
+    Текст.ЗаписатьСтроку(ПараметрЗапуска);
+    Текст.Закрыть();
+    ЗавершитьРаботуСистемы(Ложь);
+КонецПроцедуры
+''', encoding="utf-8-sig")
+
+
+def make_extension(clean_xml, dest):
+    """Generate an independent patch with fresh object IDs and no borrowed objects."""
+    doc = minidom.parse(str(clean_xml))
+    cfg = doc.getElementsByTagName("Configuration")[0]
+    cfg.setAttribute("uuid", str(uuid.uuid4()))
+    for node in cfg.getElementsByTagName("xr:ObjectId"):
+        node.firstChild.data = str(uuid.uuid4())
+    props = cfg.getElementsByTagName("Properties")[0]
+    mode = props.getElementsByTagName("ConfigurationExtensionCompatibilityMode")[0].firstChild.data
+    for node in (props, cfg.getElementsByTagName("ChildObjects")[0]):
+        for child in list(node.childNodes):
+            node.removeChild(child)
+    fields = (("ObjectBelonging", "Adopted"), ("Name", EXTENSION),
+              ("ConfigurationExtensionPurpose", "Patch"),
+              ("KeepMappingToExtendedConfigurationObjectsByIDs", "true"),
+              ("NamePrefix", "EFTest_"), ("ConfigurationExtensionCompatibilityMode", mode),
+              ("ScriptVariant", "Russian"), ("Vendor", SUPPLIER), ("Version", "1.0.0.1"))
+    for name, value in fields:
+        node = doc.createElement(name)
+        node.appendChild(doc.createTextNode(value))
+        props.appendChild(node)
+    dest.mkdir()
+    (dest / "Configuration.xml").write_bytes(doc.toxml(encoding="UTF-8"))
+
+
+def run(root, platform):
+    supplier = create_database(root, "supplier", platform)
+    customer = create_database(root, "customer", platform)
+    catalog = root / "catalog"
+    catalog.mkdir()
+    source = root / "configuration"
+    source.mkdir()
+
+    def build(args, label):
+        print("1C:", label, flush=True)
+        return engine.designer(supplier, platform, args, root, label)
+
+    build(["/DumpConfigToFiles", source], "empty")
+    original = ET.parse(source / "Configuration.xml")
+    children = original.find(".//{*}ChildObjects")
+    check(children is not None and all(x.tag.endswith("}Language") for x in children)
+          and not list(source.rglob("*.bsl")), "Fresh infobase contains application objects or code")
+    baseline = root / "baseline.cf"
+    extension_source = root / "extension"
+    make_extension(source / "Configuration.xml", extension_source)
+    client_marker = root / "client-observed.txt"
+    previous_version = ""
+    previous_cf = None
+    for version in (FIRST, SECOND, THIRD):
+        if version == SECOND:
+            add_client_probe(source, client_marker)
+        fixture_version(source, version)
+        build(["/LoadConfigFromFiles", source, "/UpdateDBCfg"], f"build-{version}")
+        distribution = baseline if version == FIRST else root / (version + ".cf")
+        args = ["/CreateDistributionFiles", "-cffile", distribution]
+        if previous_cf is not None:
+            release = catalog / version
+            release.mkdir()
+            args += ["-cfufile", release / "update.cfu", "-f", previous_cf]
+            (release / "1cv8.mft").write_text(f"Name={PRODUCT}\nVendor={SUPPLIER}\nVersion={version}\n")
+            (release / "UpdInfo.txt").write_text(f"Version={version}\nFromVersions={previous_version}\n")
+        build(args, f"supplier-{version}")
+        previous_version, previous_cf = version, distribution
+    engine.designer(customer, platform, ["/LoadCfg", baseline, "/UpdateDBCfg"], root, "install-v1")
+
+    # Redirect the initial catalog scan, keeping the real user template tree out of this run.
+    with patch("engine.template_root", return_value=str(catalog)):
+        desk = Desk(root / "dispatcher")
+    base_id = desk.post("/api/bases", dict(customer, run_bsp=True, after_update_backup=True))["id"]
+
+    def job(action, card=base_id, **options):
+        ident = desk.post("/api/jobs", dict(base_id=card, action=action, **options))["id"]
+        check(desk.tick(), "No operation was admitted")
+        detail = desk.detail(ident)
+        print(action, detail["job"]["status"], detail["job"]["message"], flush=True)
+        check(detail["job"]["status"] == "success", detail["log"])
+        return detail
+
+    def current(expected, stage):
+        meta = engine.configuration(customer, platform, root, stage)
+        check(meta == dict(Name=PRODUCT, Vendor=SUPPLIER, Version=expected), str(meta))
+
+    def listed(expected, card=base_id):
+        base = next(row for row in desk.state()["bases"] if row["id"] == card)
+        check((base["config_name"],base["config_version"]) == (PRODUCT,expected),
+              f"Registry configuration: {base['config_name']} {base['config_version']}, expected {PRODUCT} {expected}")
+
+    current(FIRST, "before")
+    backup = job("backup")
+    listed(FIRST)
+    check(any(stage["method"] == "Конфигуратор" and stage["platform_result"] == "0" for stage in backup["steps"]),
+          "The backup report is missing the confirmed Configurator result")
+    initial_dt = next(a["id"] for a in backup["artifacts"] if a["name"] == "backup.dt")
+    check(SECOND in job("find")["job"]["message"], "Fixture CFU was not offered")
+    # Bound client startup for unattended test runs. All 1C processes remain real.
+    actual_run = subprocess.run
+    def bounded_run(*args, **kwargs):
+        kwargs.setdefault("timeout", 120)
+        ui = subprocess.STARTUPINFO()
+        ui.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        ui.wShowWindow = subprocess.SW_HIDE
+        kwargs.setdefault("startupinfo", ui)
+        return actual_run(*args, **kwargs)
+
+    with patch.object(subprocess, "run", bounded_run):
+        applied = job("auto_update", confirm=True)
+    check(any(a["name"] == "before-change.dt" for a in applied["artifacts"]),
+          "Pre-update backup missing")
+    after_dt = next(a["id"] for a in applied["artifacts"] if a["name"] == "after-update.dt")
+    expected_args = "ЗапуститьОбновлениеИнформационнойБазы;ВыполнитьОбновлениеИЗавершитьРаботу"
+    check(client_marker.is_file() and engine.read_text(client_marker).splitlines() ==
+          [SECOND, expected_args], "1C did not observe the released DB version and /C argument")
+    current(SECOND, "after-update")
+    listed(SECOND)
+    job("restore", artifact_id=initial_dt, confirm=True)
+    current(FIRST, "after-restore")
+    listed(FIRST)
+
+    recovery_parent = root / "recovery location"
+    recovery_parent.mkdir()
+    recovered = dict(customer, name="disaster recovery", connection=str(recovery_parent / "new-base"))
+    external_dt = root / "external.dt"
+    with desk.db() as db:
+        backup_path = db.execute("SELECT path FROM artifacts WHERE id=?", (after_dt,)).fetchone()[0]
+    shutil.copyfile(backup_path, external_dt)
+    recorded = desk.post("/api/backups/import", {"path": str(external_dt), "base_id": base_id})
+    external_dt.unlink()
+    restore_id=desk.post("/api/backups/restore-new",dict(base_id=base_id,artifact_id=recorded["id"],
+                         name=recovered["name"],connection=recovered["connection"],confirm=True))["id"]
+    check(desk.tick(),"Restore to a new base was not admitted")
+    restored=desk.detail(restore_id)
+    check(restored["job"]["status"]=="success",restored["log"])
+    recovery_meta = engine.configuration(recovered, platform, root, "after-disaster-recovery")
+    check(recovery_meta == dict(Name=PRODUCT, Vendor=SUPPLIER, Version=SECOND), str(recovery_meta))
+
+    ef = catalog / (EXTENSION + ".cfe")
+    build(["/LoadConfigFromFiles", extension_source, "-Extension", EXTENSION], "build-extension")
+    build(["/DumpCfg", ef, "-Extension", EXTENSION], "export-extension")
+    desk.post("/api/packages", {"path": str(ef)})
+    package = next(p for p in desk.state()["packages"] if p["path"] == str(ef))
+    for action, expected in (("apply_patch", True), ("revoke_patch", False)):
+        selected = {"package_id": package["id"]} if expected else {"extension": EXTENSION}
+        job(action, **selected, confirm=True)
+        listing = engine.designer(customer, platform, ["/DumpDBCfgList", "-AllExtensions"],
+                                  root, action + "-inventory")
+        present = re.search(r"(?<!\w)" + re.escape(EXTENSION) + r"(?!\w)", listing) is not None
+        check(present == expected, f"{action}: extension inventory {listing!r}")
+
+    with patch.object(subprocess, "run", bounded_run), patch("releases.latest",side_effect=TimeoutError("ИТС недоступен")):
+        preview=job("plan_update",prepare=True)
+        check(preview["facts"]["update_preview"]["route"]==[SECOND,THIRD],preview["log"])
+    current(FIRST,"after-preview")
+    with patch.object(subprocess,"run",bounded_run), patch("releases.latest",side_effect=AssertionError("Approval recomputed its route")):
+        chain=job("update_latest",confirm=True,preview_id=preview["job"]["id"])
+    check("Используются локальные пакеты" in chain["job"]["message"],chain["log"])
+    current(THIRD, "after-chain")
+    listed(THIRD)
+    check(engine.read_text(client_marker).splitlines() == [THIRD, expected_args],
+          "The final chain step did not open the expected release")
+    with desk.db() as db:
+        children = [row["id"] for row in db.execute(
+            "SELECT id, args FROM jobs WHERE action='update' ORDER BY rowid")
+            if json.loads(row["args"]).get("parent_id") == chain["job"]["id"]]
+    check(len(children) == 2, f"Expected exactly two transition reports, found {len(children)}")
+    for step, (child_id, before, after) in enumerate(zip(children, (FIRST, SECOND), (SECOND, THIRD)), 1):
+        child = desk.detail(child_id)
+        check(child["job"]["status"] == "success", child["log"])
+        check(child["facts"]["source_version"] == before and child["facts"]["verified_version"] == after,
+              "The transition report is missing the verified versions")
+        check(f"{before} → {after}" in chain["log"], chain["log"])
+        check({item["name"] for item in child["artifacts"]} == {"before-change.dt", "after-update.dt"},
+              f"Missing transition backup: {child}")
+        # Read the actual saved DB state of each pre-transition backup in the other test base.
+        saved = desk.root / "jobs" / child_id / "before-change.dt"
+        engine.designer(recovered, platform, ["/RestoreIB", saved], root, f"read-chain-backup-{step}")
+        restored = engine.configuration(recovered, platform, root, f"chain-predecessor-{step}")
+        check(restored == dict(Name=PRODUCT, Vendor=SUPPLIER, Version=before), str(restored))
+
+
+def check_public_catalog(platform):
+    """Verify anonymous release and patch metadata against the actual 1C service."""
+    data = releases.check(dict(product="HRM", version="3.1.39.53",
+                               platform=Path(platform).parent.parent.name))
+    check(data["version"] and data["sequence_count"] > 0, str(data["message"]))
+    check("Каталог исправлений недоступен" not in data["message"], data["message"])
+    print("Release catalog:", data["version"], "sequence:", data["sequence_count"],
+          "patch records:", len(data["patches"]), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--keep", action="store_true", help="retain this run's temporary directory")
+    parser.add_argument("--catalog", action="store_true",
+                        help="also request anonymous release metadata from 1C")
+    args = parser.parse_args()
+    platform = engine.default_platform(engine.platforms())
+    if not platform:
+        parser.error("An installed 1C:Enterprise 8 platform is required")
+    root = Path(tempfile.mkdtemp(prefix="dispatcher-platform-e2e-")).resolve()
+    print("Fixture:", root, "Platform:", platform, flush=True)
+    try:
+        run(root, platform)
+        if args.catalog:
+            check_public_catalog(platform)
+        print("PASS", flush=True)
+    finally:
+        if not args.keep:
+            shutil.rmtree(root)

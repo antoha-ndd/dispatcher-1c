@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#172d31" />
+    <title>Диспетчер 1С</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/update-settings.css" />
+  </head>
+  <body>
+    <a class="skip" href="#main">К содержанию</a>
+    <div class="shell">
+      <aside class="sidebar" id="sidebar">
+        <a class="brand" href="#bases" aria-label="Диспетчер 1С, базы"
+          ><span class="brandmark" aria-hidden="true"><i></i><i></i><i></i></span
+          ><span>Диспетчер <b>1С</b></span></a
+        >
+        <nav id="nav" aria-label="Основная навигация"></nav>
+        <div class="side-foot">
+          <span class="lamp" id="connection-light"></span><span id="connection-label">Подключение…</span>
+        </div>
+      </aside>
+      <div class="workarea">
+        <header class="topbar">
+          <button
+            id="nav-toggle"
+            type="button"
+            class="iconbtn burger"
+            aria-label="Открыть меню"
+            aria-controls="sidebar"
+            aria-expanded="false"
+          >
+            ☰
+          </button>
+          <span class="crumb-root">Рабочее пространство</span
+          ><span class="crumb-slash" aria-hidden="true">/</span><span id="crumb">Обзор</span>
+          <time id="today" class="top-date"></time>
+        </header>
+        <main id="main" tabindex="-1">
+          <div id="notice" role="status" hidden></div>
+          <div id="content"><p class="loading">Загрузка рабочего пространства…</p></div>
+        </main>
+      </div>
+    </div>
+    <button id="scrim" aria-label="Закрыть меню" hidden></button>
+    <dialog id="modal" aria-labelledby="modal-title"><div id="modal-body"></div></dialog>
+    <dialog id="path-picker" aria-labelledby="path-picker-title"></dialog>
+    <script src="/update-settings.js" defer></script>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

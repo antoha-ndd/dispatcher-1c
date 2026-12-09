@@ -1,0 +1,91 @@
+"""Run the selected 1C COM component in an isolated Windows process."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+
+
+WORKER = Path(__file__).with_name("com_worker.ps1")
+MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "application_procedure", "cluster_lock",
+             "cluster_restore", "cluster_terminate"}
+
+
+class Unavailable(ValueError):
+    """The COM operation can be handed to the native fallback."""
+
+
+class OperationError(ValueError):
+    """A business-level refusal, such as a false result from an adapter."""
+
+
+class OutcomeUnknown(OperationError):
+    """A modifying call was started but did not confirm its outcome."""
+
+
+def _powershell(dll):
+    with dll.open("rb") as stream:
+        if stream.read(2) != b"MZ":
+            raise Unavailable("Неизвестный формат COM-библиотеки платформы.")
+        stream.seek(0x3c)
+        stream.seek(struct.unpack("<I", stream.read(4))[0])
+        signature, machine = struct.unpack("<4sH", stream.read(6))
+    if signature != b"PE\0\0" or machine not in (0x14c, 0x8664):
+        raise Unavailable("Разрядность COM-библиотеки платформы не поддерживается.")
+    system = Path(os.environ["SystemRoot"])
+    if machine == 0x14c and (system / "SysWOW64").is_dir():
+        directory = "SysWOW64"
+    elif machine == 0x8664 and (system / "Sysnative").is_dir():
+        directory = "Sysnative"
+    else:
+        directory = "System32"
+    return system / directory / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+
+
+def call(platform, operation, *, timeout=60, **fields):
+    if os.name != "nt" or not platform:
+        raise Unavailable("Для внешнего соединения нужна установленная платформа 1С в Windows.")
+    dll = Path(platform).resolve().with_name("comcntr.dll")
+    try:
+        executable = _powershell(dll)
+        # A fixed local script reads credentials from a private stdin pipe.
+        command = "& ([ScriptBlock]::Create([IO.File]::ReadAllText('" + str(WORKER).replace("'", "''") + "')))"
+        payload = json.dumps(dict(fields, dll=str(dll), operation=operation), ensure_ascii=True).encode("ascii")
+    except (OSError, KeyError, struct.error) as exc:
+        raise Unavailable("COM-библиотека выбранной платформы недоступна.") from exc
+    try:
+        proc = subprocess.run([str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+                              input=payload, capture_output=True, timeout=timeout,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired as exc:
+        _failed(operation, exc.stdout or b"", "Истекло время ожидания COM.")
+    except OSError as exc:
+        raise Unavailable("Не удалось запустить процесс внешнего соединения.") from exc
+
+    try:
+        lines = proc.stdout.decode("utf-8-sig").rstrip("\r\n").split("\n")
+        result = json.loads(lines[-1])
+        status = result["status"]
+    except (ValueError, KeyError, TypeError, IndexError):
+        _failed(operation, proc.stdout, "Процесс COM завершился без результата.")
+    if status == "ok":
+        return result["value"]
+    details = str(result.get("error") or "Платформа не вернула описание.")
+    secrets = [fields.get(key) for key in ("connection", "password", "agent_password", "permission_code")]
+    secrets.append(fields.get("previous", {}).get("PermissionCode"))
+    for secret in filter(None, secrets):
+        details = details.replace(secret.replace('"', '""'), "••••").replace(secret, "••••")
+    details = details[:750]
+    if status == "unavailable":
+        raise Unavailable(details)
+    if status == "uncertain":
+        raise OutcomeUnknown(details)
+    raise OperationError(details)
+
+
+def _failed(operation, output, message):
+    if operation in MUTATIONS and b"DISPATCHER_COM_WRITE\n" in output.replace(b"\r\n", b"\n"):
+        raise OutcomeUnknown(message + " Платформа уже получила команду изменения.")
+    raise Unavailable(message)
+
+

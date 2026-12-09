@@ -1,0 +1,442 @@
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$script:failure = 'unavailable'
+
+function Property($object, [string]$name) {
+    ,($object.GetType().InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $object, @()))
+}
+
+function Method($object, [string]$name, [object[]]$arguments = @()) {
+    ,($object.GetType().InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $object, $arguments))
+}
+
+function Set-Property($object, [string]$name, $value) {
+    [void]$object.GetType().InvokeMember($name, [Reflection.BindingFlags]::SetProperty, $null, $object, @($value))
+}
+
+function Start-Modification {
+    $script:failure = 'uncertain'
+    [Console]::Out.WriteLine('DISPATCHER_COM_WRITE')
+    [Console]::Out.Flush()
+}
+
+function Exception-Message($err) {
+    $ex = $err.Exception
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    $ex.Message
+}
+
+function Missing-DispatchMember($err) {
+    $ex = $err.Exception
+    while ($ex.InnerException) { $ex = $ex.InnerException }
+    $ex -is [MissingMethodException] -or $ex.HResult -in @(-2147352573,-2147352570,-2147352562,-2147352561)
+}
+
+function Extension-List($manager) {
+    $items = Method $manager 'Get'
+    for ($i = 0; $i -lt [int](Method $items 'Count'); $i++) {
+        Method $items 'Get' @($i)
+    }
+}
+
+function Set-ExtensionsActive($manager, $extensions) {
+    $targets = foreach ($expected in $request.extensions) {
+        $matches = @($extensions | Where-Object { (Property $_ 'Name') -eq $expected.name })
+        if ($matches.Count -ne 1 -or (Property $matches[0] 'Version') -ne $expected.version) {
+            $script:failure = 'error'
+            throw 'Состав или версия расширений изменились. Проверьте состояние базы.'
+        }
+        if ([bool](Property $matches[0] 'Active') -ne [bool]$request.active) { $matches[0] }
+    }
+    $written = $false
+    foreach ($extension in $targets) {
+        Set-Property $extension 'Active' ([bool]$request.active)
+        Start-Modification
+        try { [void](Method $extension 'Write') }
+        catch {
+            if (!$written -and (Exception-Message $_) -match '^(Предупреждение безопасности|Security warning)[\r\n]') {
+                $script:failure = 'unavailable'
+            }
+            throw
+        }
+        $written = $true
+    }
+    $current = @(Extension-List $manager)
+    foreach ($expected in $request.extensions) {
+        $matches = @($current | Where-Object { (Property $_ 'Name') -eq $expected.name })
+        if ($matches.Count -ne 1 -or [bool](Property $matches[0] 'Active') -ne [bool]$request.active) {
+            throw 'Платформа не подтвердила состояние расширения после изменения.'
+        }
+    }
+    return $true
+}
+
+function Metadata-Names($collection) {
+    $count = Method $collection 'Count'
+    for ($i = 0; $i -lt $count; $i++) {
+        [string](Property (Method $collection 'Get' @($i)) 'Name')
+    }
+}
+
+function Describe-Infobase($connection) {
+    $metadata = Property $connection 'Metadata'
+    $groups = [ordered]@{
+        'Справочник' = 'Catalogs'; 'Документ' = 'Documents'; 'РегистрСведений' = 'InformationRegisters'
+        'РегистрНакопления' = 'AccumulationRegisters'; 'РегистрБухгалтерии' = 'AccountingRegisters'
+        'РегистрРасчета' = 'CalculationRegisters'; 'ПланСчетов' = 'ChartsOfAccounts'
+        'ПланВидовХарактеристик' = 'ChartsOfCharacteristicTypes'; 'ПланВидовРасчета' = 'ChartsOfCalculationTypes'
+        'ПланОбмена' = 'ExchangePlans'; 'БизнесПроцесс' = 'BusinessProcesses'; 'Задача' = 'Tasks'
+    }
+    $result = @{
+        name = [string](Property $metadata 'Name'); version = [string](Property $metadata 'Version')
+        vendor = [string](Property $metadata 'Vendor')
+    }
+    if ($request.source) {
+        $category, $name = $request.source -split '\.', 2
+        if (!$groups.Contains($category)) { throw 'Неизвестный вид объекта метаданных.' }
+        $collection = Property $metadata $groups[$category]
+        $count = Method $collection 'Count'
+        $object = $null
+        for ($i = 0; $i -lt $count; $i++) {
+            $candidate = Method $collection 'Get' @($i)
+            if ((Property $candidate 'Name') -eq $name) { $object = $candidate; break }
+        }
+        if (!$object) { throw 'Объект метаданных не найден.' }
+        $result.source = $request.source
+        $result.fields = @{}
+        foreach ($member in @('StandardAttributes', 'Attributes', 'Dimensions', 'Resources', 'TabularSections')) {
+            try { $result.fields[$member] = @(Metadata-Names (Property $object $member)) }
+            catch { if (Missing-DispatchMember $_) { continue }; throw }
+        }
+        # A query with a false predicate includes the table's built-in fields without reading rows.
+        try {
+            $query = Method $connection 'NewObject' @('Query')
+            Set-Property $query 'Text' ("SELECT * FROM " + $request.source + " WHERE FALSE")
+            $result.columns = @(Metadata-Names (Property (Method $query 'Execute') 'Columns'))
+        } catch {
+            $result.columns_available = $false
+        }
+        return $result
+    }
+    $tables = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($category in $groups.Keys) {
+        $collection = Property $metadata $groups[$category]
+        $count = Method $collection 'Count'
+        for ($i = 0; $i -lt $count; $i++) {
+            $name = Property (Method $collection 'Get' @($i)) 'Name'
+            $table = "$category.$name"
+            if (!$table.StartsWith([string]$request.prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($tables.Count -eq 250) {
+                $result.sources = $tables.ToArray()
+                $result.truncated = $true
+                return $result
+            }
+            $tables.Add($table)
+        }
+    }
+    $result.sources = $tables.ToArray()
+    $result.truncated = $false
+    return $result
+}
+
+function Query-Cell($connection, $value) {
+    if ($null -eq $value -or $value -is [DBNull]) { return $null }
+    if ($value -is [datetime]) { return $value.ToString('yyyy-MM-ddTHH:mm:ss') }
+    if ($value -is [string] -or $value -is [bool] -or $value -is [ValueType]) { return $value }
+    try { return [string](Method $connection 'XMLString' @($value)) }
+    catch { return @{ unsupported = $true } }
+}
+
+function Read-Query($connection) {
+    $query = Method $connection 'NewObject' @('Query')
+    Set-Property $query 'Text' ([string]$request.query)
+    foreach ($item in $request.parameters) {
+        [void](Method $query 'SetParameter' @([string]$item.name, $item.value))
+    }
+    $result = Method $query 'Execute'
+    $columns = Property $result 'Columns'
+    $count = Method $columns 'Count'
+    if ($count -gt 128) { throw 'Запрос вернул больше 128 колонок. Укажите нужные поля.' }
+    $names = @(Metadata-Names $columns)
+    $selection = Method $result 'Select'
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    $truncated = $false
+    $budget = 262144
+    while (Method $selection 'Next') {
+        if ($rows.Count -ge $request.limit) { $truncated = $true; break }
+        $row = for ($i = 0; $i -lt $count; $i++) {
+            $value = Query-Cell $connection (Method $selection 'Get' @($i))
+            $budget -= 32 + $(if ($value -is [string]) { $value.Length })
+            $value
+        }
+        if ($budget -lt 0) { $truncated = $true; break }
+        $rows.Add(@($row))
+    }
+    return @{ columns = $names; rows = $rows.ToArray(); truncated = $truncated }
+}
+
+function Run-Infobase($connector) {
+    $connection = Method $connector 'Connect' @([string]$request.connection)
+    if (!$connection) { throw 'Платформа не открыла COM-соединение.' }
+    switch ($request.operation) {
+        'ping' { return $true }
+        'mcp_describe' { $script:failure = 'error'; return (Describe-Infobase $connection) }
+        'mcp_query' { $script:failure = 'error'; return (Read-Query $connection) }
+        'pending' { return [bool](Method $connection 'ConfigurationChanged') }
+        'metadata' {
+            $metadata = Property $connection 'Metadata'
+            $result = @{
+                Name = [string](Property $metadata 'Name')
+                Version = [string](Property $metadata 'Version')
+                Vendor = [string](Property $metadata 'Vendor')
+            }
+            if ($request.include_pending) { $result.Changed = [bool](Method $connection 'ConfigurationChanged') }
+            if (!$result.Name -or !$result.Version) { throw 'COM не вернул имя или применённую версию конфигурации.' }
+            return $result
+        }
+        'application_procedure' {
+            $module = Property $connection ([string]$request.module)
+            if (!$module) { throw 'Общий модуль недоступен во внешнем соединении.' }
+            Start-Modification
+            try { $result = Method $module ([string]$request.method) }
+            catch {
+                if (Missing-DispatchMember $_) { $script:failure = 'unavailable' }
+                throw
+            }
+            if ($result -is [bool] -and !$result) {
+                $script:failure = 'error'
+                throw 'Прикладная процедура COM вернула Ложь.'
+            }
+            return $true
+        }
+    }
+
+    $manager = Property $connection 'ConfigurationExtensions'
+    $extensions = @(Extension-List $manager)
+    if ($request.operation -eq 'extensions') {
+        return ,@($extensions | ForEach-Object {
+            @{ name = [string](Property $_ 'Name'); version = [string](Property $_ 'Version'); active = [bool](Property $_ 'Active') }
+        })
+    }
+    if ($request.operation -eq 'set_extensions_active') { return (Set-ExtensionsActive $manager $extensions) }
+    $matching = @($extensions | Where-Object { (Property $_ 'Name') -eq $request.name })
+    if ($matching.Count -gt 1) { throw 'В COM найдено несколько одноимённых расширений.' }
+    if ($request.operation -eq 'delete_extension') {
+        if ($matching.Count -eq 0) { return $false }
+        Start-Modification
+        [void](Method $matching[0] 'Delete')
+        if (@(Extension-List $manager | Where-Object { (Property $_ 'Name') -eq $request.name }).Count) {
+            throw 'Платформа не подтвердила удаление расширения.'
+        }
+        return $true
+    }
+    if ($request.operation -ne 'write_extension') { throw 'Неизвестная операция COM.' }
+    $data = Method $connection 'NewObject' @('BinaryData', [string]$request.source)
+    # Create(Data) reads the package without installing it. Builds without it use Designer.
+    $candidate = Method $manager 'Create' @($data)
+    if ((Property $candidate 'Name') -ne $request.name) {
+        throw 'Имя расширения в CFE отличается от имени назначения.'
+    }
+    if ($matching.Count) { $extension = $matching[0] }
+    else {
+        $extension = $candidate
+        $scope = Property (Property $connection 'ConfigurationExtensionScope') 'Infobase'
+        Set-Property $extension 'Scope' $scope
+    }
+    $issues = Method $extension 'CheckCanApply' @($data)
+    if ((Method $issues 'Count') -ne 0) { throw 'Проверка применимости через COM вернула замечания. Нужен вывод Конфигуратора.' }
+    Start-Modification
+    try {
+        if ($matching.Count) { [void](Method $extension 'Write' @($data)) }
+        else { [void](Method $extension 'Write') }
+    } catch {
+        if ((Exception-Message $_) -match '^(Предупреждение безопасности|Security warning)[\r\n]') {
+            # The platform requested confirmation before opening the package.
+            $script:failure = 'unavailable'
+        }
+        throw
+    }
+    $installed = @(Extension-List $manager | Where-Object { (Property $_ 'Name') -eq $request.name })
+    if ($installed.Count -ne 1 -or (Property $installed[0] 'Version') -ne (Property $candidate 'Version')) {
+        throw 'Платформа не подтвердила запись CFE под указанным именем и версией.'
+    }
+    return $true
+}
+
+function Cluster-State($info) {
+    @{
+        ConnectDenied = [bool](Property $info 'ConnectDenied')
+        SessionsDenied = [bool](Property $info 'SessionsDenied')
+        ScheduledJobsDenied = [bool](Property $info 'ScheduledJobsDenied')
+        DeniedMessage = [string](Property $info 'DeniedMessage')
+        DeniedFrom = ([datetime](Property $info 'DeniedFrom')).ToString('o')
+        DeniedTo = ([datetime](Property $info 'DeniedTo')).ToString('o')
+        PermissionCode = [string](Property $info 'PermissionCode')
+    }
+}
+
+function Run-Cluster($connector) {
+    $agent = Method $connector 'ConnectAgent' @([string]$request.endpoint)
+    $clusters = @((Method $agent 'GetClusters') | Where-Object { [int](Property $_ 'MainPort') -eq $request.cluster_port })
+    if ($clusters.Count -ne 1) { throw 'Агент COM должен найти ровно один кластер на указанном порту.' }
+    $cluster = $clusters[0]
+    [void](Method $agent 'Authenticate' @($cluster, [string]$request.agent_user, [string]$request.agent_password))
+    if ($request.operation -eq 'cluster_connection') {
+        [void](Method $agent 'GetInfoBases' @($cluster))
+        return $true
+    }
+    $short = @((Method $agent 'GetInfoBases' @($cluster)) | Where-Object { (Property $_ 'Name') -eq $request.database })
+    if ($short.Count -ne 1) { throw 'Кластер COM должен найти ровно одну базу по её имени.' }
+    if ($request.operation -eq 'cluster_sessions' -or $request.operation -eq 'cluster_terminate') {
+        $sessions = @((Method $agent 'GetInfoBaseSessions' @($cluster, $short[0])) | Where-Object { $_ -ne $null })
+        if ($request.operation -eq 'cluster_sessions') {
+            return ,@($sessions | ForEach-Object {
+                @{ session = [int](Property $_ 'SessionID'); started = ([datetime](Property $_ 'StartedAt')).ToString('o') }
+            })
+        }
+        $matches = @($sessions | Where-Object {
+            [int](Property $_ 'SessionID') -eq $request.session -and
+            ([datetime](Property $_ 'StartedAt')).ToString('o') -eq $request.started
+        })
+        if ($matches.Count -ne 1) { return $false }
+        Start-Modification
+        [void](Method $agent 'TerminateSession' @($cluster, $matches[0], [string]$request.message))
+        return $true
+    }
+
+    $processes = @((Method $agent 'GetWorkingProcesses' @($cluster)) | Where-Object { Property $_ 'Running' })
+    if (!$processes.Count) { throw 'Кластер COM не вернул запущенный рабочий процесс.' }
+    $hostName = [string](Property $processes[0] 'HostName')
+    if ($hostName.Contains(':') -and !$hostName.StartsWith('[')) { $hostName = '[' + $hostName + ']' }
+    $processAddress = 'tcp://' + $hostName + ':' + (Property $processes[0] 'MainPort')
+    $working = Method $connector 'ConnectWorkingProcess' @($processAddress)
+    if ($request.user) { [void](Method $working 'AddAuthentication' @([string]$request.user, [string]$request.password)) }
+    $matches = @((Method $working 'GetInfoBases') | Where-Object { (Property $_ 'Name') -eq $request.database })
+    if ($matches.Count -ne 1) { throw 'Рабочий процесс COM должен найти ровно одну базу по её имени.' }
+    $base = $matches[0]
+    if ($request.operation -eq 'cluster_database') { return [string](Property $base 'DBName') }
+    $state = Cluster-State $base
+    $identity = ([string](Property $base 'DBServerName')) + '/' + ([string](Property $base 'DBName'))
+    if ($request.operation -eq 'cluster_probe') { return @{ state = $state; identity = $identity } }
+    if ($identity -ne $request.identity) { $script:failure = 'error'; throw 'Изменилось подключение базы к СУБД.' }
+    $expected = $request.previous
+    if ($request.operation -eq 'cluster_lock') {
+        if ($state.ConnectDenied -or $state.SessionsDenied -or $state.ScheduledJobsDenied -or
+                $state.DeniedMessage -ne $request.previous.DeniedMessage -or $state.PermissionCode -ne $request.previous.PermissionCode -or
+                $state.DeniedFrom -ne $request.previous.DeniedFrom -or $state.DeniedTo -ne $request.previous.DeniedTo) {
+            $script:failure = 'error'; throw 'Настройки блокировки базы изменились между проверкой и запуском.'
+        }
+        Set-Property $base 'DeniedFrom' ([datetime]::Now.AddMinutes(-1))
+        Set-Property $base 'DeniedTo' ([datetime]::new(100, 1, 1))
+        Set-Property $base 'DeniedMessage' ([string]$request.message)
+        Set-Property $base 'PermissionCode' ([string]$request.permission_code)
+        Set-Property $base 'ConnectDenied' $true
+        Set-Property $base 'SessionsDenied' $true
+        Set-Property $base 'ScheduledJobsDenied' $true
+        $expected = @{
+            ConnectDenied = $true
+            SessionsDenied = $true
+            ScheduledJobsDenied = $true
+            DeniedMessage = $request.message
+            PermissionCode = $request.permission_code
+        }
+    } elseif ($request.operation -eq 'cluster_restore') {
+        if ($state.DeniedMessage -ne $request.message) {
+            if ($state.ConnectDenied -or $state.SessionsDenied -or $state.ScheduledJobsDenied) {
+                $script:failure = 'error'; throw 'Блокировка изменена извне. Проверьте состояние базы.'
+            }
+            return $false
+        }
+        foreach ($name in @('ConnectDenied','SessionsDenied','ScheduledJobsDenied')) {
+            Set-Property $base $name ([bool]$request.previous.$name)
+        }
+        foreach ($name in @('DeniedFrom','DeniedTo')) {
+            Set-Property $base $name ([datetime]::Parse([string]$request.previous.$name, [Globalization.CultureInfo]::InvariantCulture))
+        }
+        Set-Property $base 'PermissionCode' ([string]$request.previous.PermissionCode)
+        Set-Property $base 'DeniedMessage' ([string]$request.previous.DeniedMessage)
+    } else { throw 'Неизвестная кластерная операция COM.' }
+    Start-Modification
+    [void](Method $working 'UpdateInfoBase' @($base))
+    $updated = @((Method $working 'GetInfoBases') | Where-Object { (Property $_ 'Name') -eq $request.database })
+    if ($updated.Count -ne 1) { throw 'Рабочий процесс не подтвердил изменение состояния базы.' }
+    $confirmed = Cluster-State $updated[0]
+    foreach ($name in @('ConnectDenied','SessionsDenied','ScheduledJobsDenied','DeniedMessage','PermissionCode')) {
+        if ($confirmed[$name] -ne $expected.$name) { throw 'Рабочий процесс вернул неожиданное состояние блокировки базы.' }
+    }
+    return $true
+}
+
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using ComTypeKind = System.Runtime.InteropServices.ComTypes.TYPEKIND;
+
+public static class DispatcherConnector {
+    [DllImport("oleaut32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    private static extern void LoadTypeLibEx(string path, int registration, out ITypeLib library);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr library, string name);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetFactory(ref Guid clsid, ref Guid iid, out IntPtr factory);
+    [ComImport, Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IClassFactory {
+        [PreserveSig] int CreateInstance(IntPtr outer, ref Guid iid, out IntPtr instance);
+    }
+
+    public static object Open(string path) {
+        Guid clsid = ConnectorClass(path);
+        IntPtr module = LoadLibraryEx(path, IntPtr.Zero, 8);
+        if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr entry = GetProcAddress(module, "DllGetClassObject");
+        if (entry == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var getFactory = (GetFactory)Marshal.GetDelegateForFunctionPointer(entry, typeof(GetFactory));
+        var factoryId = typeof(IClassFactory).GUID;
+        IntPtr factory;
+        Marshal.ThrowExceptionForHR(getFactory(ref clsid, ref factoryId, out factory));
+        try {
+            var handle = (IClassFactory)Marshal.GetTypedObjectForIUnknown(factory, typeof(IClassFactory));
+            var dispatchId = new Guid("00020400-0000-0000-C000-000000000046");
+            IntPtr dispatch;
+            Marshal.ThrowExceptionForHR(handle.CreateInstance(IntPtr.Zero, ref dispatchId, out dispatch));
+            try { return Marshal.GetObjectForIUnknown(dispatch); }
+            finally { Marshal.Release(dispatch); }
+        } finally { Marshal.Release(factory); }
+    }
+
+    private static Guid ConnectorClass(string path) {
+        ITypeLib library;
+        LoadTypeLibEx(path, 2, out library); // REGKIND_NONE
+        for (int i = 0; i < library.GetTypeInfoCount(); i++) {
+            ComTypeKind kind;
+            library.GetTypeInfoType(i, out kind);
+            if (kind != ComTypeKind.TKIND_COCLASS) continue;
+            string name, description, file;
+            int context;
+            library.GetDocumentation(i, out name, out description, out context, out file);
+            if (name != "COMConnector") continue;
+            ITypeInfo info;
+            library.GetTypeInfo(i, out info);
+            IntPtr attr;
+            info.GetTypeAttr(out attr);
+            try { return ((System.Runtime.InteropServices.ComTypes.TYPEATTR)Marshal.PtrToStructure(attr, typeof(System.Runtime.InteropServices.ComTypes.TYPEATTR))).guid; }
+            finally { info.ReleaseTypeAttr(attr); }
+        }
+        throw new InvalidOperationException("COMConnector class is absent from the platform type library.");
+    }
+}
+'@
+    $connector = [DispatcherConnector]::Open([string]$request.dll)
+    if ($request.operation.StartsWith('cluster_')) { $value = Run-Cluster $connector }
+    else { $value = Run-Infobase $connector }
+    $result = @{ status = 'ok'; value = $value }
+} catch {
+    $result = @{ status = $script:failure; error = Exception-Message $_ }
+}
+[Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 8))

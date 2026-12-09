@@ -1,0 +1,661 @@
+"""Local Windows / 1C integration. All process arguments are passed separately."""
+from __future__ import annotations
+
+import codecs
+import ctypes
+from contextlib import contextmanager
+from ctypes import wintypes
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import urllib.request
+import urllib.parse
+import zipfile
+from xml.etree import ElementTree
+
+import com_bridge
+import job_reports
+
+
+DESIGNER_OPERATIONS = {
+    "/DumpIB": "Выгрузка базы в DT", "/DumpCfg": "Выгрузка конфигурации в CF",
+    "/RestoreIB": "Восстановление из DT", "/DumpDBCfg": "Выгрузка применённой конфигурации",
+    "/DumpDBCfgList": "Чтение списка конфигураций и расширений",
+    "/DumpConfigToFiles": "Чтение метаданных конфигурации", "/CompareCfg": "Сравнение конфигураций",
+    "/UpdateCfg": "Загрузка обновления конфигурации", "/LoadCfg": "Загрузка конфигурации из CF",
+    "/UpdateDBCfg": "Применение конфигурации к БД", "/IBCheckAndRepair": "Проверка и обслуживание БД",
+    "/ConfigurationRepositoryReport": "История хранилища конфигурации",
+    "/ConfigurationRepositoryUpdateCfg": "Обновление из хранилища конфигурации",
+    "/LoadCfgFromFiles": "Загрузка конфигурации из файлов",
+    "/DeleteCfg": "Удаление конфигурации расширения",
+    "/CheckCanApplyConfigurationExtensions": "Проверка возможности применения расширений",
+}
+COM_OPERATIONS = {
+    "ping": "Проверка подключения", "metadata": "Чтение метаданных конфигурации",
+    "pending": "Проверка подготовленных изменений", "application_procedure": "Прикладная процедура 1С",
+    "extensions": "Чтение списка расширений", "write_extension": "Запись расширения",
+    "delete_extension": "Удаление расширения", "set_extensions_active": "Изменение активности расширений",
+}
+
+
+def version_key(path):
+    return tuple(int(n) for n in re.findall(r"\d+", path.parent.parent.name))
+
+
+def platforms():
+    found = set()
+    for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(var):
+            root = Path(os.environ[var]) / "1cv8"
+            found.update(p for p in root.glob("*/bin/1cv8.exe") if p.is_file())
+    return [str(p) for p in sorted(found, key=lambda p: (version_key(p), str(p)), reverse=True)]
+
+
+def default_platform(options):
+    return next((p for p in options if Path(p).parent.parent.name.startswith("8.3.")), options[0] if options else "")
+
+
+def template_root():
+    return str(Path(os.environ["APPDATA"]) / "1C/1cv8/tmplts")
+
+
+def read_text(path):
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1251", errors="replace")
+
+
+def output_secrets(password, permission_code, *extra):
+    values = set()
+    for secret in filter(None, (password, permission_code, *extra)):
+        values.update(filter(None, secret.splitlines()))
+        values.update(filter(None, secret.replace('"', '""').splitlines()))
+    return sorted(values, key=len, reverse=True)
+
+
+def redact_output(text, secrets):
+    for secret in secrets:
+        text = text.replace(secret, "••••")
+    return text
+
+
+def _read_platform_output(path, source, secrets, stop):
+    offset, pending, decoder = 0, "", None
+
+    def publish(text, final=False):
+        nonlocal pending
+        pending += text
+        if final:
+            complete, pending = pending, ""
+        else:
+            complete, _, pending = pending.rpartition("\n")
+        if not complete:
+            return
+        if re.search(r"[\udc80-\udcff]", complete):
+            complete = "\n".join(
+                line.encode("utf-8", "surrogateescape").decode("cp1251", "replace")
+                if re.search(r"[\udc80-\udcff]", line) else line
+                for line in complete.split("\n")
+            )
+        job_reports.log(path.parent, redact_output(complete,secrets), source=source, level="ВЫВОД")
+
+    while True:
+        final = stop.is_set()
+        try:
+            with path.open("rb") as stream:
+                if stream.seek(0, 2) < offset:
+                    offset, pending, decoder = 0, "", None
+                if decoder is None:
+                    stream.seek(0)
+                    signature = stream.read(3)
+                    if len(signature) >= 3 or final:
+                        utf16 = signature.startswith((b"\xff\xfe", b"\xfe\xff"))
+                        decoder = codecs.getincrementaldecoder("utf-16" if utf16 else "utf-8-sig")(
+                            errors="replace" if utf16 else "surrogateescape")
+                if decoder is not None:
+                    stream.seek(offset)
+                    while data := stream.read(65536):
+                        offset += len(data)
+                        publish(decoder.decode(data))
+        except OSError:
+            # Some builds keep their output file locked until the platform exits.
+            pass
+        if final:
+            if decoder is not None:
+                publish(decoder.decode(b"", final=True), final=True)
+            return
+        stop.wait(.15)
+
+
+@contextmanager
+def follow_platform_output(path, source, secrets=()):
+    stop = threading.Event()
+    observer = threading.Thread(target=_read_platform_output, args=(path,source,secrets,stop), daemon=True)
+    observer.start()
+    background = False
+
+    def finish_with(child):
+        nonlocal background
+
+        def finish():
+            try:
+                code = child.wait()
+            finally:
+                stop.set()
+                observer.join()
+            job_reports.log(path.parent, f"Клиент завершился · код процесса {code}", source=source,
+                            level="ОШИБКА" if code else "ГОТОВО")
+
+        threading.Thread(target=finish, daemon=True).start()
+        background = True
+
+    try:
+        yield finish_with
+    finally:
+        if not background:
+            stop.set()
+            observer.join()
+
+
+def attributes(path):
+    if not path.is_file() or path.stat().st_size > 2_000_000:
+        return {}
+    values = {}
+    for line in read_text(path).splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values.setdefault(key.strip().lower(), value.strip())
+    return values
+
+
+def package_info(path):
+    if not path.is_absolute() or path.suffix.lower() not in (".cfu", ".cf", ".cfe") or not path.is_file() or not path.stat().st_size:
+        raise ValueError("Укажите полный путь к непустому файлу CFU, CF или CFE.")
+    manifest = attributes(path.parent / "1cv8.mft")
+    update = attributes(path.parent / "UpdInfo.txt")
+    return dict(path=str(path.resolve()), name=path.name, kind=path.suffix[1:].upper(),
+                product=manifest.get("name", ""), vendor=manifest.get("vendor",""),
+                version=update.get("version") or manifest.get("version", ""),
+                from_versions=[v.strip() for v in update.get("fromversions", "").split(";") if v.strip()],
+                app_version=manifest.get("appversion", ""))
+
+
+def discover(root):
+    if not root.is_dir():
+        return []
+    result = []
+    for folder, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if not Path(folder, d).is_junction() and not Path(folder,d).is_symlink()]
+        for name in names:
+            if name.lower().endswith((".cfu", ".cf", ".cfe")):
+                try:
+                    result.append(package_info(Path(folder, name)))
+                except (OSError, ValueError):
+                    continue
+    return result
+
+
+def compatible(rows, config, platform, *, cf_route="off", enforce_platform=True, package_priority="cfu"):
+    def numeric(ver):
+        return tuple(map(int,ver.split("."))) if re.fullmatch(r"\d+(?:\.\d+)+",ver) else ()
+    current=numeric(config["Version"])
+    result=[]
+    for row in rows:
+        kind=row["kind"]
+        if (kind!="CFU" and (kind!="CF" or cf_route=="off")) or not current or numeric(row["version"])<=current:
+            continue
+        if row["product"].casefold()!=config["Name"].casefold():
+            continue
+        if config["Version"] not in row["from_versions"] and not (kind=="CF" and cf_route=="direct"):
+            continue
+        if row.get("vendor") and row["vendor"].casefold()!=config["Vendor"].casefold():
+            continue
+        if enforce_platform and numeric(row["app_version"])>version_key(Path(platform)):
+            continue
+        result.append(row)
+    return sorted(result,key=lambda row:(numeric(row["version"]),row["kind"].lower()==package_priority),reverse=True)
+
+
+def within_limit(version, maximum):
+    if not re.fullmatch(r"\d+(?:\.\d+){1,3}",version):
+        return False
+    def parts(value):
+        numbers=list(map(int,value.split(".")))
+        return numbers+[0]*(4-len(numbers))
+    return parts(version)<=parts(maximum)
+
+
+def release_chain(rows, config, platform, *, sequential=False, cf_route="off", enforce_platform=True,
+                  package_priority="cfu", new_paths=()):
+    """Find the highest reachable release, preferring routes that reuse local packages."""
+    def number(version):
+        return tuple(map(int,version.split(".")))
+    current=config["Version"]
+    if not re.fullmatch(r"\d+(?:\.\d+)+",current):
+        raise ValueError("Не удалось определить числовую версию конфигурации.")
+    versions=sorted({r["version"] for r in rows if re.fullmatch(r"\d+(?:\.\d+)+",r["version"])
+                     and number(r["version"])>number(current)},key=number)
+    routes={current:[]}
+    scores={current:(0,0,0)}
+    options=dict(cf_route=cf_route,enforce_platform=enforce_platform,package_priority=package_priority)
+    for version in [current,*versions]:
+        if version not in routes:
+            continue
+        for option in compatible(rows,{**config,"Version":version},platform,**options):
+            target=option["version"]
+            downloads,length,alternatives=scores[version]
+            score=(downloads+(bool(new_paths) and option["path"] in new_paths),length+(-1 if sequential else 1),
+                   alternatives+(option["kind"].lower()!=package_priority))
+            if target not in scores or score<scores[target]:
+                routes[target]=[*routes[version],(version,option)]
+                scores[target]=score
+    result=[]
+    for previous,chosen in routes[max(routes,key=number)]:
+        candidates=compatible(rows,{**config,"Version":previous},platform,**options)
+        if new_paths:
+            candidates=[item for item in candidates if (item["path"] in new_paths)==(chosen["path"] in new_paths)]
+        if sum(item["version"]==chosen["version"] and item["kind"]==chosen["kind"] for item in candidates)>1:
+            raise ValueError("В выбранной цепочке несколько файлов одного релиза. Укажите поставку вручную.")
+        result.append(chosen)
+    return result
+
+
+def start_list():
+    path = Path(os.environ["APPDATA"]) / "1C/1CEStart/ibases.v8i"
+    if not path.is_file():
+        raise ValueError("Список баз 1С ibases.v8i отсутствует.")
+    name = None
+    rows = []
+    for line in read_text(path).splitlines():
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1]
+        if name and line.lower().startswith("connect="):
+            props = {k.lower(): v.replace('""', '"') for k, v in
+                     re.findall(r'(\w+)\s*=\s*"((?:[^"]|"")*)"', line[8:])}
+            if props.get("ws"):
+                rows.append((name,"web",props["ws"]))
+            elif props.get("file"):
+                rows.append((name, "file", props["file"]))
+            elif props.get("srvr") and props.get("ref"):
+                rows.append((name, "server", props["srvr"] + "\\" + props["ref"]))
+    return rows
+
+
+class Blob(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.c_void_p)]
+
+
+def protect(data, decrypt=False):
+    if not data:
+        return b""
+    buf = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.cast(buf, ctypes.c_void_p))
+    out = Blob()
+    fn = ctypes.windll.crypt32.CryptUnprotectData if decrypt else ctypes.windll.crypt32.CryptProtectData
+    if not fn(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(out)):
+        raise OSError("Windows не смогла обработать сохранённый пароль.")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(out.pbData))
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@contextmanager
+def staged_input(path, expected, folder):
+    """Some platform builds open even read inputs exclusively. Hand off a verified private copy."""
+    with tempfile.TemporaryDirectory(prefix="input-",dir=folder) as temp:
+        staged=Path(temp)/path.name
+        with job_reports.step(folder,"Подготовка проверенной рабочей копии",method="SHA-256"):
+            with path.open("rb") as source,staged.open("xb") as target:
+                digest=hashlib.sha256()
+                while block:=source.read(1024*1024):
+                    target.write(block)
+                    digest.update(block)
+            if digest.hexdigest()!=expected:
+                raise ValueError("Содержимое выбранного файла изменилось. Создайте новое задание.")
+        yield staged
+
+
+def create_empty(platform,location,log,*,timeout=None,locale=None):
+    with job_reports.step(log.parent,"Создание пустой файловой базы",method="1С",code="CREATEINFOBASE") as stage:
+        with follow_platform_output(log,"1С"):
+            connection="File=.;"+(f"Locale={locale};" if locale else "")
+            result=subprocess.run([platform,"CREATEINFOBASE",connection,"/Out",str(log),
+                                   "/DisableStartupDialogs","/DisableStartupMessages"],cwd=location,
+                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                  creationflags=subprocess.CREATE_NO_WINDOW,
+                                  **({"timeout":timeout} if timeout is not None else {}))
+        stage["exit_code"]=result.returncode
+        if result.returncode or not (location/"1Cv8.1CD").is_file():
+            raise ValueError("Платформа не создала файловую базу. "+(read_text(log)[-1200:] if log.is_file() else ""))
+
+
+def restore_new(base,platform,source,folder):
+    target=Path(base["connection"])
+    if not target.parent.is_dir():
+        raise ValueError("Создайте родительский каталог для новой базы.")
+    if target.exists():
+        raise ValueError("Папка новой базы уже существует.")
+    staging=Path(tempfile.mkdtemp(prefix=".dispatcher-restore-",dir=target.parent))
+    try:
+        create_empty(platform,staging,folder/"create-base.log")
+        designer(dict(base,connection=str(staging),user="",secret=b""),platform,
+                 ["/RestoreIB",source],folder,"restore-new")
+        # Windows rename fails when another process has created the destination.
+        staging.rename(target)
+    finally:
+        if staging.is_dir():
+            shutil.rmtree(staging)
+
+
+def platform_login(base,platform,mode):
+    cmd = [platform, mode, "/F" if base["kind"] == "file" else "/S", base["connection"]]
+    password = ""
+    if base["user"]:
+        cmd += ["/N", base["user"]]
+        password = protect(base["secret"], decrypt=True).decode()
+        if password:
+            cmd += ["/P", password]
+    if base.get("permission_code"):
+        cmd += ["/UC",base["permission_code"]]
+    return cmd,password
+
+
+def bsp_session(base,platform,folder,mode="client",minimum=0):
+    with job_reports.step(folder,"Выполнение прикладных обработчиков БСП",method="Клиент 1С") as stage:
+        return _bsp_session(base,platform,folder,mode,minimum,stage)
+
+
+def _bsp_session(base,platform,folder,mode,minimum,stage):
+    cmd,password=platform_login(base,platform,"ENTERPRISE")
+    log=folder/"bsp.log"
+    secrets=output_secrets(password,base.get("permission_code"))
+    cmd+=["/C","ЗапуститьОбновлениеИнформационнойБазы;ВыполнитьОбновлениеИЗавершитьРаботу",
+          "/DisableStartupDialogs","/DisableStartupMessages","/Out",str(log)]
+    with follow_platform_output(log,"Клиент 1С",secrets) as finish_with:
+        if mode in ("client_nowait","client_min"):
+            child=subprocess.Popen(cmd,cwd=folder,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            if mode=="client_nowait":
+                finish_with(child)
+                stage.update(status="warning",output="Клиент 1С запущен. Прикладные результаты проверяются в 1С.")
+                return stage["output"]
+            try:
+                code=child.wait(timeout=minimum)
+            except subprocess.TimeoutExpired:
+                finish_with(child)
+                stage.update(status="warning",output="Минимальное время ожидания истекло. Клиент 1С продолжает работу.")
+                return stage["output"]
+        else:
+            code=subprocess.run(cmd,cwd=folder,stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode
+    output=redact_output(read_text(log),secrets) if log.is_file() else ""
+    if log.is_file() and secrets:
+        log.write_text(output,encoding="utf-8")
+    stage.update(exit_code=code,output=output[-1000:],output_logged=True)
+    if code:
+        raise ValueError(f"Клиент 1С завершился с кодом {code}. {output[-1000:]}")
+    return output[-1000:]
+
+
+def designer(base, platform, args, folder, step, *, timeout=None):
+    commands=[arg for arg in args if isinstance(arg,str) and arg in DESIGNER_OPERATIONS]
+    title=("Автоматический откат из предоперационной DT" if step=="auto-rollback" else
+           " и ".join(DESIGNER_OPERATIONS[arg] for arg in commands) or "Операция Конфигуратора")
+    with job_reports.step(folder,title,method="Конфигуратор",code=step) as stage:
+        return _designer(base,platform,args,folder,step,stage,timeout)
+
+
+def _designer(base, platform, args, folder, step, stage, timeout):
+    if not platform or not Path(platform).is_file():
+        raise ValueError("Не найдена выбранная платформа 1С.")
+    if base["kind"] == "file" and not (Path(base["connection"]) / "1Cv8.1CD").is_file():
+        raise ValueError("В выбранном каталоге нет файла 1Cv8.1CD.")
+    log = folder / (step + ".log")
+    result = folder / (step + ".result")
+    cmd,password=platform_login(base,platform,"DESIGNER")
+    repository=[str(args[args.index(key)+1]) for key in ("/ConfigurationRepositoryP",) if key in args]
+    secrets=output_secrets(password,base.get("permission_code"),*repository)
+    cmd += [*map(str, args), "/DisableStartupDialogs", "/DisableStartupMessages",
+            "/Out", str(log), "/DumpResult", str(result)]
+    try:
+        with follow_platform_output(log,"Конфигуратор",secrets):
+            process = subprocess.run(cmd, cwd=folder, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     creationflags=subprocess.CREATE_NO_WINDOW,
+                                     **({"timeout":timeout} if timeout is not None else {}))
+    except subprocess.TimeoutExpired:
+        raise subprocess.TimeoutExpired("Конфигуратор 1С", timeout) from None
+    stage["exit_code"]=process.returncode
+    msg = read_text(log).strip() if log.is_file() else ""
+    if secrets:
+        msg = redact_output(msg,secrets)
+        if log.exists():
+            log.write_text(msg, encoding="utf-8")
+    result_code = read_text(result).strip() if result.is_file() else None
+    stage["platform_result"]=("Нет файла результата" if result_code is None else
+                              result_code if re.fullmatch(r"-?\d{1,12}",result_code) else "Некорректный результат")
+    if msg:
+        stage["output"]=msg if len(msg)<=8000 else "…\n"+msg[-8000:]
+        stage["output_logged"]=True
+    if process.returncode or result_code != "0":
+        raise ValueError(f"{step}: код процесса {process.returncode}, результат платформы: {stage['platform_result']}. {msg[-1600:]}")
+    return msg[-1800:]
+
+
+def make_dump(base, platform, folder, label, extension="dt"):
+    path = folder / (label + "." + extension)
+    partial = folder / ("writing-" + path.name)
+    try:
+        designer(base, platform, ["/DumpIB" if extension == "dt" else "/DumpCfg", partial], folder, label)
+        if not partial.is_file() or partial.stat().st_size == 0:
+            raise ValueError("Платформа завершилась без файла выгрузки.")
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+    return path
+
+
+def com_credentials(base):
+    def parameter(key, value):
+        return key + '="' + value.replace('"', '""') + '";'
+
+    if base["kind"] == "file":
+        if not (Path(base["connection"]) / "1Cv8.1CD").is_file():
+            return None
+        connection = parameter("File", base["connection"])
+    elif base["kind"] == "server":
+        server, name = base["connection"].split("\\", 1)
+        connection = parameter("Srvr", server) + parameter("Ref", name)
+    else:
+        return None
+    password = ""
+    if base.get("user"):
+        password = protect(base.get("secret") or b"", decrypt=True).decode()
+        connection += parameter("Usr", base["user"]) + parameter("Pwd", password)
+    code = base.get("permission_code", "")
+    if code:
+        connection += parameter("UC", code)
+    return dict(connection=connection, password=password, permission_code=code)
+
+
+def try_com(base, platform, folder, step, operation, **options):
+    credentials = com_credentials(base)
+    if credentials is None:
+        return None
+    with job_reports.step(folder,COM_OPERATIONS.get(operation,"Внешнее соединение с 1С"),method="COM",code=step) as stage:
+        try:
+            result = com_bridge.call(platform, operation, **credentials, **options)
+        except com_bridge.Unavailable as exc:
+            stage.update(status="fallback",output=f"COM недоступен. {exc}")
+            return None
+        except com_bridge.OutcomeUnknown as exc:
+            stage.update(status="interrupted",output=str(exc))
+            raise
+        except com_bridge.OperationError as exc:
+            stage["output"]=str(exc)
+            raise
+        return result
+
+
+def call_application_procedure(base, platform, folder, step, procedure):
+    if not procedure:
+        return False
+    if not re.fullmatch(r"[^\W\d]\w*\.[^\W\d]\w*", procedure):
+        raise ValueError("Укажите COM-процедуру в виде ОбщийМодуль.ИмяМетода.")
+    module, method = procedure.split(".")
+    return try_com(base, platform, folder, step, "application_procedure", module=module, method=method, timeout=600) is True
+
+
+def configuration_from_files(base,platform,folder,step,*,timeout=None):
+    dest=folder/step
+    dest.mkdir()
+    selection=dest/"selected.txt"
+    selection.write_text("Configuration\n",encoding="utf-8-sig")
+    designer(base,platform,["/DumpConfigToFiles",dest,"-listFile",selection],folder,step,timeout=timeout)
+    try:
+        xml=ElementTree.parse(dest/"Configuration.xml")
+    except (OSError, ElementTree.ParseError) as exc:
+        raise ValueError("Не удалось прочитать выгруженные метаданные конфигурации.") from exc
+    props=xml.find(".//{*}Configuration/{*}Properties")
+    if props is None:
+        raise ValueError("Выгрузка не содержит свойств конфигурации.")
+    return {key:props.findtext("{*}"+key,default="") for key in ("Name","Version","Vendor")}
+
+
+def configuration(base, platform, folder, step):
+    meta = try_com(base, platform, folder, step, "metadata", include_pending=True)
+    if meta is not None and not meta.pop("Changed"):
+        return meta
+    return configuration_from_files(base, platform, folder, step)
+
+
+def configuration_difference(base,platform,folder,step,*,timeout=None):
+    report=folder/(step+".txt")
+    designer(base,platform,["/CompareCfg","-FirstConfigurationType","MainConfiguration",
+        "-SecondConfigurationType","DBConfiguration","-ReportType","Brief","-IncludeChangedObjects",
+        "-IncludeDeletedObjects","-IncludeAddedObjects","-ReportFormat","txt","-ReportFile",report],
+        folder,step,timeout=timeout)
+    result=read_text(report)
+    if not result.strip():
+        raise ValueError("Платформа вернула пустой отчёт сравнения конфигураций.")
+    return bool(re.search(r"^\s*[-+]\s+\S",result,re.M))
+
+
+def pending_changes(base, platform, folder, step):
+    changed = try_com(base, platform, folder, step, "pending")
+    return configuration_difference(base, platform, folder, step) if changed is None else changed
+
+
+def applied_configuration(base,platform,folder,step,*,timeout=None):
+    meta = try_com(base, platform, folder, step, "metadata", timeout=60 if timeout is None else timeout)
+    if meta is not None:
+        return meta
+    if not configuration_difference(base,platform,folder,step+"-compare",timeout=timeout):
+        return configuration_from_files(base,platform,folder,step,timeout=timeout)
+    with tempfile.TemporaryDirectory(prefix="applied-config-",dir=folder) as temp:
+        root=Path(temp)
+        cf=root/"applied.cf"
+        designer(base,platform,["/DumpDBCfg",cf],folder,step+"-dump-db",timeout=timeout)
+        db=root/"base"
+        db.mkdir()
+        create_empty(platform,db,folder/(step+"-create.log"),timeout=timeout)
+        fixture=dict(kind="file",connection=str(db),user="",secret=b"")
+        designer(fixture,platform,["/LoadCfg",cf],folder,step+"-load-db",timeout=timeout)
+        return configuration_from_files(fixture,platform,folder,step,timeout=timeout)
+
+
+def compress_dump(path):
+    target = path.with_suffix(".zip")
+    partial=target.with_suffix(".zip.partial")
+    try:
+        with zipfile.ZipFile(partial, "x", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+            archive.write(path, path.name)
+        with zipfile.ZipFile(partial) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("Контрольная проверка ZIP не прошла.")
+        partial.replace(target)
+    finally:
+        partial.unlink(missing_ok=True)
+    return target
+
+
+def deliver(path, destination, job_id):
+    if destination.startswith("rclone:"):
+        remote = destination.removeprefix("rclone:").rstrip("/")
+        if not re.fullmatch(r"[\w .-]+:[^\r\n]*", remote) or remote.startswith("-"):
+            raise ValueError("Укажите rclone:имя_подключения:каталог.")
+        bundled=Path(__file__).resolve().parent/"tools"/"rclone.exe"
+        binary = str(bundled) if bundled.is_file() else (shutil.which("rclone") or str(Path(os.environ["LOCALAPPDATA"])/"Dispatcher1C/tools/rclone.exe"))
+        if not Path(binary).is_file():
+            raise ValueError("Для этого назначения нужен rclone с настроенным подключением.")
+        dest = remote + ("" if remote.endswith(":") else "/") + job_id + "-" + path.name
+        outcome = subprocess.run([binary, "copyto", "--immutable", "--", str(path), dest],
+                                 creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True)
+        if outcome.returncode:
+            raise ValueError(f"rclone завершился с кодом {outcome.returncode}.")
+        return dest
+    target = Path(destination)
+    if not target.is_absolute() or not target.is_dir():
+        raise ValueError("Каталог доставки недоступен.")
+    final = target / (job_id + "-" + path.name)
+    if final.exists() and sha(path) == sha(final):
+        return str(final)
+    with tempfile.NamedTemporaryFile(dir=target, delete=False) as tmp:
+        partial = Path(tmp.name)
+    try:
+        shutil.copyfile(path, partial)
+        if sha(path) != sha(partial):
+            raise ValueError("Контрольные суммы исходной и доставленной копий различаются.")
+        partial.rename(final)
+    finally:
+        partial.unlink(missing_ok=True)
+    return str(final)
+
+
+def checked_url(url):
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname or u.username or u.password:
+        raise ValueError("Укажите прямую HTTPS-ссылку на файл без учётных данных.")
+    return u
+
+
+class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        checked_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download(url, folder):
+    u = checked_url(url)
+    name = Path(urllib.parse.unquote(u.path)).name
+    if not re.fullmatch(r"[\w .()-]+\.(?:cfu|cf)", name, re.I):
+        raise ValueError("Ссылка должна вести непосредственно на файл CFU или CF.")
+    folder.mkdir(parents=True, exist_ok=False)
+    path = folder / name
+    opener = urllib.request.build_opener(HTTPSRedirect)
+    try:
+        with opener.open(url, timeout=60) as response, path.open("xb") as out:
+            if "html" in response.headers.get("Content-Type","").lower():
+                raise ValueError("Сервер вернул HTML вместо пакета.")
+            shutil.copyfileobj(response, out, length=1024*1024)
+            expected = response.headers.get("Content-Length")
+            if not out.tell() or (expected and out.tell() != int(expected)):
+                raise ValueError("Файл загружен не полностью.")
+        return package_info(path)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
