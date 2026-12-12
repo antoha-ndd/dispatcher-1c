@@ -1,14 +1,18 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from datetime import date, datetime, timedelta
+from http.server import HTTPServer
 import io
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import unquote
+from urllib.request import urlopen
 
-from app import Desk, now, uid
+from app import Desk, Handler, now, uid
 import engine
 import releases
 
@@ -103,7 +107,11 @@ class Storage(unittest.TestCase):
         self.assertEqual(len(state["jobs"]),1)
         with self.desk.db() as db:
             record=db.execute("SELECT path FROM artifacts WHERE id=?",(result["id"],)).fetchone()
-        self.assertTrue(Path(record["path"]).is_file())
+        saved=Path(record["path"])
+        self.assertTrue(saved.is_file())
+        self.assertEqual(saved.parent.parent,self.desk.root/"backups"/f"Тест [{self.base[:8]}]")
+        self.assertTrue(saved.name.startswith(f"Тест_{saved.parent.name}_"))
+        self.assertIn("_imported_",saved.name)
         with self.assertRaises(ValueError):
             self.desk.post("/api/jobs",dict(base_id=self.base,action="import_backup"))
 
@@ -124,6 +132,55 @@ class Storage(unittest.TestCase):
         self.assertEqual([(step["attempt"],step["status"]) for step in delivered["steps"]],
                          [(1,"error"),(2,"delivered")])
         self.assertIsNone(delivered["deliveries"][0]["retry_at"])
+
+    def test_backup_zip_keeps_named_files_through_download_delivery_and_retention(self):
+        destination=self.root/"delivery"
+        destination.mkdir()
+        self.desk.post("/api/settings",dict(delivery=str(destination),retain_count=1))
+        data=b"1CIBDmp"+bytes(20)
+
+        def dump(base,platform,folder,tag,kind):
+            path=folder/f"{tag}.{kind}"
+            path.write_bytes(data)
+            return path
+
+        def backup(action):
+            job=self.desk.post("/api/jobs",dict(base_id=self.base,action=action))["id"]
+            with patch("engine.make_dump",side_effect=dump), patch.object(self.desk,"read_job_configuration"):
+                self.assertTrue(self.desk.tick())
+            result=self.desk.detail(job)
+            self.assertEqual(result["job"]["status"],"success",result["log"])
+            return result
+
+        first=backup("backup_zip")
+        artifacts={artifact["kind"]:artifact for artifact in first["artifacts"]}
+        with self.desk.db() as db:
+            paths={row["kind"]:Path(row["path"]) for row in db.execute("SELECT kind,path FROM artifacts")}
+        dt,archive=paths["dt"],paths["zip"]
+        relative=dt.relative_to(self.desk.root/"backups")
+        self.assertEqual(relative.parts[0],f"Тест [{self.base[:8]}]")
+        self.assertRegex(dt.name,rf"^Тест_{relative.parts[1]}_\d{{2}}-\d{{2}}-\d{{2}}_\d{{6}}_backup_")
+        self.assertEqual(archive,dt.with_suffix(".zip"))
+        with zipfile.ZipFile(archive) as packed:
+            self.assertEqual(packed.read(dt.name),data)
+        with HTTPServer(("127.0.0.1",0),Handler) as server, ThreadPoolExecutor(1) as pool:
+            host,port=server.server_address
+            server.desk=self.desk
+            server.hosts={f"{host}:{port}"}
+            server.timeout=5
+            request=pool.submit(server.handle_request)
+            with urlopen(f"http://{host}:{port}"+artifacts["dt"]["url"],timeout=5) as response:
+                self.assertEqual(unquote(response.headers["Content-Disposition"]),f"attachment; filename*=UTF-8''{dt.name}")
+                self.assertEqual(response.read(),data)
+            request.result(timeout=5)
+
+        self.assertTrue(self.desk.deliver_one())
+        self.assertEqual((destination/relative.with_suffix(".zip")).read_bytes(),archive.read_bytes())
+        backup("backup")
+        self.assertTrue(self.desk.deliver_one())
+        self.assertFalse(dt.exists())
+        self.assertFalse(archive.exists())
+        self.assertEqual(self.desk.detail(first["job"]["id"])["artifacts"],[])
 
     def test_calendar_retains_last_backup_of_each_week(self):
         self.desk.post("/api/settings",{"retain_count":1,"retain_weeks":2,"release_source":str(self.root)})
@@ -159,6 +216,46 @@ class Storage(unittest.TestCase):
         jobs=self.desk.post("/api/jobs/batch",{**body,"confirm":True})["ids"]
         self.assertEqual(len(set(jobs)),2)
 
+    def test_batch_uses_different_restore_inputs_and_creates_distinct_targets(self):
+        other=self.desk.post("/api/bases",dict(kind="file",name="Другая",connection=str(self.root/"another")))["id"]
+        bases=[self.base,other]
+        source=self.root/"source.dt"
+        source.write_bytes(b"1CIBDmp"+b"\x00"*16)
+        imports=self.desk.post("/api/jobs/batch",dict(action="import_backup",base_ids=bases,path=str(source)))["ids"]
+        for job in imports:
+            self.assertTrue(self.desk.tick())
+            self.assertEqual(self.desk.detail(job)["job"]["status"],"success")
+            self.assertRegex(self.desk.detail(job)["artifacts"][0]["name"],rf"_imported_{job[:12]}\.dt$")
+            self.assertEqual(self.desk.detail(job)["facts"]["input_file"],source.name)
+        artifacts=[self.desk.detail(job)["artifacts"][0]["id"] for job in imports]
+        targets={base:dict(artifact_id=artifact,name=f"Восстановленная {index}",connection=str(self.root/f"restored-{index}"))
+                 for index,(base,artifact) in enumerate(zip(bases,artifacts))}
+        command=dict(action="restore_new",base_ids=bases,confirm=True,base_options=targets)
+        invalid={**targets,other:{**targets[other],"artifact_id":artifacts[0]}}
+        with self.assertRaisesRegex(ValueError,"этой базы"):
+            self.desk.post("/api/jobs/batch",{**command,"base_options":invalid})
+        self.assertEqual(len(self.desk.state()["bases"]),2)
+        jobs=self.desk.post("/api/jobs/batch",command)["ids"]
+        rows=[self.desk.detail(job)["job"] for job in jobs]
+        self.assertEqual([row["source_base_id"] for row in rows],bases)
+        self.assertEqual([row["artifact_id"] for row in rows],artifacts)
+        self.assertEqual(len({row["base_id"] for row in rows}),2)
+        self.assertTrue(all(row["status"]=="queued" for row in rows))
+
+    def test_batch_hashes_a_shared_package_once_and_keeps_duplicate_submission_atomic(self):
+        other=self.desk.post("/api/bases",dict(kind="file",name="Другая",connection=str(self.root/"another")))["id"]
+        file=self.root/"package.cfu"
+        file.write_bytes(b"test package")
+        package=self.desk.post("/api/packages",{"path":str(file)})["id"]
+        request=dict(action="update",base_ids=[self.base,other],package_id=package,confirm=True)
+        with patch("engine.sha",wraps=engine.sha) as digest:
+            self.assertEqual(len(self.desk.post("/api/jobs/batch",request)["ids"]),2)
+            digest.assert_called_once_with(file)
+        free=self.desk.post("/api/bases",dict(kind="file",name="Свободная",connection=str(self.root/"free")))["id"]
+        with self.assertRaisesRegex(ValueError,"уже в очереди"):
+            self.desk.post("/api/jobs/batch",{**request,"base_ids":[free,other]})
+        self.assertEqual(len(self.desk.state()["jobs"]),2)
+
     def test_legacy_archives_closed_files_and_rejects_a_writer(self):
         folder=self.root/"База77"
         folder.mkdir()
@@ -175,7 +272,10 @@ class Storage(unittest.TestCase):
         job=self.desk.post("/api/jobs",dict(base_id=base,action="legacy_zip"))["id"]
         self.desk.tick()
         self.assertEqual(self.desk.detail(job)["job"]["status"],"success")
-        with zipfile.ZipFile(self.desk.root/"jobs"/job/"legacy.zip") as archive:
+        with self.desk.db() as db:
+            path=Path(db.execute("SELECT path FROM artifacts WHERE job_id=?",(job,)).fetchone()[0])
+        self.assertRegex(path.name,rf"_legacy_{job[:12]}\.zip$")
+        with zipfile.ZipFile(path) as archive:
             self.assertEqual(archive.read("SC1.DBF"),data.read_bytes())
             self.assertEqual(archive.read("1Cv7.MD"),meta.read_bytes())
 

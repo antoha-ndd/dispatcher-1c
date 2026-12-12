@@ -164,12 +164,21 @@ def run(root, platform):
         check((base["config_name"],base["config_version"]) == (PRODUCT,expected),
               f"Registry configuration: {base['config_name']} {base['config_version']}, expected {PRODUCT} {expected}")
 
+    def artifact_file(report, kind, purpose):
+        artifacts = report["artifacts"]
+        check(len(artifacts) == 1 and artifacts[0]["kind"] == kind, str(artifacts))
+        artifact = artifacts[0]
+        with desk.db() as db:
+            path = Path(db.execute("SELECT path FROM artifacts WHERE id=?", (artifact["id"],)).fetchone()[0])
+        check(path.is_relative_to(desk.root / "backups") and f"_{purpose}_" in path.name, str(path))
+        return artifact["id"], path
+
     current(FIRST, "before")
     backup = job("backup")
     listed(FIRST)
     check(any(stage["method"] == "Конфигуратор" and stage["platform_result"] == "0" for stage in backup["steps"]),
           "The backup report is missing the confirmed Configurator result")
-    initial_dt = next(a["id"] for a in backup["artifacts"] if a["name"] == "backup.dt")
+    initial_dt, _ = artifact_file(backup, "dt", "backup")
     check(SECOND in job("find")["job"]["message"], "Fixture CFU was not offered")
     # Bound client startup for unattended test runs. All 1C processes remain real.
     actual_run = subprocess.run
@@ -183,14 +192,13 @@ def run(root, platform):
 
     with patch.object(subprocess, "run", bounded_run):
         applied = job("auto_update", confirm=True)
-    check(any(a["name"] == "before-change.dt" for a in applied["artifacts"]),
-          "Pre-update backup missing")
-    after_dt = next(a["id"] for a in applied["artifacts"] if a["name"] == "after-update.dt")
+    artifact_file(applied, "dt", "before-change")
     expected_args = "ЗапуститьОбновлениеИнформационнойБазы;ВыполнитьОбновлениеИЗавершитьРаботу"
     check(client_marker.is_file() and engine.read_text(client_marker).splitlines() ==
           [SECOND, expected_args], "1C did not observe the released DB version and /C argument")
     current(SECOND, "after-update")
     listed(SECOND)
+    _, backup_path = artifact_file(job("backup"), "dt", "backup")
     job("restore", artifact_id=initial_dt, confirm=True)
     current(FIRST, "after-restore")
     listed(FIRST)
@@ -199,8 +207,6 @@ def run(root, platform):
     recovery_parent.mkdir()
     recovered = dict(customer, name="disaster recovery", connection=str(recovery_parent / "new-base"))
     external_dt = root / "external.dt"
-    with desk.db() as db:
-        backup_path = db.execute("SELECT path FROM artifacts WHERE id=?", (after_dt,)).fetchone()[0]
     shutil.copyfile(backup_path, external_dt)
     recorded = desk.post("/api/backups/import", {"path": str(external_dt), "base_id": base_id})
     external_dt.unlink()
@@ -225,10 +231,35 @@ def run(root, platform):
         present = re.search(r"(?<!\w)" + re.escape(EXTENSION) + r"(?!\w)", listing) is not None
         check(present == expected, f"{action}: extension inventory {listing!r}")
 
+    engine.designer(customer,platform,["/LoadCfg",root/(THIRD+".cf")],root,"unapplied-main")
+    check(engine.pending_changes(customer,platform,root,"pending-before-preview"),"Fixture main configuration was applied")
+    installed=engine.applied_configuration(customer,platform,root,"original-db")
+    check(installed["Version"]==FIRST,str(installed))
+    with desk.db() as db:
+        db.execute("INSERT INTO pending_config VALUES(?,?,?)",(base_id,json.dumps(installed),backup["job"]["id"]))
+
+    next_package=next(p["id"] for p in desk.state()["packages"] if p["kind"]=="CFU" and p["version"]==SECOND)
+    failed_id=desk.post("/api/jobs",dict(base_id=base_id,action="update",package_id=next_package,
+                        confirm=True,override={"rollback":True}))["id"]
+    designer=engine.designer
+    def interrupt_update(base,platform,options,folder,step,**kwargs):
+        if step=="update":
+            check(not engine.pending_changes(base,platform,folder,"before-injected-error"),"Main configuration was not reset")
+            raise ValueError("Injected update failure")
+        return designer(base,platform,options,folder,step,**kwargs)
+
+    with patch.object(engine,"designer",side_effect=interrupt_update):
+        check(desk.tick(),"Failing update was not admitted")
+    failed=desk.detail(failed_id)
+    check(failed["job"]["status"]=="error" and "Восстановление предоперационной DT выполнено" in failed["log"],failed["log"])
+    current(THIRD,"after-failed-update")
+    check(next(b for b in desk.state()["bases"] if b["id"]==base_id)["pending_config"]==backup["job"]["id"],
+          "Rollback did not restore the pending configuration record")
+
     with patch.object(subprocess, "run", bounded_run), patch("releases.latest",side_effect=TimeoutError("ИТС недоступен")):
         preview=job("plan_update",prepare=True)
         check(preview["facts"]["update_preview"]["route"]==[SECOND,THIRD],preview["log"])
-    current(FIRST,"after-preview")
+    current(THIRD,"after-preview")
     with patch.object(subprocess,"run",bounded_run), patch("releases.latest",side_effect=AssertionError("Approval recomputed its route")):
         chain=job("update_latest",confirm=True,preview_id=preview["job"]["id"])
     check("Используются локальные пакеты" in chain["job"]["message"],chain["log"])
@@ -247,13 +278,18 @@ def run(root, platform):
         check(child["facts"]["source_version"] == before and child["facts"]["verified_version"] == after,
               "The transition report is missing the verified versions")
         check(f"{before} → {after}" in chain["log"], chain["log"])
-        check({item["name"] for item in child["artifacts"]} == {"before-change.dt", "after-update.dt"},
-              f"Missing transition backup: {child}")
-        # Read the actual saved DB state of each pre-transition backup in the other test base.
-        saved = desk.root / "jobs" / child_id / "before-change.dt"
-        engine.designer(recovered, platform, ["/RestoreIB", saved], root, f"read-chain-backup-{step}")
-        restored = engine.configuration(recovered, platform, root, f"chain-predecessor-{step}")
-        check(restored == dict(Name=PRODUCT, Vendor=SUPPLIER, Version=before), str(restored))
+        check(len(child["artifacts"]) == int(step==1), f"Unexpected transition artifacts: {child}")
+        check(any(stage["code"]=="return-to-db-config" for stage in child["steps"])==(step==1),
+              "The return to DB configuration ran on the wrong transition")
+        if step==1:
+            _, saved_cf = artifact_file(child, "cf", "main-before-reset")
+            engine.designer(recovered,platform,["/LoadCfg",saved_cf],root,"restore-saved-main")
+            check(engine.configuration_from_files(recovered,platform,root,"saved-main")["Version"]==THIRD,
+                  "The saved CF did not contain the unapplied configuration")
+    _, saved = artifact_file(chain, "dt", "before-change")
+    engine.designer(recovered,platform,["/RestoreIB",saved],root,"read-chain-backup")
+    restored=engine.applied_configuration(recovered,platform,root,"chain-predecessor")
+    check(restored==dict(Name=PRODUCT,Vendor=SUPPLIER,Version=FIRST),str(restored))
 
 
 def check_public_catalog(platform):

@@ -8,6 +8,7 @@ import sys
 import threading
 from time import perf_counter
 from uuid import uuid4
+import job_control
 
 
 _lock = threading.Lock()
@@ -79,6 +80,9 @@ def step(folder, title, *, method="", code="", **details):
     log(folder, title + attempt, source=source, level="НАЧАЛО")
     try:
         yield result
+    except job_control.Interrupted as exc:
+        result.update(status="interrupted",output=str(exc))
+        raise
     except Exception as exc:
         result.setdefault("status", "error")
         result["error_type"] = type(exc).__name__
@@ -155,7 +159,7 @@ STATUSES = {
     "success": ("Готово", "ok"), "delivered": ("Доставлено", "ok"),
     "warning": ("С предупреждением", "wait"), "fallback": ("Резервный способ", "wait"),
     "error": ("Ошибка", "fail"), "interrupted": ("Прервано", "fail"),
-    "reviewed": ("Проверено", ""), "cancelled": ("Отменено", ""),
+    "reviewed": ("Проверено", ""), "cancelled": ("Отменено", ""), "expired": ("Удалено по сроку хранения", ""),
 }
 BASE_KINDS = {"file": "Файловая 1С 8", "server": "Серверная 1С 8", "legacy": "Файловая 1С 7.7", "web": "Веб-публикация"}
 TRIGGERS = {"manual": "Ручной запуск", "batch": "Групповой запуск", "schedule": "Расписание",
@@ -167,6 +171,7 @@ FACTS = {
     "main_version": "Версия основной конфигурации",
     "source_version": "Версия БД до перехода", "target_version": "Целевой релиз",
     "its_target": "Целевой релиз по данным ИТС",
+    "its_route": "Маршрут по данным ИТС",
     "verified_version": "Подтверждённая версия БД после перехода",
     "package": "Пакет обновления", "package_kind": "Формат пакета", "supplier": "Поставщик",
     "input_file": "Входной файл", "input_sha256": "SHA-256 входного файла",

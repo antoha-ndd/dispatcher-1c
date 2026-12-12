@@ -1,0 +1,178 @@
+"""Cancellation of a queued operation and the subprocesses it starts."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+import ctypes
+from ctypes import wintypes
+import hashlib
+import os
+import subprocess
+import threading
+import time
+import zipfile
+
+
+current = ContextVar("operation_control", default=None)
+CREATE_SUSPENDED = 0x00000004
+
+
+class Interrupted(RuntimeError):
+    pass
+
+
+class StopRequest:
+    def __init__(self):
+        self.requested = threading.Event()
+
+
+def check():
+    request=current.get()
+    if request is not None and request.requested.is_set():
+        raise Interrupted("Запрошена принудительная остановка операции.")
+
+
+def copy_stream(source,target):
+    while True:
+        check()
+        chunk=source.read(1024*1024)
+        if not chunk:
+            return
+        target.write(chunk)
+
+
+def digest(stream,algorithm):
+    if current.get() is None:
+        return hashlib.file_digest(stream,algorithm)
+    value=hashlib.new(algorithm)
+    while True:
+        check()
+        chunk=stream.read(1024*1024)
+        if not chunk:
+            return value
+        value.update(chunk)
+
+
+def zip_write(archive,path,name):
+    info=zipfile.ZipInfo.from_file(path,name)
+    info.compress_type=archive.compression
+    with path.open("rb") as source,archive.open(info,"w") as target:
+        copy_stream(source,target)
+
+
+def zip_test(archive):
+    for info in archive.infolist():
+        try:
+            with archive.open(info) as source:
+                while source.read(1024*1024):
+                    check()
+        except zipfile.BadZipFile:
+            return info.filename
+    return None
+
+
+@contextmanager
+def cleanup():
+    token=current.set(None)
+    try:
+        yield
+    finally:
+        current.reset(token)
+
+
+@contextmanager
+def process_tree(args, options, *, kill_on_close=False):
+    if os.name!="nt":
+        with subprocess.Popen(args,**options) as process:
+            yield process,process.kill
+        return
+
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    create=kernel.CreateJobObjectW
+    create.argtypes=[ctypes.c_void_p,wintypes.LPCWSTR]
+    create.restype=wintypes.HANDLE
+    assign=kernel.AssignProcessToJobObject
+    assign.argtypes=[wintypes.HANDLE,wintypes.HANDLE]
+    assign.restype=wintypes.BOOL
+    terminate=kernel.TerminateJobObject
+    terminate.argtypes=[wintypes.HANDLE,wintypes.UINT]
+    terminate.restype=wintypes.BOOL
+    close=kernel.CloseHandle
+    close.argtypes=[wintypes.HANDLE]
+    close.restype=wintypes.BOOL
+    resume=ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes=[wintypes.HANDLE]
+    resume.restype=ctypes.c_long
+
+    group=create(None,None)
+    if not group:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if kill_on_close:
+            class Limits(ctypes.Structure):
+                _fields_=[("process_time",ctypes.c_int64),("job_time",ctypes.c_int64),
+                          ("flags",wintypes.DWORD),("minimum",ctypes.c_size_t),("maximum",ctypes.c_size_t),
+                          ("count",wintypes.DWORD),("affinity",ctypes.c_size_t),
+                          ("priority",wintypes.DWORD),("scheduling",wintypes.DWORD)]
+            class ExtendedLimits(ctypes.Structure):
+                _fields_=[("basic",Limits),("io",ctypes.c_uint64*6),("memory",ctypes.c_size_t*4)]
+            info=ExtendedLimits()
+            info.basic.flags=0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            configure=kernel.SetInformationJobObject
+            configure.argtypes=[wintypes.HANDLE,ctypes.c_int,ctypes.c_void_p,wintypes.DWORD]
+            if not configure(group,9,ctypes.byref(info),ctypes.sizeof(info)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        # Assign the child while suspended, so it cannot start an untracked descendant.
+        options["creationflags"]=options.get("creationflags",0)|CREATE_SUSPENDED
+        with subprocess.Popen(args,**options) as process:
+            if not assign(group,int(process._handle)):
+                error=ctypes.WinError(ctypes.get_last_error())
+                process.kill()
+                raise error
+            if resume(int(process._handle)):
+                terminate(group,1)
+                raise OSError("Не удалось запустить процесс операции Windows.")
+
+            def kill():
+                if not terminate(group,1) and process.poll() is None:
+                    process.kill()
+
+            yield process,kill
+    finally:
+        close(group)
+
+
+def run(args, *, input=None, capture_output=False, timeout=None, check=False, kill_on_close=False, **options):
+    request=current.get()
+    if request is None:
+        return subprocess.run(args,input=input,capture_output=capture_output,timeout=timeout,check=check,**options)
+    if request.requested.is_set():
+        raise Interrupted("Запрошена принудительная остановка операции.")
+    if input is not None:
+        if options.get("stdin") is not None:
+            raise ValueError("input and stdin cannot both be supplied")
+        options["stdin"]=subprocess.PIPE
+    if capture_output:
+        if options.get("stdout") is not None or options.get("stderr") is not None:
+            raise ValueError("capture_output cannot be combined with stdout or stderr")
+        options.update(stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+
+    deadline=None if timeout is None else time.monotonic()+timeout
+    with process_tree(args,options,kill_on_close=kill_on_close) as (process,kill):
+        while True:
+            if request.requested.is_set():
+                kill()
+                process.communicate()
+                raise Interrupted("Процесс операции остановлен по запросу пользователя.")
+            wait=0.25 if deadline is None else min(0.25, deadline-time.monotonic())
+            if wait<=0:
+                kill()
+                stdout,stderr=process.communicate()
+                raise subprocess.TimeoutExpired(args,timeout,output=stdout,stderr=stderr)
+            try:
+                stdout,stderr=process.communicate(input,timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                input=None
+        result=subprocess.CompletedProcess(args,process.returncode,stdout,stderr)
+    if check:
+        result.check_returncode()
+    return result

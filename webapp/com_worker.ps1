@@ -183,6 +183,45 @@ function Read-Query($connection) {
     return @{ columns = $names; rows = $rows.ToArray(); truncated = $truncated }
 }
 
+function Write-CatalogItem($connection) {
+    $script:failure = 'error'
+    $catalog = [string]$request.catalog
+    $metadata = Method (Property (Property $connection 'Metadata') 'Catalogs') 'Find' @($catalog)
+    if (!$metadata -or $metadata -is [DBNull]) { throw 'Справочник не найден.' }
+    $manager = Property (Property $connection 'Catalogs') (Property $metadata 'Name')
+    $uuid = Method $connection 'NewObject' @('UUID', [string]$request.item_id)
+    $ref = Method $manager 'GetRef' @($uuid)
+    $item = Method $ref 'GetObject'
+    $exists = $null -ne $item -and $item -isnot [DBNull]
+    if ($request.create) {
+        if ($exists) { throw 'Элемент с этим UUID уже существует.' }
+        $item = Method $manager 'CreateItem'
+        [void](Method $item 'SetNewObjectRef' @($ref))
+    } elseif (!$exists) {
+        throw 'Элемент с этим UUID не найден.'
+    }
+
+    $attributes = Property $metadata 'Attributes'
+    $written = @{}
+    foreach ($field in $request.fields) {
+        $name = switch -Regex ([string]$field.name) {
+            '^(Description|Наименование)$' { 'Description'; break }
+            '^(Code|Код)$' { 'Code'; break }
+            default {
+                $attribute = Method $attributes 'Find' @($field.name)
+                if (!$attribute -or $attribute -is [DBNull]) { throw 'Реквизит справочника не найден.' }
+                Property $attribute 'Name'
+            }
+        }
+        if ($written.ContainsKey($name)) { throw 'Укажите каждый реквизит только один раз.' }
+        Set-Property $item $name $field.value
+        $written[$name] = $true
+    }
+    Start-Modification
+    [void](Method $item 'Write')
+    return @{ ok = $true; item_id = [string]$request.item_id; created = [bool]$request.create }
+}
+
 function Run-Infobase($connector) {
     $connection = Method $connector 'Connect' @([string]$request.connection)
     if (!$connection) { throw 'Платформа не открыла COM-соединение.' }
@@ -190,6 +229,7 @@ function Run-Infobase($connector) {
         'ping' { return $true }
         'mcp_describe' { $script:failure = 'error'; return (Describe-Infobase $connection) }
         'mcp_query' { $script:failure = 'error'; return (Read-Query $connection) }
+        'mcp_write_catalog' { return (Write-CatalogItem $connection) }
         'pending' { return [bool](Method $connection 'ConfigurationChanged') }
         'metadata' {
             $metadata = Property $connection 'Metadata'
@@ -334,7 +374,8 @@ function Run-Cluster($connector) {
     if ($identity -ne $request.identity) { $script:failure = 'error'; throw 'Изменилось подключение базы к СУБД.' }
     $expected = $request.previous
     if ($request.operation -eq 'cluster_lock') {
-        if ($state.ConnectDenied -or $state.SessionsDenied -or $state.ScheduledJobsDenied -or
+        if ($state.ConnectDenied -or $state.SessionsDenied -or
+                $state.ScheduledJobsDenied -ne $request.previous.ScheduledJobsDenied -or
                 $state.DeniedMessage -ne $request.previous.DeniedMessage -or $state.PermissionCode -ne $request.previous.PermissionCode -or
                 $state.DeniedFrom -ne $request.previous.DeniedFrom -or $state.DeniedTo -ne $request.previous.DeniedTo) {
             $script:failure = 'error'; throw 'Настройки блокировки базы изменились между проверкой и запуском.'
@@ -355,7 +396,8 @@ function Run-Cluster($connector) {
         }
     } elseif ($request.operation -eq 'cluster_restore') {
         if ($state.DeniedMessage -ne $request.message) {
-            if ($state.ConnectDenied -or $state.SessionsDenied -or $state.ScheduledJobsDenied) {
+            if ($state.ConnectDenied -or $state.SessionsDenied -or
+                    $state.ScheduledJobsDenied -ne $request.previous.ScheduledJobsDenied) {
                 $script:failure = 'error'; throw 'Блокировка изменена извне. Проверьте состояние базы.'
             }
             return $false

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import secrets
@@ -63,9 +64,12 @@ class NativeBackups(unittest.TestCase):
              patch("native_backups.run", side_effect=sqlcmd):
             with patch("native_backups.sha", side_effect=["a", "b"]), self.assertRaisesRegex(ValueError,"проверка"):
                 database_backup(sql, self.job)
-            self.assertEqual(list(self.job.iterdir()), [])
-            (share / "dispatcher-job.bak").unlink()
+            self.assertFalse((self.job / "database.bak").exists())
+            staged=share/"dispatcher-job.bak"
+            self.assertEqual(staged.read_bytes(),data)
+            staged.unlink()
             self.assertEqual(database_backup(sql, self.job).read_bytes(), data)
+            self.assertFalse(staged.exists())
 
     def test_sql_rejects_non_unc_path(self):
         with self.assertRaisesRegex(ValueError,"UNC"):
@@ -75,12 +79,13 @@ class NativeBackups(unittest.TestCase):
         desk = Desk(self.root / "desk")
         profile = desk.post("/api/sql-profiles",dict(name="Primary",kind="postgres",host="primary",
             username="fixture",password="test-profile-password"))["id"]
-        other_profile = desk.post("/api/sql-profiles",dict(name="Other",kind="postgres",host="secondary"))["id"]
+        other_profile = desk.post("/api/sql-profiles",dict(name="Other",kind="mssql",host="secondary",
+            share=r"\\files\backups"))["id"]
         with self.assertRaisesRegex(ValueError,"в карточке"):
             desk.post("/api/backup-policy",dict(backup_method="sql",sql_profile_id=profile))
         desk.post("/api/backup-policy",dict(backup_method="sql"))
         inherited = desk.post("/api/bases",dict(name="Inherited",kind="server",connection=r"cluster\main",
-            sql_profile_id=profile))["id"]
+            sql_profile_id=profile,force_terminate_sessions=True))["id"]
         overridden = desk.post("/api/bases",dict(name="Override",kind="server",connection=r"cluster\other",
             sql_profile_id=other_profile,sql_database="custom"))["id"]
         unconfigured = desk.post("/api/bases",dict(name="Missing",kind="server",connection=r"cluster\missing"))["id"]
@@ -96,20 +101,27 @@ class NativeBackups(unittest.TestCase):
             desk.post("/api/sql-profiles/remove",dict(id=profile))
 
         used = []
+        desk.default=""
         added = desk.post("/api/jobs/batch",dict(action="backup",base_ids=[inherited,overridden]))["ids"]
+        added.append(desk.post("/api/jobs",dict(base_id=overridden,action="sql_backup"))["id"])
         def dump(base,folder):
             used.append((base["sql_host"],base["sql_database"]))
-            path=folder/"database.pgdump"
+            path=folder/("database.pgdump" if base["sql_kind"]=="postgres" else "database.bak")
             path.write_bytes(b"fixture")
             return path
-        with (patch.object(desk,"read_job_configuration"),
+        with (patch.object(desk,"read_job_configuration") as metadata,
+              patch("maintenance.session_guard") as sessions,
               patch("maintenance.registered_database",return_value="found_from_cluster") as discovery,
               patch("native_backups.database_backup",side_effect=dump)):
-            for _ in added:
-                desk.tick()
+            for job in added:
+                self.assertTrue(desk.tick())
+                report=desk.detail(job)
+                self.assertEqual(report["job"]["status"],"success",report["log"])
+            sessions.assert_not_called()
+            metadata.assert_not_called()
         discovery.assert_called_once()
-        self.assertEqual(used,[("primary","found_from_cluster"),("secondary","custom")])
-        self.assertEqual({row["kind"] for row in desk.state()["backups"]},{"pgdump"})
+        self.assertEqual(used,[("primary","found_from_cluster"),("secondary","custom"),("secondary","custom")])
+        self.assertEqual({row["kind"] for row in desk.state()["backups"]},{"pgdump","bak"})
 
         with desk.db() as db:
             row=db.execute("SELECT * FROM bases WHERE id=?",(file_base,)).fetchone()
@@ -118,6 +130,21 @@ class NativeBackups(unittest.TestCase):
         with desk.db() as db:
             row=db.execute("SELECT * FROM bases WHERE id=?",(inherited,)).fetchone()
             self.assertEqual(sql_profiles.effective(db,row)[0],"dt")
+        desk.default=str(Path(__file__).resolve())
+        job=desk.post("/api/jobs",dict(base_id=inherited,action="backup"))["id"]
+        def dump_dt(base,platform,folder,tag,kind):
+            path=folder/f"{tag}.{kind}"
+            path.write_bytes(b"fixture")
+            return path
+        with (patch("maintenance.session_guard",return_value=nullcontext({})) as sessions,
+              patch("engine.make_dump",side_effect=dump_dt),
+              patch.object(desk,"read_job_configuration") as metadata,
+              patch("native_backups.database_backup") as native):
+            self.assertTrue(desk.tick())
+            sessions.assert_called_once()
+            metadata.assert_called_once()
+            native.assert_not_called()
+        self.assertEqual(desk.detail(job)["job"]["status"],"success")
 
     def test_connection_checks_use_read_only_queries_with_saved_credentials(self):
         desk=Desk(self.root/"desk")

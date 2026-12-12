@@ -4,11 +4,12 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import job_control
 
 
 WORKER = Path(__file__).with_name("com_worker.ps1")
 MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "application_procedure", "cluster_lock",
-             "cluster_restore", "cluster_terminate"}
+             "cluster_restore", "cluster_terminate", "mcp_write_catalog"}
 
 
 class Unavailable(ValueError):
@@ -54,7 +55,7 @@ def call(platform, operation, *, timeout=60, **fields):
     except (OSError, KeyError, struct.error) as exc:
         raise Unavailable("COM-библиотека выбранной платформы недоступна.") from exc
     try:
-        proc = subprocess.run([str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+        proc = job_control.run([str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
                               input=payload, capture_output=True, timeout=timeout,
                               creationflags=subprocess.CREATE_NO_WINDOW)
     except subprocess.TimeoutExpired as exc:

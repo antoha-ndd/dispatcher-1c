@@ -1,6 +1,5 @@
 """1C update catalog. Credentials are scoped to one explicit download request."""
 import base64
-import hashlib
 from http.client import HTTPException
 import json
 from pathlib import Path, PurePosixPath
@@ -11,6 +10,7 @@ from urllib.error import HTTPError
 import urllib.request
 import uuid
 import zipfile
+import job_control
 
 from engine import checked_url, package_info, within_limit
 
@@ -34,6 +34,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def request(endpoint, body):
+    job_control.check()
     data = json.dumps(body, ensure_ascii=False).encode()
     req = urllib.request.Request(API + endpoint, data=data, headers={"Content-Type": "application/json"})
     try:
@@ -148,7 +149,7 @@ def fetch_package(item, login, password, folder):
     with tempfile.TemporaryFile(dir=folder) as temp:
         try:
             with urllib.request.build_opener(NoRedirect).open(req,timeout=90) as response:
-                shutil.copyfileobj(response,temp,length=1024*1024)
+                job_control.copy_stream(response,temp)
         except HTTPError as exc:
             release=PurePosixPath(str(item.get("templatePath","")).replace("\\","/")).name
             package=f"{name} ({release.replace('_','.')})" if re.fullmatch(r"\d+(?:_\d+){2,3}",release) else name
@@ -169,13 +170,13 @@ def fetch_package(item, login, password, folder):
                     raise ValueError("В дистрибутиве повторяется имя файла.")
                 extracted.add(filename)
                 with archive.open(entry) as src,(folder/filename).open("xb") as out:
-                    shutil.copyfileobj(src,out,length=1024*1024)
+                    job_control.copy_stream(src,out)
     target=folder/name
     expected_hash=item.get("hashSum")
     if not expected_hash or not target.is_file():
         raise ValueError("Нет ожидаемого файла или контрольной суммы поставщика.")
     with target.open("rb") as stream:
-        actual=base64.b64encode(hashlib.file_digest(stream, "md5").digest()).decode()
+        actual=base64.b64encode(job_control.digest(stream,"md5").digest()).decode()
     if actual!=expected_hash:
         raise ValueError("Контрольная сумма пакета не совпала с опубликованной.")
     return package_info(target)
@@ -186,13 +187,37 @@ def latest(data):
     return info(params,current_branch=True) if data.get("current_branch") else info(params)
 
 
+def offered_version(update):
+    version=update.get("configurationVersion") or ""
+    if version and (not isinstance(version,str) or not within_limit(version,version)):
+        raise ValueError("Каталог вернул некорректный номер релиза.")
+    return version
+
+
+def registry_offer(update,current):
+    target=offered_version(update)
+    if not target or within_limit(target,current):
+        return target,0
+    sequence=update.get("upgradeSequence")
+    if (not isinstance(sequence,list) or not sequence
+        or not all(isinstance(step,str) and step.strip() for step in sequence)
+        or len(set(sequence))!=len(sequence)):
+        return target,None
+    return target,len(sequence)
+
+
 def download(data, root):
     login,password=data.get("login",""),data.get("password","")
     require_login(login,password)
     return download_release(latest(data),login,password,root)
 
 
-def download_release(update, login, password, root, *, local=(), covered=(), maximum="", on_error=None):
+def download_release(update, login, password, root):
+    _,downloaded=resolve_release(update,login,password,root)
+    return downloaded
+
+
+def resolve_release(update, login, password, root, *, local=(), maximum="", on_error=None):
     require_login(login,password)
     if not update.get("programVersionUin") or not update.get("upgradeSequence"):
         raise ValueError("Сервис не предложил последовательность загрузки.")
@@ -202,39 +227,43 @@ def download_release(update, login, password, root, *, local=(), covered=(), max
     items=release.get("configurationUpdateDataList") or []
     if not isinstance(items,list) or not items or any(not isinstance(item,dict) for item in items):
         raise ValueError("Сервис не предоставил файлы для данного аккаунта и версии.")
-    missing=[]
-    for item in items:
-        release=PurePosixPath(str(item.get("templatePath","")).replace("\\","/")).name
-        version=release.replace("_",".") if re.fullmatch(r"\d+(?:_\d+){2,3}",release) else ""
-        if version and (version in covered or (maximum and not within_limit(version,maximum))):
-            continue
-        kind=PurePosixPath(str(item.get("updateFileName",""))).suffix.lstrip(".").upper()
-        if version and any(package_matches(row,item.get("hashSum")) for row in local
-                           if row["version"]==version and row["kind"]==kind):
-            continue
-        missing.append(item)
-    if not missing:
-        return []
-    root.mkdir(parents=True,exist_ok=True)
-    session=root/uuid.uuid4().hex
-    session.mkdir()
+    session=None
+    route=[]
     downloaded=[]
     try:
-        for n,item in enumerate(missing,1):
+        for n,item in enumerate(items,1):
+            release=PurePosixPath(str(item.get("templatePath","")).replace("\\","/")).name
+            version=release.replace("_",".") if re.fullmatch(r"\d+(?:_\d+){2,3}",release) else ""
+            if version and maximum and not within_limit(version,maximum):
+                continue
+            kind=PurePosixPath(str(item.get("updateFileName",""))).suffix.lstrip(".").upper()
+            cached=next((row for row in local if row["version"]==version and row["kind"]==kind
+                         and package_matches(row,item.get("hashSum"))),None)
+            if cached is not None:
+                route.append(cached)
+                continue
+            if session is None:
+                session=root/uuid.uuid4().hex
+                session.mkdir(parents=True)
             folder=session/str(n)
             try:
-                downloaded.append(fetch_package(item,login,password,folder))
+                package=fetch_package(item,login,password,folder)
             except CATALOG_ERRORS as exc:
                 if on_error is None:
                     raise
                 shutil.rmtree(folder,ignore_errors=True)
                 on_error(str(exc))
-        if not downloaded:
+                route.append(None)
+            else:
+                downloaded.append(package)
+                route.append(package)
+        if session is not None and not downloaded:
             session.rmdir()
-        return downloaded
+        return route,downloaded
     except Exception:
         # This randomly named directory contains only this request's staged downloads.
-        shutil.rmtree(session)
+        if session is not None and session.is_dir():
+            shutil.rmtree(session)
         raise
 
 
@@ -243,7 +272,7 @@ def package_matches(package, expected_hash):
         return False
     try:
         with Path(package["path"]).open("rb") as stream:
-            actual=base64.b64encode(hashlib.file_digest(stream,"md5").digest()).decode()
+            actual=base64.b64encode(job_control.digest(stream,"md5").digest()).decode()
     except OSError:
         return False
     return actual==expected_hash
@@ -266,19 +295,19 @@ def download_patches(items,login,password,folder):
         req=official_request(row["patchFileUrl"],login,password)
         try:
             with urllib.request.build_opener(NoRedirect).open(req,timeout=90) as src,blob.open("xb") as dest:
-                shutil.copyfileobj(src,dest,length=1024*1024)
+                job_control.copy_stream(src,dest)
             if row.get("size") and blob.stat().st_size!=int(row["size"]):
                 raise ValueError("Размер исправления отличается от указанного поставщиком.")
             with blob.open("rb") as stream:
-                archive_hash=base64.b64encode(hashlib.file_digest(stream,"md5").digest()).decode()
+                archive_hash=base64.b64encode(job_control.digest(stream,"md5").digest()).decode()
             with zipfile.ZipFile(blob) as z:
                 files=[member for member in z.infolist() if not member.is_dir() and PurePosixPath(member.filename).name.lower()==output.name.lower()]
                 if len(files)!=1 or files[0].file_size>512*1024*1024:
                     raise ValueError("Поставка исправления не содержит единственный ожидаемый CFE.")
                 with z.open(files[0]) as src,output.open("xb") as dest:
-                    shutil.copyfileobj(src,dest,length=1024*1024)
+                    job_control.copy_stream(src,dest)
             with output.open("rb") as stream:
-                cfe_hash=base64.b64encode(hashlib.file_digest(stream,"md5").digest()).decode()
+                cfe_hash=base64.b64encode(job_control.digest(stream,"md5").digest()).decode()
             if row.get("hashSum") not in (archive_hash,cfe_hash):
                 raise ValueError("Контрольная сумма исправления не совпала.")
         except Exception:

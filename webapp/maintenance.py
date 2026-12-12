@@ -1,5 +1,7 @@
 """Adapters for site-specific update steps using the selected 1C platform."""
 from contextlib import contextmanager
+from datetime import datetime, timedelta
+import hashlib
 import json
 import base64
 import os
@@ -7,13 +9,20 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
+import tempfile
+import threading
 import time
+from uuid import UUID
 
 import com_bridge
 import engine
+import job_control
 import job_reports
 import server_profiles
 from legacy import hold_readonly
+
+
+_maxdop_lock=threading.RLock()
 
 
 def roots(source, policy, inherited):
@@ -84,6 +93,11 @@ def update_db_options(policy):
 def check_database(base,platform,folder,mode,step):
     if mode=="off":
         return
+    if mode=="reindex":
+        return engine.designer(base,platform,["/IBCheckAndRepair","-ReIndex"],folder,step)
+    if mode=="repair":
+        return engine.designer(base,platform,
+                               ["/IBCheckAndRepair","-LogAndRefsIntegrity","-BadRefNone","-BadDataCreate"],folder,step)
     params=["/IBCheckAndRepair","-LogIntegrity" if mode=="logical" else "-LogAndRefsIntegrity"]
     if mode=="compress":
         engine.designer(base,platform,[*params,"-TestOnly"],folder,step)
@@ -98,7 +112,7 @@ def sqlcmd(base,query):
     env=os.environ.copy()
     secret=engine.protect(base["sql_secret"] or b"",decrypt=True).decode() if base["sql_user"] else ""
     arguments=[utility("sqlcmd"),"-b","-x","-h","-1","-W",*connection_options(base,env,secret)]
-    result=subprocess.run([*arguments,"-Q","SET NOCOUNT ON; "+query],env=env,capture_output=True,timeout=45,
+    result=job_control.run([*arguments,"-Q","SET NOCOUNT ON; "+query],env=env,capture_output=True,timeout=45,
                           creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         details=sqlcmd_text(result.stderr)
@@ -133,32 +147,35 @@ def maxdop_guard(base,policy,folder,log):
     if not policy["maxdop_enabled"]:
         yield
         return
-    previous=maxdop_state(base)
-    target=policy["maxdop"]
-    if previous==target:
-        yield
-        return
-    recovery=folder/"maxdop-recovery.json"
-    recovery.write_text(json.dumps(dict(old=previous,new=target,host=base["sql_host"])),encoding="utf-8")
-    try:
-        set_maxdop(base,target)
-        log(f"MAXDOP экземпляра SQL Server временно установлен с {previous} на {target}.")
-        yield
-    finally:
-        restore_maxdop(base,recovery)
-        log("Исходный MAXDOP восстановлен.")
+    with _maxdop_lock:
+        previous=maxdop_state(base)
+        target=policy["maxdop"]
+        if previous==target:
+            yield
+            return
+        recovery=folder/"maxdop-recovery.json"
+        recovery.write_text(json.dumps(dict(old=previous,new=target,host=base["sql_host"])),encoding="utf-8")
+        try:
+            set_maxdop(base,target)
+            log(f"MAXDOP экземпляра SQL Server временно установлен с {previous} на {target}.")
+            yield
+        finally:
+            with job_control.cleanup():
+                restore_maxdop(base,recovery)
+            log("Исходный MAXDOP восстановлен.")
 
 
 def restore_maxdop(base,recovery):
-    saved=json.loads(recovery.read_text(encoding="utf-8"))
-    if saved["host"]!=base["sql_host"]:
-        raise ValueError("Изменился экземпляр SQL Server в карточке. Восстановите MAXDOP вручную.")
-    state=maxdop_state(base)
-    if state==saved["new"]:
-        set_maxdop(base,saved["old"])
-    elif state!=saved["old"]:
-        raise ValueError("MAXDOP уже изменён другим администратором. Проверьте конфигурацию сервера.")
-    recovery.unlink()
+    with _maxdop_lock:
+        saved=json.loads(recovery.read_text(encoding="utf-8"))
+        if saved["host"]!=base["sql_host"]:
+            raise ValueError("Изменился экземпляр SQL Server в карточке. Восстановите MAXDOP вручную.")
+        state=maxdop_state(base)
+        if state==saved["new"]:
+            set_maxdop(base,saved["old"])
+        elif state!=saved["old"]:
+            raise ValueError("MAXDOP уже изменён другим администратором. Проверьте конфигурацию сервера.")
+        recovery.unlink()
 
 
 def restore_extensions(base, platform, recovery):
@@ -194,6 +211,10 @@ def application_extensions(base,platform,folder,policy):
             try:
                 result = engine.try_com(base, platform, folder, "suspend-extensions", "set_extensions_active",
                                         extensions=enabled, active=False)
+            except job_control.Interrupted:
+                with job_control.cleanup():
+                    restore_extensions(base,platform,recovery)
+                raise
             except com_bridge.OutcomeUnknown:
                 raise
             except com_bridge.OperationError:
@@ -204,7 +225,8 @@ def application_extensions(base,platform,folder,policy):
                     yield
                 finally:
                     try:
-                        restore_extensions(base, platform, recovery)
+                        with job_control.cleanup():
+                            restore_extensions(base,platform,recovery)
                     except ValueError as exc:
                         raise com_bridge.OutcomeUnknown(f"Требуется восстановить прежнюю активность расширений. {exc}") from exc
                 return
@@ -218,7 +240,8 @@ def application_extensions(base,platform,folder,policy):
         script(before,folder,"suspend-extensions",base)
         yield
     finally:
-        script(after,folder,"resume-extensions",base)
+        with job_control.cleanup():
+            script(after,folder,"resume-extensions",base)
 
 
 @contextmanager
@@ -229,11 +252,25 @@ def publication(base,folder,policy):
     if not pause:
         yield
         return
+    marker=folder/"publication-recovery.json"
+    staged=marker.with_suffix(".tmp")
+    staged.write_text(json.dumps({"script":str(resume),"sha256":engine.sha(Path(resume))}),encoding="utf-8")
+    staged.replace(marker)
     try:
         script(pause,folder,"suspend-publication",base)
         yield
     finally:
-        script(resume,folder,"resume-publication",base)
+        with job_control.cleanup():
+            resume_publication(base,folder,marker)
+
+
+def resume_publication(base,folder,marker):
+    saved=json.loads(marker.read_text(encoding="utf-8"))
+    path=Path(saved["script"])
+    if engine.sha(path)!=saved["sha256"]:
+        raise ValueError("Сценарий возобновления публикации изменился. Верните исходный сценарий перед повтором.")
+    script(path,folder,"resume-publication",base)
+    marker.unlink()
 
 
 def script(path,folder,stage,base,extra=None):
@@ -247,10 +284,12 @@ def script(path,folder,stage,base,extra=None):
                                        artifacts=[p.name for p in folder.iterdir() if p.suffix.lower() in (".dt",".cf",".zip")],
                                        **(extra or {})),ensure_ascii=False),encoding="utf-8")
     env={**os.environ,"DISPATCHER_CONTEXT":str(context)}
+    if stage=="rib-exchange" and base.get("permission_code"):
+        env["DISPATCHER_PERMISSION_CODE"]=base["permission_code"]
     command=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
     with job_reports.step(folder,"Выполнение сценария обслуживания",method="PowerShell",code=stage) as report:
         with (folder/(stage+".log")).open("wb") as stream:
-            result=subprocess.run([command,"-NoLogo","-NoProfile","-NonInteractive","-File",file],
+            result=job_control.run([command,"-NoLogo","-NoProfile","-NonInteractive","-File",file],
                                   stdin=subprocess.DEVNULL,stdout=stream,stderr=subprocess.STDOUT,env=env,cwd=folder,
                                   timeout=600,creationflags=subprocess.CREATE_NO_WINDOW)
         report["exit_code"]=result.returncode
@@ -258,7 +297,7 @@ def script(path,folder,stage,base,extra=None):
             raise ValueError(f"Сценарий «{stage}» завершился с кодом {result.returncode}.")
 
 
-def rac(platform,access,entity,action,*parameters,timeout=45):
+def rac(platform,access,entity,action,*parameters,timeout=45,base=None):
     if not platform:
         raise ValueError("Для подключения через RAS нужна установленная платформа 1С.")
     exe=Path(platform).with_name("rac.exe")
@@ -268,8 +307,12 @@ def rac(platform,access,entity,action,*parameters,timeout=45):
     args=[str(exe),entity,action,*parameters]
     if access["user"] and entity!="cluster":
         args.extend(["--cluster-user="+access["user"],"--cluster-pwd="+access["password"]])
+    password=""
+    if base and base["user"]:
+        password=engine.protect(base.get("secret") or b"",decrypt=True).decode()
+        args.extend(["--infobase-user="+base["user"],"--infobase-pwd="+password])
     try:
-        result=subprocess.run([*args,endpoint],capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
+        result=job_control.run([*args,endpoint],capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
     except subprocess.TimeoutExpired:
         raise ValueError("RAS не ответил за отведённое время.") from None
     def decode(payload):
@@ -279,11 +322,13 @@ def rac(platform,access,entity,action,*parameters,timeout=45):
             return payload.decode("cp866",errors="replace")
     if result.returncode:
         details=decode(result.stderr or result.stdout)[-1200:].strip()
-        if access["password"]:
-            details=details.replace(access["password"],"••••")
+        codes=[arg.removeprefix("--permission-code=") for arg in parameters if arg.startswith("--permission-code=")]
+        for secret in (access["password"],password,*codes):
+            if secret:
+                details=details.replace(secret,"••••")
         raise ValueError(f"RAS: {entity} {action}. {details or result.returncode}")
     return [{key:value.strip().strip('"') for key,value in
-             re.findall(r"^\s*([\w-]+)\s*:\s*([^\r\n]*)",part,re.M)}
+             re.findall(r"^[ \t]*([\w-]+)[ \t]*:[ \t]*([^\r\n]*)",part,re.M)}
             for part in re.split(r"\r?\n[ \t]*\r?\n",decode(result.stdout).strip()) if part.strip()]
 
 
@@ -304,23 +349,30 @@ def cluster_target(base,platform,access):
     return candidates[0]
 
 
-def restore_ras(platform,access,recovery):
+def restore_ras(base,platform,access,recovery):
     saved=json.loads(recovery.read_text(encoding="utf-8"))
     cluster,infobase,previous=saved["cluster"],saved["infobase"],saved["previous"]
     if not access["ras"] or server_profiles.endpoint(saved["endpoint"],server_profiles.RAS_PORT)!=server_profiles.endpoint(access["ras"],server_profiles.RAS_PORT):
         raise ValueError("Адрес RAS изменился после блокировки. Проверьте конфигурацию кластера.")
-    current=rac(platform,access,"infobase","info",cluster,infobase)
+    current=rac(platform,access,"infobase","info",cluster,infobase,base=base)
     if len(current)!=1:
         raise ValueError("RAS не подтвердил состояние блокировки.")
+    scheduled=previous.get("scheduled-jobs-deny","off")
     if current[0].get("denied-message")!=saved["message"]:
-        if current[0].get("sessions-deny")=="off" and current[0].get("scheduled-jobs-deny")=="off":
+        if current[0].get("sessions-deny")=="off" and current[0].get("scheduled-jobs-deny")==scheduled:
             recovery.unlink()
             return
         raise ValueError("Параметры блокировки изменены другим администратором. Проверьте базу.")
-    values=["--sessions-deny=off","--scheduled-jobs-deny=off","--permission-code=",
+    protected=previous.get("permission-code-protected","")
+    old_code=engine.protect(base64.b64decode(protected),decrypt=True).decode() if protected else ""
+    values=["--sessions-deny=off","--scheduled-jobs-deny="+scheduled,"--permission-code="+old_code,
             "--denied-message="+previous.get("denied-message","")]
     values.extend("--"+key+"="+previous[key] for key in ("denied-from","denied-to") if previous.get(key))
-    rac(platform,access,"infobase","update",cluster,infobase,*values)
+    rac(platform,access,"infobase","update",cluster,infobase,*values,base=base)
+    restored=rac(platform,access,"infobase","info",cluster,infobase,base=base)
+    if (len(restored)!=1 or restored[0].get("sessions-deny")!="off"
+            or restored[0].get("scheduled-jobs-deny")!=scheduled):
+        raise ValueError("RAS не подтвердил снятие блокировки сеансов.")
     recovery.unlink()
 
 
@@ -330,6 +382,13 @@ def _cluster_parameters(base, access):
     return dict(endpoint="tcp://" + access["agent"], cluster_port=access["port"], database=name,
                 agent_user=access["user"], agent_password=access["password"], user=user,
                 password=engine.protect(base.get("secret") or b"", decrypt=True).decode() if user else "")
+
+
+def session_ras_access(base,access):
+    if access["ras"]:
+        return access
+    host,_=server_profiles.address(base["connection"])
+    return dict(access,ras=f"{host}:{server_profiles.RAS_PORT}")
 
 
 def check_cluster_connection(platform, access):
@@ -372,8 +431,20 @@ def registered_database(base, platform, access):
 
 def restore_sessions(base, platform, access, recovery):
     saved = json.loads(recovery.read_text(encoding="utf-8"))
+    if saved.get("transport") == "file":
+        lock=Path(base["connection"])/"1Cv8.cdn"
+        if base["kind"]!="file" or lock!=Path(saved["path"]):
+            raise ValueError("Изменился каталог файловой базы. Проверьте прежнюю блокировку.")
+        try:
+            if engine.sha(lock)!=saved["sha256"]:
+                raise ValueError("Файл блокировки изменён извне. Проверьте состояние базы.")
+            lock.unlink()
+        except FileNotFoundError:
+            pass
+        recovery.unlink()
+        return
     if saved.get("transport") != "com":
-        restore_ras(platform, access, recovery)
+        restore_ras(base,platform,session_ras_access(base,access),recovery)
         return
     params = _cluster_parameters(base, access)
     saved_agent = server_profiles.endpoint(saved["endpoint"].removeprefix("tcp://"),server_profiles.AGENT_PORT)
@@ -389,20 +460,123 @@ def restore_sessions(base, platform, access, recovery):
     recovery.unlink()
 
 
+def cleanup_sessions(base, platform, access, recovery, log):
+    for attempt in range(3):
+        try:
+            with job_control.cleanup():
+                restore_sessions(base,platform,access,recovery)
+            break
+        except (OSError,ValueError) as exc:
+            if attempt==2:
+                raise ValueError(f"Не удалось подтвердить снятие блокировки сеансов. {exc}") from exc
+            time.sleep(1)
+    log("Начало сеансов разблокировано.")
+
+
+@contextmanager
+def file_session_lock(base, folder, log, message):
+    path=Path(base["connection"])/"1Cv8.cdn"
+    recovery=folder/"session-recovery.json"
+    token=secrets.token_hex(16)
+    start=(datetime.now()-timedelta(minutes=1)).strftime("%Y%m%d%H%M%S")
+    text=message.replace('"','""')
+    payload=f'{{1,{start},00010101000000,"{text}","{token}",""}}'.encode("utf-8-sig")
+    saved=dict(transport="file",path=str(path),sha256=hashlib.sha256(payload).hexdigest())
+    with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".dispatcher-session-",delete=False) as stream:
+        staged=Path(stream.name)
+    try:
+        staged.write_bytes(payload)
+        recovery.write_text(json.dumps(saved,ensure_ascii=False),encoding="utf-8")
+        try:
+            # Windows rename is atomic and refuses to replace an existing session lock.
+            staged.rename(path)
+        except OSError as exc:
+            recovery.unlink()
+            if isinstance(exc,FileExistsError):
+                raise ValueError("В файловой базе уже установлена блокировка сеансов.") from exc
+            raise
+        try:
+            log("Начало сеансов файловой базы заблокировано.")
+            yield dict(base,permission_code=token)
+        finally:
+            cleanup_sessions(base,"",None,recovery,log)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def _wait_sessions(active, deadline, *, skip=False, current=None):
     if current is None:
         current = active()
     while current and not skip and time.monotonic() < deadline:
+        job_control.check()
         time.sleep(3)
         current = active()
     return current
 
 
+def _drain_sessions(active, terminate, deadline, mode, force, log, *, interrupt=None):
+    current = _wait_sessions(active, deadline, skip=force or mode=="skip")
+    if current and mode == "terminate":
+        initial_count=len(current)
+        for attempt in range(2):
+            for session in current:
+                if attempt and interrupt is not None:
+                    try:
+                        interrupt(session)
+                    except (OSError,ValueError) as exc:
+                        log(f"Не удалось прервать вызов сеанса {session['session']}. {exc}")
+                try:
+                    terminate(session)
+                except (OSError,ValueError) as exc:
+                    log(f"Не удалось подтвердить команду завершения сеанса {session['session']}. {exc}")
+            current=_wait_sessions(active,time.monotonic()+15)
+            if not current:
+                log(f"Кластер подтвердил завершение сеансов: {initial_count}.")
+                return
+        remaining=", ".join(
+            " ".join(str(session[key]) for key in ("session","app-id","user-name","host") if session.get(key))
+            for session in current[:10])
+        raise ValueError(f"Кластер не подтвердил завершение всех сеансов. Осталось: {len(current)}. {remaining}")
+    if current:
+        if mode=="skip":
+            raise ValueError("В серверной базе есть активные сеансы.")
+        raise ValueError("Время ожидания выхода пользователей истекло.")
+
+
+def _prepare_cluster_sessions(active, terminate, policy, log, *, interrupt=None):
+    force=policy.get("force_terminate_sessions",False)
+    mode="terminate" if force else policy["session_mode"]
+    if mode!="platform":
+        deadline=time.monotonic()+policy["session_wait"]*60
+        message=policy["session_message"]
+        _drain_sessions(active,lambda session:terminate(session,message),deadline,mode,force,log,
+                        interrupt=(lambda session:interrupt(session,message)) if interrupt else None)
+
+
+def _ras_session_rows(platform,access,cluster,infobase):
+    rows=rac(platform,access,"session","list",cluster,infobase,timeout=12)
+    for row in rows:
+        try:
+            UUID(row["session"])
+            if row.get("infobase") and UUID(row["infobase"])!=UUID(infobase.split("=",1)[1]):
+                raise ValueError
+        except (KeyError,ValueError) as exc:
+            raise ValueError("RAS вернул неполные данные или сеанс другой базы.") from exc
+    return rows
+
+
+def _ras_lock_state(base,platform,access,target):
+    rows=rac(platform,access,"infobase","info",*target,base=base,timeout=12)
+    if len(rows)!=1 or rows[0].get("sessions-deny") not in ("on","off") or rows[0].get("scheduled-jobs-deny") not in ("on","off"):
+        raise ValueError("RAS не подтвердил состояние блокировки выбранной базы.")
+    return rows[0]
+
+
 @contextmanager
-def _com_session_lock(base, platform, policy, folder, log, params, probe, deadline):
+def _com_session_lock(base, platform, policy, folder, log, params, probe, *, block_only):
     previous = probe["state"]
-    if any(previous[key] for key in ("ConnectDenied", "SessionsDenied", "ScheduledJobsDenied")):
-        raise ValueError("База уже заблокирована или у неё ограничены регламентные задания.")
+    if previous["ConnectDenied"] or previous["SessionsDenied"]:
+        raise ValueError("В базе уже установлена блокировка сеансов.")
     recovery = folder / "session-recovery.json"
     message = f"{policy['session_message']} [Диспетчер {folder.name}]"
     token = secrets.token_hex(16)
@@ -412,67 +586,87 @@ def _com_session_lock(base, platform, policy, folder, log, params, probe, deadli
         saved_previous["PermissionCodeProtected"] = base64.b64encode(engine.protect(old_code.encode())).decode()
     saved = {key: params[key] for key in ("endpoint", "cluster_port", "database")}
     saved.update(transport="com", identity=probe["identity"], message=message, previous=saved_previous)
+    job_control.check()
     recovery.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
-    try:
-        com_bridge.call(platform, "cluster_lock", **params, message=message, permission_code=token,
-                        previous=previous, identity=probe["identity"])
-    except com_bridge.Unavailable as exc:
-        recovery.unlink()
-        log(f"Блокировка через COM недоступна. {exc}")
-        yield None
-        return
-    except com_bridge.OutcomeUnknown:
-        raise
-    except com_bridge.OperationError:
-        recovery.unlink()
-        raise
-
     def active():
         return com_bridge.call(platform, "cluster_sessions", **params)
 
+    def terminate(session,message):
+        com_bridge.call(platform,"cluster_terminate",**params,**session,message=message)
+
+    def drain(current_policy,logger):
+        _prepare_cluster_sessions(active,terminate,current_policy,logger)
+
     try:
+        try:
+            # Wait for the lock write to settle before attempting to restore it.
+            with job_control.cleanup():
+                com_bridge.call(platform,"cluster_lock",**params,message=message,permission_code=token,
+                                previous=previous,identity=probe["identity"])
+        except com_bridge.Unavailable as exc:
+            recovery.unlink()
+            log(f"Блокировка через COM недоступна. {exc}")
+            yield None
+            return
+        except com_bridge.OutcomeUnknown:
+            raise
+        except com_bridge.OperationError:
+            recovery.unlink()
+            raise
         log("Новые сеансы и регламентные задания ограничены через COM.")
-        current = _wait_sessions(active, deadline)
-        if current and policy["session_mode"] == "terminate":
-            for session in current:
-                com_bridge.call(platform, "cluster_terminate", **params, **session, message=policy["session_message"])
-            current = active()
-        if current:
-            raise ValueError("Время ожидания выхода пользователей истекло.")
-        yield dict(base, permission_code=token)
+        job_control.check()
+        if not block_only:
+            drain(policy,log)
+        yield dict(base,permission_code=token,drain_sessions=drain)
     finally:
-        restore_sessions(base, platform, policy["server_1c"], recovery)
-        log("Настройки сеансов восстановлены через COM.")
+        if recovery.is_file():
+            cleanup_sessions(base,platform,policy["server_1c"],recovery,log)
 
 
 @contextmanager
-def session_guard(base,platform,policy,folder,log):
-    mode=policy["session_mode"]
-    if mode=="platform":
+def session_guard(base,platform,policy,folder,log,*,block_only=False):
+    if base.get("sessions_prepared"):
         yield base
         return
-    deadline=time.monotonic()+policy["session_wait"]*60
-    if base["kind"]=="file":
-        if mode in ("cluster","terminate"):
+    force=policy.get("force_terminate_sessions",False)
+    mode="terminate" if force else policy["session_mode"]
+    if block_only and base["kind"]=="file":
+        if not (Path(base["connection"])/"1Cv8.1CD").is_file():
             yield base
             return
-        path=Path(base["connection"])/"1Cv8.1CD"
-        while True:
-            try:
-                with hold_readonly(path):
-                    break
-            except OSError as exc:
-                if mode=="skip" or time.monotonic()>=deadline:
-                    raise ValueError("Файловая база занята или недоступна.") from exc
-                time.sleep(2)
+        with file_session_lock(base,folder,log,policy["session_message"]) as active_base:
+            yield dict(active_base,drain_sessions=lambda p,logger:prepare_file_sessions(base,p,logger))
+        return
+    if base.get("drain_sessions"):
+        base["drain_sessions"](policy,log)
         yield base
         return
-    mode_read_only = mode in ("skip", "wait")
+    if mode=="platform" and not block_only:
+        yield base
+        return
+    if base["kind"]=="file":
+        prepare_file_sessions(base,policy,log)
+        yield base
+        return
+    mode_read_only = not block_only and mode in ("skip", "wait")
     access = policy["server_1c"]
+    if mode=="terminate":
+        ras_access=session_ras_access(base,access)
+        try:
+            target=cluster_target(base,platform,ras_access)
+            previous=_ras_lock_state(base,platform,ras_access,target)
+        except (OSError,ValueError) as exc:
+            log(f"RAS недоступен для начала обслуживания. Проверяется COM. {exc}")
+        else:
+            with _ras_session_lock(base,platform,ras_access,policy,folder,log,target,previous,
+                                   block_only=block_only) as active_base:
+                yield active_base
+            return
     try:
         params = _cluster_parameters(base, access)
         initial = com_bridge.call(platform, "cluster_sessions" if mode_read_only else "cluster_probe", **params)
         if mode_read_only:
+            deadline=time.monotonic()+policy["session_wait"]*60
             current = _wait_sessions(lambda: com_bridge.call(platform, "cluster_sessions", **params),
                                      deadline, skip=mode == "skip", current=initial)
     except com_bridge.Unavailable as exc:
@@ -484,48 +678,89 @@ def session_guard(base,platform,policy,folder,log):
             log("Активные сеансы проверены через COM.")
             yield base
             return
-        with _com_session_lock(base, platform, policy, folder, log, params, initial, deadline) as active_base:
+        with _com_session_lock(base,platform,policy,folder,log,params,initial,block_only=block_only) as active_base:
             if active_base is not None:
                 yield active_base
                 return
 
-    cluster,infobase=cluster_target(base,platform,access)
-    def active():
-        return [r for r in rac(platform,access,"session","list",cluster,infobase) if r.get("session")]
-    if mode in ("skip","wait"):
-        if _wait_sessions(active, deadline, skip=mode=="skip"):
+    target=cluster_target(base,platform,access)
+    if mode_read_only:
+        deadline=time.monotonic()+policy["session_wait"]*60
+        if _wait_sessions(lambda:_ras_session_rows(platform,access,*target),deadline,skip=mode=="skip"):
             raise ValueError("В серверной базе есть активные сеансы.")
         yield base
         return
-    original=rac(platform,access,"infobase","info",cluster,infobase)
-    if len(original)!=1:
-        raise ValueError("Не удалось прочитать состояние блокировки базы.")
-    previous=original[0]
-    if previous.get("sessions-deny")!="off" or previous.get("scheduled-jobs-deny")!="off":
-        raise ValueError("База уже заблокирована или у неё ограничены регламентные задания.")
+    previous=_ras_lock_state(base,platform,access,target)
+    with _ras_session_lock(base,platform,access,policy,folder,log,target,previous,block_only=block_only) as active_base:
+        yield active_base
+
+
+def prepare_file_sessions(base,policy,log):
+    mode=policy["session_mode"]
+    if mode in ("platform","cluster"):
+        return
+    deadline=time.monotonic()+policy["session_wait"]*60
+    path=Path(base["connection"])/"1Cv8.1CD"
+    while True:
+        job_control.check()
+        try:
+            with hold_readonly(path,exclusive=True):
+                pass
+        except OSError as exc:
+            if getattr(exc,"winerror",None) not in (32,33):
+                raise
+            if mode=="skip" or time.monotonic()>=deadline:
+                raise ValueError("Файловая база занята. Не удалось подтвердить выход пользователей.") from exc
+            time.sleep(2)
+        else:
+            log("Подтверждён монопольный доступ к файлу базы.")
+            return
+
+
+@contextmanager
+def _ras_session_lock(base,platform,access,policy,folder,log,target,previous,*,block_only):
+    cluster,infobase=target
+    if previous["sessions-deny"]=="on":
+        raise ValueError("В базе уже установлена блокировка сеансов.")
     token=secrets.token_hex(16)
     recovery=folder/"session-recovery.json"
     message=f"{policy['session_message']} [Диспетчер {folder.name}]"
-    recovery.write_text(json.dumps(dict(cluster=cluster,infobase=infobase,endpoint=access["ras"],message=message,previous={key:previous.get(key,"") for key in
-        ("sessions-deny","scheduled-jobs-deny","denied-from","denied-to","denied-message")}),ensure_ascii=False),encoding="utf-8")
+    saved_previous={key:previous.get(key,"") for key in
+                    ("sessions-deny","scheduled-jobs-deny","denied-from","denied-to","denied-message")}
+    if previous.get("permission-code"):
+        saved_previous["permission-code-protected"]=base64.b64encode(engine.protect(previous["permission-code"].encode())).decode()
+    job_control.check()
+    recovery.write_text(json.dumps(dict(cluster=cluster,infobase=infobase,endpoint=access["ras"],
+                                       message=message,previous=saved_previous),ensure_ascii=False),encoding="utf-8")
     def update(*arguments):
-        return rac(platform,access,"infobase","update",cluster,infobase,*arguments)
+        return rac(platform,access,"infobase","update",cluster,infobase,*arguments,base=base)
+    def active():
+        return _ras_session_rows(platform,access,cluster,infobase)
+    def terminate(row,message):
+        return rac(platform,access,"session","terminate",cluster,"--session="+row["session"],
+                   "--error-message="+message,timeout=12)
+    def interrupt(row,message):
+        return rac(platform,access,"session","interrupt-current-server-call",cluster,"--session="+row["session"],
+                   "--error-message="+message,timeout=12)
+    def drain(current_policy,logger):
+        _prepare_cluster_sessions(active,terminate,current_policy,logger,interrupt=interrupt)
     try:
-        update("--sessions-deny=on","--scheduled-jobs-deny=on","--denied-message="+message,
-               "--permission-code="+token)
+        interval=[arg for key,arg in (("denied-from","--denied-from=2000-01-01T00:00:00"),
+                                      ("denied-to","--denied-to=2099-12-31T23:59:59"))
+                  if saved_previous[key]]
+        with job_control.cleanup():
+            update("--sessions-deny=on","--scheduled-jobs-deny=on","--denied-message="+message,
+                   "--permission-code="+token,*interval)
+        job_control.check()
+        locked=_ras_lock_state(base,platform,access,target)
+        if (locked["sessions-deny"]!="on" or locked["scheduled-jobs-deny"]!="on" or locked.get("denied-message")!=message):
+            raise ValueError("RAS не подтвердил блокировку новых сеансов и регламентных заданий.")
         log("Ограничены новые сеансы и регламентные задания через RAS.")
-        current=_wait_sessions(active, deadline)
-        if mode=="terminate":
-            for row in current:
-                rac(platform,access,"session","terminate",cluster,"--session="+row["session"],
-                    "--error-message="+policy["session_message"])
-            current=active()
-        if current:
-            raise ValueError("Время ожидания выхода пользователей истекло.")
-        yield dict(base,permission_code=token)
+        if not block_only:
+            drain(policy,log)
+        yield dict(base,permission_code=token,drain_sessions=drain)
     finally:
-        restore_ras(platform,access,recovery)
-        log("Настройки сеансов восстановлены.")
+        cleanup_sessions(base,platform,access,recovery,log)
 
 
 def extension_inventory(base, platform, folder):
@@ -534,7 +769,7 @@ def extension_inventory(base, platform, folder):
         return entries, "\n".join(
             f"{item['name']} · {item['version'] or 'версия не задана'} · "
             + ("активно" if item["active"] else "отключено") for item in entries)
-    output = engine.designer(base, platform, ["/DumpDBCfgList", "-AllExtensions"], folder, "extensions")
+    output = engine.designer(base, platform, ["/DumpDBCfgList", "-AllExtensions"], folder, "extensions", full_output=True)
     return None, output
 
 

@@ -1,23 +1,29 @@
-"""MCP Streamable HTTP endpoint for 1C infobase reads."""
+"""MCP Streamable HTTP endpoint for registered 1C infobases."""
 import base64
-from contextlib import closing
-import hashlib
-import hmac
+from contextlib import closing, nullcontext
+from urllib.parse import parse_qs,urlsplit
 import json
 import math
 import re
-import secrets
 import sqlite3
 import subprocess
 import threading
+import uuid
+from zipfile import BadZipFile
 
 import com_bridge
 import engine
+import mcp_access
 import mcp_designer
+import mcp_dispatcher
+import mcp_files
+import mcp_os
+import mcp_scripts
 from version import VERSION
 
 
 PATH = "/mcp"
+FILE_PATH = re.compile(r"/mcp/files/([a-f0-9]{32})")
 MODERN = "2026-07-28"
 HANDSHAKE = ("2025-11-25", "2025-06-18", "2025-03-26")
 PROTOCOL_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -28,6 +34,10 @@ CAPABILITIES = {"tools": {}}
 IDENTIFIER = r"[^\W\d]\w*"
 QUERY_TOKEN = re.compile(r'"(?:[^"]|"")*"|//[^\r\n]*|\w+|[^\s]', re.UNICODE)
 COM_SLOTS = threading.BoundedSemaphore(2)
+
+
+def is_path(path):
+    return path == PATH or FILE_PATH.fullmatch(path) is not None
 
 
 def tool(name, description, properties, required=()):
@@ -41,6 +51,8 @@ BASE_ID = dict(type="string", description="Идентификатор из list_
 TOOLS = {
     item["name"]: item for item in (
         tool("list_infobases", "Показать файловые и серверные базы 1С, доступные этому клиенту.", {}),
+        tool(mcp_access.REGISTRY_TOOL, "Показать все зарегистрированные в Диспетчере карточки 1С, "
+             "включая веб-публикации и базы 1С 7.7. Возвращает идентификатор, название и тип.", {}),
         tool("describe_infobase", "Прочитать конфигурацию и список таблиц 1С через COM. "
              "Укажите source, чтобы получить поля объекта метаданных.",
              dict(base_id=BASE_ID, prefix=dict(type="string", maxLength=250, description="Например, Справочник."),
@@ -53,12 +65,104 @@ TOOLS = {
                                   additionalProperties=dict(type=["string", "boolean", "number"])),
                   limit=dict(type="integer", minimum=1, maximum=500, default=100)),
              ("base_id", "query")),
+        tool("write_catalog_item", "Записать простые реквизиты элемента справочника 1С. "
+             "Для создания передайте новый UUID и create=true.",
+             dict(base_id=BASE_ID, catalog=dict(type="string", description="Имя справочника в метаданных."),
+                  item_id=dict(type="string", format="uuid"), create=dict(type="boolean", default=False),
+                  fields=dict(type="object", minProperties=1, maxProperties=50,
+                              additionalProperties=dict(type=["string", "boolean", "number"])),
+                  confirm=dict(type="boolean", const=True)),
+             ("base_id", "catalog", "item_id", "fields", "confirm")),
     )
 }
 
 
-def token_digest(token):
-    return hashlib.sha256(token.encode("ascii")).hexdigest()
+TOOLS["write_catalog_item"]["annotations"].update(readOnlyHint=False, destructiveHint=True)
+DISPATCHER_GLOBAL_TOOLS = mcp_dispatcher.GLOBAL_TOOLS
+for name, spec in mcp_dispatcher.TOOLS.items():
+    properties = spec.properties
+    required = spec.required
+    if spec.write:
+        properties = properties | {"confirm": mcp_dispatcher.CONFIRM}
+        required = (*required, "confirm")
+    TOOLS[name] = tool(name, spec.description, properties, required)
+    if spec.write:
+        TOOLS[name]["annotations"].update(readOnlyHint=False, destructiveHint=True)
+    if spec.group in ("operations", "storage"):
+        TOOLS[name]["annotations"]["openWorldHint"] = True
+
+BASIC_RIGHTS = {
+    "describe_infobase": mcp_access.CONFIG_READ,
+    "query_infobase": mcp_access.DATA_READ,
+    "write_catalog_item": mcp_access.DATA_WRITE,
+}
+
+
+def tool_catalog():
+    return [
+        *[dict(name=name, group="registry", description=TOOLS[name]["description"],
+               base_rights=[[]] if name == "list_infobases" else None)
+          for name in ("list_infobases", mcp_access.REGISTRY_TOOL)],
+        *[dict(name=name, group="data", description=TOOLS[name]["description"], base_rights=[[right]])
+          for name, right in BASIC_RIGHTS.items()],
+        *[dict(name=name, group=spec.group, description=spec.description,
+               base_rights=[[right] for right in spec.rights] if spec.rights else None)
+          for name, spec in mcp_dispatcher.TOOLS.items()],
+        *[dict(name=name, group="designer", description=spec.description,
+               base_rights=[sorted(rights) for rights in mcp_designer.base_requirements(name)])
+          for name, spec in mcp_designer.TOOLS.items()],
+        *[dict(name=name, group="powershell" if name in mcp_scripts.SPECS else "os", description=description)
+          for name, (_, description, _) in mcp_os.SPECS.items()],
+    ]
+
+
+def available_tool(access, name, policy):
+    dispatcher = mcp_dispatcher.TOOLS.get(name)
+    if not mcp_access.tool_enabled(access, name, explicit=dispatcher is not None or name in mcp_scripts.SPECS):
+        return False
+    if dispatcher:
+        return (not dispatcher.rights or access.get("super_access")
+                or any(mcp_dispatcher.permits_base(access, base_id, dispatcher.rights) for base_id in access["grants"]))
+    if name in mcp_os.SPECS:
+        return policy is not None and mcp_os.permits(policy, mcp_os.SPECS[name][0])
+    if name in mcp_designer.TOOLS:
+        return mcp_designer.permits(access, name)
+    if name in BASIC_RIGHTS:
+        return access.get("super_access") or any(BASIC_RIGHTS[name] in rights for rights in access["grants"].values())
+    return name != "list_infobases" or access.get("super_access") or access.get("tools") is None or bool(access["grants"])
+
+
+def issue_token(desk, db, data):
+    owner = data.get("owner")
+    super_access = data.get("super_access", False)
+    grants = data.get("grants", {})
+    profile = data.get("os_profile", "")
+    selected = data.get("tools")
+    if type(super_access) is not bool or not isinstance(profile, str):
+        raise ValueError("Проверьте режим доступа и профиль ОС.")
+    if super_access:
+        if grants != {} or profile or selected is not None:
+            raise ValueError("Для супер-токена действует полный доступ.")
+        return mcp_access.issue(db, owner, {}, super_access=True)
+    if not isinstance(grants, dict) or any(
+        not isinstance(rights, list) or not rights or any(right not in mcp_access.PERMISSIONS for right in rights)
+        for rights in grants.values()
+    ):
+        raise ValueError("Проверьте базы и права доступа к ним.")
+    policy = mcp_os.policy_for(desk.root, profile) if profile else None
+    if selected is not None:
+        known = TOOLS.keys() | mcp_designer.TOOLS.keys() | mcp_os.SPECS.keys()
+        if (not isinstance(selected, list) or not 1 <= len(selected) <= len(known)
+                or any(not isinstance(name, str) or name not in known for name in selected)
+                or len(set(selected)) != len(selected)):
+            raise ValueError("Выберите инструменты MCP из списка.")
+        access = dict(grants=grants, legacy=None, tools=selected)
+        if any(not available_tool(access, name, policy) for name in selected):
+            raise ValueError("Для выбранных инструментов назначьте права по базам или выберите профиль ОС.")
+    elif policy or any(right not in mcp_access.COM_PERMISSIONS for rights in grants.values() for right in rights):
+        raise ValueError("Для прав управления Диспетчером и профиля ОС выберите инструменты MCP.")
+    return mcp_access.issue(db, owner, grants, os_profile=profile + ":" + policy["fingerprint"] if policy else "",
+                            tools=selected)
 
 
 def configure_token(directory, base_ids, *, revoke=False, designer=""):
@@ -67,35 +171,31 @@ def configure_token(directory, base_ids, *, revoke=False, designer=""):
         raise ValueError("Каталог не инициализирован. Запустите Диспетчер 1С с этим каталогом данных.")
     with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True, timeout=30)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        if revoke:
-            db.execute("DELETE FROM settings WHERE key='mcp_access'")
-            return {"revoked": True}
-        base_ids = list(dict.fromkeys(base_ids))
-        for base_id in base_ids:
-            if not db.execute("SELECT 1 FROM bases WHERE id=? AND kind IN ('file','server')", (base_id,)).fetchone():
-                raise ValueError(f"Файловая или серверная база 1С с идентификатором {base_id} не найдена.")
-        token = secrets.token_urlsafe(32)
-        settings = json.dumps(dict(digest=token_digest(token), base_ids=base_ids, designer=designer))
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('mcp_access',?)", (settings,))
-        return dict(token=token, base_ids=base_ids, **({"designer": designer} if designer else {}))
+        mcp_access.prepare(db)
+        db.row_factory = sqlite3.Row
+        return mcp_access.replace_cli_token(db, list(dict.fromkeys(base_ids)), designer, revoke)
 
 
 def authorize(handler):
     if len(handler.headers.get_all("Host", [])) != 1:
         handler.answer({"error": "Недопустимый заголовок Host."}, 403)
         return None
+    host = handler.headers["Host"]
+    origins = getattr(handler.server, "mcp_origins", None)
+    if origins is not None and host.lower() not in origins:
+        handler.answer({"error": "Недопустимый заголовок Host."}, 403)
+        return None
+    expected = "http://" + host if origins is None else origins[host.lower()]
     origin = handler.headers.get_all("Origin", [])
-    if origin and origin != ["http://" + handler.headers["Host"]]:
+    if origin and origin != [expected]:
         handler.answer({"error": "Origin не разрешён."}, 403)
         return None
     headers = handler.headers.get_all("Authorization", [])
     if len(headers) == 1 and (match := re.fullmatch(r"Bearer ([a-zA-Z0-9_-]{43})", headers[0], re.IGNORECASE)):
         with handler.server.desk.db() as db:
-            row = db.execute("SELECT value FROM settings WHERE key='mcp_access'").fetchone()
-        if row:
-            settings = json.loads(row[0])
-            if hmac.compare_digest(token_digest(match[1]), settings["digest"]):
-                return settings
+            access = mcp_access.lookup(db, mcp_access.token_digest(match[1]))
+        if access:
+            return dict(access,via_tunnel=getattr(handler.server,"mcp_origins",None) is not None)
     handler.headers_for(401, "application/json", 0)
     handler.send_header("WWW-Authenticate", 'Bearer realm="Dispatcher1C MCP"')
     handler.end_headers()
@@ -134,20 +234,39 @@ def query_parameters(values):
     return result
 
 
-def call_tool(desk, base_ids, name, arguments):
+def catalog_options(arguments):
+    catalog, item_id = arguments["catalog"], arguments["item_id"]
+    create = arguments.get("create", False)
+    if (not isinstance(catalog, str) or not re.fullmatch(IDENTIFIER, catalog) or len(catalog) > 128
+            or not isinstance(item_id, str)
+            or not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", item_id)
+            or not uuid.UUID(item_id).int or type(create) is not bool or arguments["confirm"] is not True):
+        raise ValueError("Укажите имя справочника, UUID элемента и подтвердите запись.")
+    fields = query_parameters(arguments["fields"])
+    if not fields:
+        raise ValueError("Укажите реквизиты для записи.")
+    return dict(catalog=catalog, item_id=item_id, create=create, fields=fields)
+
+
+def call_tool(desk, access, name, arguments):
+    if name in mcp_dispatcher.TOOLS:
+        return mcp_dispatcher.call(desk, access, name, arguments)
     schema = TOOLS[name]["inputSchema"]
     if (not isinstance(arguments, dict) or not arguments.keys() <= schema["properties"].keys()
             or not set(schema["required"]) <= arguments.keys()):
         raise ValueError("Проверьте аргументы инструмента.")
-    if name == "list_infobases":
+    if name in ("list_infobases", mcp_access.REGISTRY_TOOL):
         with desk.db() as db:
-            rows = db.execute("""SELECT id,name,kind FROM bases
-                WHERE id IN (SELECT value FROM json_each(?)) AND kind IN ('file','server')
-                ORDER BY name COLLATE NOCASE,id""", (json.dumps(base_ids),))
+            rows = db.execute("""SELECT id,name,kind FROM bases WHERE ? OR (
+                kind IN ('file','server') AND (? OR id IN (SELECT value FROM json_each(?))))
+                ORDER BY name COLLATE NOCASE,id""",
+                              (name == mcp_access.REGISTRY_TOOL, access.get("super_access", False),
+                               json.dumps(list(access["grants"]))))
             return {"infobases": [dict(row) for row in rows]}
     base_id = arguments["base_id"]
-    if not isinstance(base_id, str) or base_id not in base_ids:
-        raise ValueError("Информационная база недоступна этому клиенту.")
+    if not isinstance(base_id, str) or not (access.get("super_access")
+                                           or BASIC_RIGHTS[name] in access["grants"].get(base_id, ())):
+        raise mcp_access.Denied("Токену не предоставлено право на эту операцию в выбранной базе.")
     if name == "query_infobase":
         limit = arguments.get("limit", 100)
         if type(limit) is not int or not 1 <= limit <= 500:
@@ -155,6 +274,8 @@ def call_tool(desk, base_ids, name, arguments):
         operation = "mcp_query"
         options = dict(query=read_query(arguments["query"]), limit=limit,
                        parameters=query_parameters(arguments.get("parameters", {})))
+    elif name == "write_catalog_item":
+        operation, options = "mcp_write_catalog", catalog_options(arguments)
     else:
         source, prefix = arguments.get("source", ""), arguments.get("prefix", "")
         if any(not isinstance(value, str) or len(value) > 250 for value in (source, prefix)):
@@ -163,17 +284,23 @@ def call_tool(desk, base_ids, name, arguments):
             raise ValueError("Укажите либо префикс, либо имя в формате ВидОбъекта.Имя.")
         operation, options = "mcp_describe", dict(source=source, prefix=prefix)
     with desk.db() as db:
-        row = db.execute("""SELECT kind,connection,platform,user,secret FROM bases
-            WHERE id=? AND kind IN ('file','server')""", (base_id,)).fetchone()
+        row = db.execute("""SELECT b.kind,b.connection,b.platform,b.user,b.secret FROM bases b
+            JOIN mcp_tokens t ON t.digest=? AND t.revoked IS NULL
+            WHERE b.id=? AND b.kind IN ('file','server') AND (t.super_access=1 OR EXISTS (
+                SELECT 1 FROM json_each(t.grants) g, json_each(g.value) r
+                WHERE g.key=b.id AND r.value=?))""",(access["digest"],base_id,BASIC_RIGHTS[name])).fetchone()
     if not row:
-        raise ValueError("Информационная база недоступна этому клиенту.")
+        raise mcp_access.Denied("Информационная база недоступна этому клиенту.")
     if not COM_SLOTS.acquire(blocking=False):
         raise ValueError("Оба соединения 1С заняты. Повторите вызов после завершения запросов.")
     try:
-        credentials = engine.com_credentials(dict(row))
-        if credentials is None:
-            raise ValueError("Файл информационной базы 1С не найден.")
-        return com_bridge.call(row["platform"] or desk.default, operation, timeout=45, **credentials, **options)
+        lease = (desk.designer.local_operation(base_id, access) if name == "write_catalog_item"
+                 else nullcontext(dict(row)))
+        with lease as base:
+            credentials = engine.com_credentials(base)
+            if credentials is None:
+                raise ValueError("Файл информационной базы 1С не найден.")
+            return com_bridge.call(base["platform"] or desk.default, operation, timeout=45, **credentials, **options)
     finally:
         COM_SLOTS.release()
 
@@ -192,6 +319,69 @@ def header_name(header):
         except ValueError:
             return None
     return header
+
+
+def invoke_tool(desk, access, params, version, modern):
+    name = params.get("name")
+    os_tool=isinstance(name,str) and name in mcp_os.SPECS
+    known = isinstance(name, str) and (name in TOOLS or name in mcp_designer.TOOLS or os_tool)
+    args = params.get("arguments", {})
+    base_id = args.get("base_id", "") if isinstance(args, dict) else ""
+    if not isinstance(base_id, str) or not re.fullmatch(r"[a-f0-9]{32}", base_id):
+        base_id = ""
+    dispatcher_tool = isinstance(name, str) and name in mcp_dispatcher.TOOLS
+    target = mcp_os.audit_target(args) if os_tool else ""
+    if dispatcher_tool and isinstance(args, dict):
+        identifier = args.get("job_id", args.get("id", ""))
+        if isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{32}", identifier):
+            target = identifier
+    with desk.db() as db:
+        event = mcp_access.start_event(db, access, name if known else "unknown_tool", base_id,
+                                       target=target)
+    status = "error"
+    try:
+        if not known:
+            return None
+        with desk.db() as db:
+            active = mcp_access.lookup(db, access["digest"])
+        if active is None:
+            raise mcp_access.Denied("Доступ по этому токену отозван.")
+        if not mcp_access.tool_enabled(active, name, explicit=dispatcher_tool or name in mcp_scripts.SPECS):
+            raise mcp_access.Denied("Токену не предоставлен доступ к этому инструменту MCP.")
+        if os_tool:
+            active["via_tunnel"]=access.get("via_tunnel",False)
+            value=desk.os_management.call(active,name,args)
+        else:
+            value = (call_tool(desk, active, name, args) if name in TOOLS
+                     else desk.designer.call(active, name, args))
+        result = dict(content=[dict(type="text", text=json.dumps(value, ensure_ascii=False))])
+        if value.get("ok") is False:
+            result["isError"] = True
+        else:
+            status = "success"
+        if version != "2025-03-26" or modern:
+            result["structuredContent"] = value
+        return result
+    except mcp_access.Denied as exc:
+        status = "denied"
+        message = str(exc)
+    except com_bridge.OutcomeUnknown as exc:
+        status = "uncertain"
+        message = str(exc)
+    except subprocess.TimeoutExpired:
+        message = "Истекло время выполнения операции."
+    except BadZipFile:
+        message = "Не удалось прочитать архив или пакет обновления."
+    except (OSError, sqlite3.Error):
+        message = ("Не удалось выполнить операцию ОС." if os_tool else
+                   "Не удалось выполнить операцию Диспетчера." if dispatcher_tool else
+                   "Не удалось выполнить локальное обращение к базе.")
+    except ValueError as exc:
+        message = str(exc)
+    finally:
+        with desk.db() as db:
+            mcp_access.finish_event(db, event, status)
+    return dict(content=[dict(type="text", text=message)], isError=True)
 
 
 def dispatch(desk, headers, request, access):
@@ -231,36 +421,35 @@ def dispatch(desk, headers, request, access):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        available = list(TOOLS.values())
-        if access.get("designer"):
-            for name, spec in mcp_designer.TOOLS.items():
-                if spec.admin and access["designer"] != "admin":
-                    continue
-                entry = tool(name, spec.description, *mcp_designer.schema(spec))
-                if spec.admin or name in ("agent_start", "agent_stop", "infobase_connect", "infobase_disconnect",
-                                          "config_dump_to_file", "config_dump_to_xml", "metadata_export"):
-                    entry["annotations"].update(readOnlyHint=False, destructiveHint=spec.admin)
-                available.append(entry)
+        available = [spec for name, spec in TOOLS.items() if available_tool(access, name, None)]
+        for name, spec in mcp_designer.TOOLS.items():
+            if not available_tool(access, name, None):
+                continue
+            entry = tool(name, spec.description, *mcp_designer.schema(spec))
+            if spec.admin or name in ("agent_start", "agent_stop", "infobase_connect", "infobase_disconnect",
+                                      "config_dump_to_file", "config_dump_to_xml", "metadata_export"):
+                entry["annotations"].update(readOnlyHint=False, destructiveHint=spec.admin)
+            available.append(entry)
+        if access.get("os_profile") or access.get("super_access"):
+            try:
+                policy=desk.os_management.policy(access)
+            except (mcp_access.Denied,ValueError,OSError):
+                pass
+            else:
+                for name,(_,description,properties) in mcp_os.SPECS.items():
+                    if available_tool(access, name, policy):
+                        entry=tool(name,description,properties,[k for k,p in properties.items() if "default" not in p])
+                        entry["annotations"].update(
+                            readOnlyHint=name in mcp_os.READ_ONLY,
+                            destructiveHint=name in mcp_scripts.DESTRUCTIVE
+                            or name in ("os_file_delete","os_upload_commit","os_service","os_process_stop"),
+                            openWorldHint=name=="os_script_run")
+                        available.append(entry)
         result = dict(tools=available)
     elif method == "tools/call":
-        name = params.get("name")
-        if not isinstance(name, str) or (name not in TOOLS and name not in mcp_designer.TOOLS):
+        result = invoke_tool(desk, access, params, version, modern)
+        if result is None:
             return rpc_error(request_id, -32602, "Unknown tool")
-        try:
-            args = params.get("arguments", {})
-            value = call_tool(desk, access["base_ids"], name, args) if name in TOOLS else desk.designer.call(access, name, args)
-            result = dict(content=[dict(type="text", text=json.dumps(value, ensure_ascii=False))])
-            if value.get("ok") is False:
-                result["isError"] = True
-            if version != "2025-03-26" or modern:
-                result["structuredContent"] = value
-        except subprocess.TimeoutExpired:
-            result = dict(content=[dict(type="text", text="Истекло время ожидания Конфигуратора.")], isError=True)
-        except (OSError, sqlite3.Error):
-            result = dict(content=[dict(type="text", text="Не удалось прочитать настройки подключения к базе.")],
-                          isError=True)
-        except ValueError as exc:
-            result = dict(content=[dict(type="text", text=str(exc))], isError=True)
     else:
         return rpc_error(request_id, -32601, "Method not found", 404 if modern or method == "server/discover" else 200)
     if modern:
@@ -271,10 +460,14 @@ def dispatch(desk, headers, request, access):
 
 
 def handle(handler):
+    control = getattr(handler.server, "control", handler.server)
     try:
         access = authorize(handler)
         if access is None:
             return
+        path=urlsplit(handler.path)
+        if match:=FILE_PATH.fullmatch(path.path):
+            return handle_file(handler,control,access,match[1],path.query)
         if handler.command != "POST":
             handler.headers_for(405, "application/json", 0)
             handler.send_header("Allow", "POST")
@@ -294,18 +487,86 @@ def handle(handler):
         except (ValueError, RecursionError):
             status, response = rpc_error(None, -32700, "Parse error", 400)
         else:
-            with handler.server.request_lock:
+            with control.request_lock:
+                gate=getattr(control,"startup_gate",None)
+                if gate and gate.is_file():
+                    return handler.answer({"error": "Проверяется запуск новой версии диспетчера."},503)
                 if handler.server.desk.stopping.is_set():
                     return handler.answer({"error": "Диспетчер завершает работу."}, 503)
-                handler.server.active_posts += 1
+                control.active_posts += 1
             try:
                 status, response = dispatch(handler.server.desk, handler.headers, body, access)
             finally:
-                with handler.server.request_lock:
-                    handler.server.active_posts -= 1
+                with control.request_lock:
+                    control.active_posts -= 1
         if response is not None:
             return handler.answer(response, status)
         handler.headers_for(status, "application/json", 0)
         handler.end_headers()
     except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
         pass
+
+
+def handle_file(handler,control,access,identifier,query):
+    desk=handler.server.desk
+    method=handler.command
+    if method not in ("GET","POST"):
+        handler.headers_for(405,"application/json",0)
+        handler.send_header("Allow","GET, POST")
+        return handler.end_headers()
+    with control.request_lock:
+        gate=getattr(control,"startup_gate",None)
+        if desk.stopping.is_set() or gate and gate.is_file():
+            return handler.answer({"error":"Диспетчер временно недоступен."},503)
+        control.active_posts+=1
+    event=None
+    status="error"
+    try:
+        with desk.db() as db:
+            active=mcp_access.lookup(db,access["digest"])
+            event=mcp_access.start_event(db,access,"os_transfer_http_"+method.lower(),target=identifier)
+        if active is None:
+            raise mcp_access.Denied("Доступ отозван.")
+        if not mcp_access.tool_enabled(active, "os_upload_chunk" if method == "POST" else "os_download_chunk"):
+            raise mcp_access.Denied("Токену не предоставлен доступ к передаче порций файла.")
+        active["via_tunnel"]=access.get("via_tunnel",False)
+        policy=desk.os_management.policy(active)
+        params=parse_qs(query,strict_parsing=True,max_num_fields=2)
+        if not params.keys()<={"offset","size"} or any(len(values)!=1 or not re.fullmatch(r"[0-9]{1,14}",values[0])
+                                                      for values in params.values()):
+            raise ValueError("Недопустимые параметры порции файла.")
+        offset=int(params.get("offset",["0"])[0])
+        if method=="POST":
+            sizes=handler.headers.get_all("Content-Length",[])
+            if (handler.headers.get_content_type()!="application/octet-stream" or len(sizes)!=1
+                or not re.fullmatch(r"[0-9]{1,10}",sizes[0]) or handler.headers.get("Transfer-Encoding") is not None
+                or "size" in params):
+                raise ValueError("Ожидается бинарная порция с Content-Length и позицией offset.")
+            size=mcp_files.number(int(sizes[0]),0,mcp_files.HTTP_CHUNK)
+            data=handler.rfile.read(size)
+            if len(data)!=size:
+                raise ValueError("Получена неполная порция.")
+            result=desk.os_management.files.upload(active,policy,identifier,offset,data)
+            status="success"
+            return handler.answer(result)
+        size=int(params.get("size",[mcp_files.HTTP_CHUNK])[0])
+        data,next_offset,total=desk.os_management.files.download(active,policy,identifier,offset,size,mcp_files.HTTP_CHUNK)
+        handler.headers_for(200,"application/octet-stream",len(data))
+        handler.send_header("X-Next-Offset",str(next_offset))
+        handler.send_header("X-File-Size",str(total))
+        handler.end_headers()
+        handler.wfile.write(data)
+        status="success"
+    except mcp_access.Denied as exc:
+        status="denied"
+        handler.answer({"error":str(exc)},403)
+    except (ConnectionAbortedError,ConnectionResetError,BrokenPipeError,TimeoutError):
+        pass
+    except (OSError,ValueError) as exc:
+        handler.answer({"error":str(exc) if isinstance(exc,ValueError) else "Не удалось передать порцию файла."},400)
+    finally:
+        with control.request_lock:
+            control.active_posts-=1
+        if event is not None:
+            with desk.db() as db:
+                mcp_access.finish_event(db,event,status)

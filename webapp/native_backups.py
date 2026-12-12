@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import job_control
+import job_reports
 import tempfile
 import zipfile
 
@@ -51,7 +53,7 @@ def sqlcmd_text(data):
 
 def run(args, env=None, *, timeout=None, password=""):
     try:
-        process = subprocess.run(
+        process = job_control.run(
             args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=timeout,
             stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
         )
@@ -175,13 +177,22 @@ def database_backup(base, folder):
         f"RESTORE VERIFYONLY FROM DISK=N'{escaped_path}' WITH CHECKSUM;"
     )
     cmd = [utility("sqlcmd"),"-b","-x","-r","1",*options]
+    job_reports.event(folder,"facts",sql_backup_host=host,sql_backup_database=database,sql_staging_file=str(shared))
     run([*cmd, "-Q", query], env, password=password)
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         copy = Path(temp) / "database.bak"
-        shutil.copyfile(shared, copy)
+        with shared.open("rb") as source,copy.open("wb") as target:
+            job_control.copy_stream(source,target)
         if not copy.stat().st_size or sha(shared) != sha(copy):
             raise ValueError("Контрольная проверка скопированного SQL-архива не прошла.")
         copy.rename(final)
+    try:
+        shared.unlink()
+    except OSError as exc:
+        job_reports.log(folder,f"Промежуточный BAK сохранён в {shared}. Очистка не удалась: {exc}",level="ВНИМАНИЕ")
+        job_reports.event(folder,"facts",sql_staging_cleanup="Требуется ручная очистка")
+    else:
+        job_reports.event(folder,"facts",sql_staging_cleanup="Промежуточный BAK удалён")
     return final
 
 
@@ -196,15 +207,19 @@ def shadow_backup(base, folder):
         raise ValueError("Архив снимка этого задания уже существует.")
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         copy = Path(temp) / "1Cv8.1CD"
-        run([str(powershell), "-NoProfile", "-NonInteractive", "-File", str(script),
-             "-DatabaseFile", str(path / copy.name), "-OutputFile", str(copy)])
+        job_control.check()
+        # The VSS helper must run its finally block to delete the snapshot it created.
+        with job_control.cleanup():
+            run([str(powershell), "-NoProfile", "-NonInteractive", "-File", str(script),
+                 "-DatabaseFile", str(path / copy.name), "-OutputFile", str(copy)])
+        job_control.check()
         if not copy.is_file() or not copy.stat().st_size:
             raise ValueError("Не удалось прочитать файл базы из снимка VSS.")
         partial = Path(temp) / archive.name
         with zipfile.ZipFile(partial, "x", compression=zipfile.ZIP_DEFLATED) as z:
-            z.write(copy, copy.name)
+            job_control.zip_write(z,copy,copy.name)
         with zipfile.ZipFile(partial) as z:
-            if z.testzip() is not None:
+            if job_control.zip_test(z) is not None:
                 raise ValueError("Контрольная проверка снимка не прошла.")
         partial.rename(archive)
     return archive

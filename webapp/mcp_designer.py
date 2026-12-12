@@ -18,6 +18,7 @@ import uuid
 import designer_code
 from designer_agent import AgentClosed, AgentError, DesignerAgent
 import engine
+from mcp_access import CONFIG_READ, CONFIG_WRITE, DATA_READ, DATA_WRITE, Denied, lookup
 
 
 LEASE_SECONDS = 15 * 60
@@ -101,6 +102,41 @@ TOOLS = {
                                     dict(dir_name=TEXT, path=TEXT, offset=OFFSET, limit=LIMIT), ("path",)),
 }
 
+AGENT_TOOLS = ("agent_start", "agent_stop", "agent_status", "agent_list", "agent_env_info",
+               "agent_help", "infobase_connect", "infobase_disconnect")
+READ_TOOLS = ("agent_files", "cluster_diagnose", "config_dump_to_file", "config_dump_to_xml",
+              "extension_properties_get", "metadata_export", "metadata_list_modules", "metadata_read_module",
+              "metadata_search_code", "metadata_analyze_module")
+WRITE_TOOLS = ("config_load_from_file", "config_load_from_xml", "config_update_db",
+               "extension_create", "extension_delete", "extension_properties_set")
+REQUIRED_RIGHTS = {
+    **dict.fromkeys(READ_TOOLS, {CONFIG_READ}),
+    **dict.fromkeys(WRITE_TOOLS, {CONFIG_WRITE}),
+    "config_dump_ib": {CONFIG_READ, DATA_READ},
+    "config_restore_ib": {CONFIG_WRITE, DATA_WRITE},
+    "infobase_create": {CONFIG_WRITE, DATA_WRITE},
+    "agent_command": {CONFIG_WRITE},
+}
+
+
+def base_requirements(name):
+    if name in AGENT_TOOLS:
+        return ({CONFIG_READ}, {CONFIG_WRITE})
+    return (REQUIRED_RIGHTS[name],)
+
+
+def permits(access, name, base_id=None):
+    if access.get("super_access"):
+        return True
+    grants = access["grants"]
+    rights = grants.values() if base_id is None else [grants.get(base_id, ())]
+    if access["legacy"] is not None:
+        return (bool(access["legacy"]) and (not TOOLS[name].admin or access["legacy"] == "admin")
+                and any(rights))
+    if name == "agent_command" and access.get("tools") is None:
+        return False
+    return any(needed.issubset(group) for group in rights for needed in base_requirements(name))
+
 
 def schema(spec):
     fields = dict(spec.fields)
@@ -156,11 +192,6 @@ def checked(result):
     return result
 
 
-def active_access(db, owner):
-    row = db.execute("SELECT value FROM settings WHERE key='mcp_access'").fetchone()
-    return row is not None and json.loads(row[0]).get("digest") == owner
-
-
 def prepare(db):
     db.execute("CREATE TABLE IF NOT EXISTS designer_reservations (base_id TEXT PRIMARY KEY)")
     db.execute("DELETE FROM designer_reservations")
@@ -194,10 +225,10 @@ class DesignerTools:
         if not sessions:
             return
         with self.desk.db() as db:
-            row = db.execute("SELECT value FROM settings WHERE key='mcp_access'").fetchone()
-        owner = json.loads(row[0]).get("digest") if row else None
+            active = {agent.owner: lookup(db, agent.owner) for _, agent in sessions}
         for base_id, agent in sessions:
-            if not (shutdown or agent.owner != owner or not agent.alive
+            access = active[agent.owner]
+            if not (shutdown or access is None or not permits(access, "agent_start", base_id) or not agent.alive
                     or time.monotonic() - agent.last_used >= LEASE_SECONDS):
                 continue
             lock = self.base_lock(base_id)
@@ -214,11 +245,12 @@ class DesignerTools:
         self.desk.wake.set()
 
     def allowed_base(self, db, base_id, access):
-        if base_id not in access["base_ids"] or not active_access(db, access["digest"]):
-            raise ValueError("Информационная база недоступна этому клиенту.")
+        active = lookup(db, access["digest"])
+        if active is None or not (active.get("super_access") or base_id in active["grants"]):
+            raise Denied("Информационная база недоступна этому клиенту.")
         row = db.execute("SELECT * FROM bases WHERE id=? AND kind IN ('file','server')", (base_id,)).fetchone()
         if not row:
-            raise ValueError("Информационная база недоступна этому клиенту.")
+            raise Denied("Информационная база недоступна этому клиенту.")
         return dict(row)
 
     def reserve(self, base_id, access):
@@ -255,12 +287,12 @@ class DesignerTools:
 
     def call(self, access, name, args):
         spec = TOOLS[name]
-        if not access.get("designer") or spec.admin and access["designer"] != "admin":
-            raise ValueError("Токену не предоставлен доступ к этому инструменту Конфигуратора.")
         check_args(spec, args)
+        if not permits(access, name, args.get("base_id")):
+            raise Denied("Токену не предоставлен доступ к этому инструменту Конфигуратора для выбранной базы.")
         if not spec.base:
             agents = [item.status() for base_id, item in self.snapshots()
-                      if base_id in access["base_ids"] and item.owner == access["digest"] and item.alive]
+                      if permits(access, "agent_status", base_id) and item.owner == access["digest"] and item.alive]
             result = dict(agents=agents)
             if name == "agent_env_info":
                 result.update(platforms=[Path(p).parent.parent.name for p in self.desk.platforms],
@@ -281,11 +313,19 @@ class DesignerTools:
             base = self.allowed_base(db, base_id, access)
         workspace = self.desk.root / "mcp-designer" / base_id
         agent = self.agents.get(base_id)
-        if agent and (not agent.alive or agent.owner != access["digest"]):
+        if agent and not agent.alive:
             self.remove_agent(base_id)
             agent = None
         if name == "agent_status":
-            return agent.status() if agent else dict(base_id=base_id, alive=False, connected=False)
+            return (agent.status() if agent and agent.owner == access["digest"]
+                    else dict(base_id=base_id, alive=False, connected=False))
+        if agent and agent.owner != access["digest"]:
+            with self.desk.db() as db:
+                active = lookup(db, agent.owner)
+            if active is not None:
+                raise Denied("Конфигуратор базы занят другим токеном.")
+            self.remove_agent(base_id)
+            agent = None
         if name == "agent_stop":
             if agent:
                 self.remove_agent(base_id, args.get("graceful", True))
@@ -503,9 +543,14 @@ def dump_file(agent, command, filename, target, timeout):
 
 
 def backup_before_change(agent, timeout):
-    name = "before-" + uuid.uuid4().hex + ".dt"
-    dump_file(agent, "infobase-tools dump-ib", name, agent.files / name, timeout)
+    name, target = file_argument(agent, {}, agent_backup_name(agent, "before-change"), suffixes=(".dt",))
+    dump_file(agent, "infobase-tools dump-ib", name, target, timeout)
     return name
+
+
+def agent_backup_name(agent, purpose):
+    relative = engine.backup_location(agent.base["name"], agent.base_id, uuid.uuid4().hex, purpose, "dt")
+    return (Path("backups") / relative).as_posix()
 
 
 def run_tool(agent, name, args):
@@ -551,7 +596,8 @@ def run_tool(agent, name, args):
                        "--update-dump-info", "--update-config-dump-info"))
         return checked(agent.run(command, timeout))
     if name == "config_dump_ib":
-        filename, target = file_argument(agent, args, "base.dt", suffixes=(".dt",))
+        default = None if "file_name" in args else agent_backup_name(agent, "backup")
+        filename, target = file_argument(agent, args, default, suffixes=(".dt",))
         return dump_file(agent, "infobase-tools dump-ib", filename, target, timeout)
     if name == "config_update_db":
         command = ("config update-db-cfg" + (" --dynamic-enable" if args.get("dynamic", True) else " --dynamic-disable")

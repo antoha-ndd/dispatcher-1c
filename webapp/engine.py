@@ -5,9 +5,10 @@ import codecs
 import ctypes
 from contextlib import contextmanager
 from ctypes import wintypes
+from datetime import datetime
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ import zipfile
 from xml.etree import ElementTree
 
 import com_bridge
+import job_control
 import job_reports
 
 
@@ -28,6 +30,7 @@ DESIGNER_OPERATIONS = {
     "/DumpDBCfgList": "Чтение списка конфигураций и расширений",
     "/DumpConfigToFiles": "Чтение метаданных конфигурации", "/CompareCfg": "Сравнение конфигураций",
     "/UpdateCfg": "Загрузка обновления конфигурации", "/LoadCfg": "Загрузка конфигурации из CF",
+    "/RollbackCfg": "Возврат к конфигурации БД",
     "/UpdateDBCfg": "Применение конфигурации к БД", "/IBCheckAndRepair": "Проверка и обслуживание БД",
     "/ConfigurationRepositoryReport": "История хранилища конфигурации",
     "/ConfigurationRepositoryUpdateCfg": "Обновление из хранилища конфигурации",
@@ -311,7 +314,7 @@ def protect(data, decrypt=False):
 
 def sha(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return job_control.digest(stream,"sha256").hexdigest()
 
 
 @contextmanager
@@ -323,6 +326,7 @@ def staged_input(path, expected, folder):
             with path.open("rb") as source,staged.open("xb") as target:
                 digest=hashlib.sha256()
                 while block:=source.read(1024*1024):
+                    job_control.check()
                     target.write(block)
                     digest.update(block)
             if digest.hexdigest()!=expected:
@@ -334,7 +338,7 @@ def create_empty(platform,location,log,*,timeout=None,locale=None):
     with job_reports.step(log.parent,"Создание пустой файловой базы",method="1С",code="CREATEINFOBASE") as stage:
         with follow_platform_output(log,"1С"):
             connection="File=.;"+(f"Locale={locale};" if locale else "")
-            result=subprocess.run([platform,"CREATEINFOBASE",connection,"/Out",str(log),
+            result=job_control.run([platform,"CREATEINFOBASE",connection,"/Out",str(log),
                                    "/DisableStartupDialogs","/DisableStartupMessages"],cwd=location,
                                   stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                   creationflags=subprocess.CREATE_NO_WINDOW,
@@ -400,8 +404,13 @@ def _bsp_session(base,platform,folder,mode,minimum,stage):
                 stage.update(status="warning",output="Минимальное время ожидания истекло. Клиент 1С продолжает работу.")
                 return stage["output"]
         else:
-            code=subprocess.run(cmd,cwd=folder,stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode
+            try:
+                code=job_control.run(cmd,cwd=folder,stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode
+            except job_control.Interrupted:
+                if secrets and log.is_file():
+                    log.write_text(redact_output(read_text(log),secrets),encoding="utf-8")
+                raise
     output=redact_output(read_text(log),secrets) if log.is_file() else ""
     if log.is_file() and secrets:
         log.write_text(output,encoding="utf-8")
@@ -411,15 +420,15 @@ def _bsp_session(base,platform,folder,mode,minimum,stage):
     return output[-1000:]
 
 
-def designer(base, platform, args, folder, step, *, timeout=None):
+def designer(base, platform, args, folder, step, *, timeout=None, full_output=False):
     commands=[arg for arg in args if isinstance(arg,str) and arg in DESIGNER_OPERATIONS]
     title=("Автоматический откат из предоперационной DT" if step=="auto-rollback" else
            " и ".join(DESIGNER_OPERATIONS[arg] for arg in commands) or "Операция Конфигуратора")
     with job_reports.step(folder,title,method="Конфигуратор",code=step) as stage:
-        return _designer(base,platform,args,folder,step,stage,timeout)
+        return _designer(base,platform,args,folder,step,stage,timeout,full_output=full_output)
 
 
-def _designer(base, platform, args, folder, step, stage, timeout):
+def _designer(base, platform, args, folder, step, stage, timeout, *, full_output=False):
     if not platform or not Path(platform).is_file():
         raise ValueError("Не найдена выбранная платформа 1С.")
     if base["kind"] == "file" and not (Path(base["connection"]) / "1Cv8.1CD").is_file():
@@ -433,10 +442,14 @@ def _designer(base, platform, args, folder, step, stage, timeout):
             "/Out", str(log), "/DumpResult", str(result)]
     try:
         with follow_platform_output(log,"Конфигуратор",secrets):
-            process = subprocess.run(cmd, cwd=folder, stdin=subprocess.DEVNULL,
+            process = job_control.run(cmd, cwd=folder, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      creationflags=subprocess.CREATE_NO_WINDOW,
                                      **({"timeout":timeout} if timeout is not None else {}))
+    except job_control.Interrupted:
+        if secrets and log.is_file():
+            log.write_text(redact_output(read_text(log),secrets),encoding="utf-8")
+        raise
     except subprocess.TimeoutExpired:
         raise subprocess.TimeoutExpired("Конфигуратор 1С", timeout) from None
     stage["exit_code"]=process.returncode
@@ -453,7 +466,7 @@ def _designer(base, platform, args, folder, step, stage, timeout):
         stage["output_logged"]=True
     if process.returncode or result_code != "0":
         raise ValueError(f"{step}: код процесса {process.returncode}, результат платформы: {stage['platform_result']}. {msg[-1600:]}")
-    return msg[-1800:]
+    return msg if full_output else msg[-1800:]
 
 
 def make_dump(base, platform, folder, label, extension="dt"):
@@ -583,9 +596,9 @@ def compress_dump(path):
     partial=target.with_suffix(".zip.partial")
     try:
         with zipfile.ZipFile(partial, "x", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-            archive.write(path, path.name)
+            job_control.zip_write(archive,path,path.name)
         with zipfile.ZipFile(partial) as archive:
-            if archive.testzip() is not None:
+            if job_control.zip_test(archive) is not None:
                 raise ValueError("Контрольная проверка ZIP не прошла.")
         partial.replace(target)
     finally:
@@ -593,7 +606,32 @@ def compress_dump(path):
     return target
 
 
-def deliver(path, destination, job_id):
+def backup_location(base_name, base_id, job_id, purpose, extension, *, created=None):
+    name = re.sub(r'[^\w .()-]+', "_", base_name).strip(" .")[:32].rstrip(" .") or "База"
+    if PureWindowsPath(name).is_reserved():
+        name = "_" + name
+    created = datetime.now() if created is None else created
+    day = created.date().isoformat()
+    stamp = created.strftime("%H-%M-%S_%f")
+    return Path(f"{name} [{base_id[:8]}]", day, f"{name}_{day}_{stamp}_{purpose}_{job_id[:12]}.{extension}")
+
+
+def backup_relative_path(path, job_id):
+    if path.parent.parent.parent.name != "backups":
+        return None
+    base, day = path.parent.parent.name, path.parent.name
+    if not re.fullmatch(r".+ \[[a-f0-9]{8}\]", base) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return None
+    name = base.rsplit(" [", 1)[0]
+    pattern = (re.escape(f"{name}_{day}_") + r"\d{2}-\d{2}-\d{2}_\d{6}_[a-z-]+_"
+               + re.escape(job_id[:12]) + r"\.(dt|zip|bak|pgdump|cf)")
+    if re.fullmatch(pattern, path.name):
+        return Path(base, day, path.name)
+    return None
+
+
+def deliver(path, destination, job_id, *, relative=None):
+    relative = relative or Path(job_id + "-" + path.name)
     if destination.startswith("rclone:"):
         remote = destination.removeprefix("rclone:").rstrip("/")
         if not re.fullmatch(r"[\w .-]+:[^\r\n]*", remote) or remote.startswith("-"):
@@ -602,22 +640,26 @@ def deliver(path, destination, job_id):
         binary = str(bundled) if bundled.is_file() else (shutil.which("rclone") or str(Path(os.environ["LOCALAPPDATA"])/"Dispatcher1C/tools/rclone.exe"))
         if not Path(binary).is_file():
             raise ValueError("Для этого назначения нужен rclone с настроенным подключением.")
-        dest = remote + ("" if remote.endswith(":") else "/") + job_id + "-" + path.name
-        outcome = subprocess.run([binary, "copyto", "--immutable", "--", str(path), dest],
-                                 creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True)
+        dest = remote + ("" if remote.endswith(":") else "/") + relative.as_posix()
+        outcome = job_control.run([binary, "copyto", "--immutable", "--", str(path), dest],
+                                  creationflags=subprocess.CREATE_NO_WINDOW,capture_output=True,timeout=3600)
         if outcome.returncode:
             raise ValueError(f"rclone завершился с кодом {outcome.returncode}.")
         return dest
     target = Path(destination)
     if not target.is_absolute() or not target.is_dir():
         raise ValueError("Каталог доставки недоступен.")
-    final = target / (job_id + "-" + path.name)
-    if final.exists() and sha(path) == sha(final):
-        return str(final)
-    with tempfile.NamedTemporaryFile(dir=target, delete=False) as tmp:
+    final = target / relative
+    final.parent.mkdir(parents=True, exist_ok=True)
+    if final.exists():
+        if sha(path) == sha(final):
+            return str(final)
+        raise ValueError("Файл назначения уже существует с другой контрольной суммой.")
+    with tempfile.NamedTemporaryFile(dir=final.parent, delete=False) as tmp:
         partial = Path(tmp.name)
     try:
-        shutil.copyfile(path, partial)
+        with path.open("rb") as source,partial.open("wb") as target_stream:
+            job_control.copy_stream(source,target_stream)
         if sha(path) != sha(partial):
             raise ValueError("Контрольные суммы исходной и доставленной копий различаются.")
         partial.rename(final)
@@ -651,7 +693,7 @@ def download(url, folder):
         with opener.open(url, timeout=60) as response, path.open("xb") as out:
             if "html" in response.headers.get("Content-Type","").lower():
                 raise ValueError("Сервер вернул HTML вместо пакета.")
-            shutil.copyfileobj(response, out, length=1024*1024)
+            job_control.copy_stream(response,out)
             expected = response.headers.get("Content-Length")
             if not out.tell() or (expected and out.tell() != int(expected)):
                 raise ValueError("Файл загружен не полностью.")

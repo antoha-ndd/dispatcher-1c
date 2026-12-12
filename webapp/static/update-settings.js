@@ -8,6 +8,7 @@
   const directories = new Set(["download_dir","test_source_dir","patch_dir","backup_dir","repo_path"])
   const validKey = /^[a-z][a-z0-9_]*$/
   const defaults = new WeakMap()
+  const beforeSearch = new WeakMap()
   let nextId = 0
 
   function escape(value) {
@@ -79,13 +80,14 @@
     const helpId = notes.length ? id + "-help" : ""
     const picker = spec.kind==="paths" ? "folders" : spec.key==="extension_files" ? "extension" :
       directories.has(spec.key) ? "folder" : spec.kind==="path" ? "file" : ""
-    const input = control(spec, value, scope, id, helpId, own)
+    const sourceId = !secret && ["base","group"].includes(scope) ? id + "-source" : ""
+    const input = control(spec, value, scope, id, [helpId,sourceId].filter(Boolean).join(" "), own)
     return '<div class="up-field" data-up-key="' + escape(spec.key) + '" data-up-kind="' + escape(spec.kind) +
       '" data-up-own="' + (own ? "1" : "0") + '">' +
-      '<label class="up-label" for="' + id + '">' + escape(spec.label) + "</label>" +
-      (picker ? window.pathControl(input,picker) : input) +
+      '<div class="up-description"><label class="up-label" for="' + id + '">' + escape(spec.label) + "</label>" +
       (helpId ? '<small class="up-help" id="' + helpId + '">' + escape(notes.join(" ")) + "</small>" : "") +
-      "</div>"
+      '</div><div class="up-value">' + (picker ? window.pathControl(input,picker) : input) +
+      (sourceId ? '<small class="up-source" data-up-source id="' + sourceId + '"></small>' : "") + '</div></div>'
   }
 
   function render(schema, values = {}, scope = "global") {
@@ -104,14 +106,32 @@
       groups.get(group).push(row(spec, selected, scope, id + "-" + fields++))
     }
     if (!fields) return '<section class="update-settings" data-update-settings="' + scope + '"><p>Для этого уровня нет параметров.</p></section>'
-    const filter = '<label class="up-search" for="' + id + '-search">Найти параметр</label>' +
-      '<input class="up-control up-search-input" type="search" data-up-search id="' + id +
-      '-search" placeholder="Название или раздел" autocomplete="off">'
-    const inheritance = scope === "global" ? "" :
-      '<p class="up-note">Пустые поля наследуют настройки предыдущего уровня. Чтобы выключить настройку только здесь, выберите «Выключено».</p>'
-    return '<section class="update-settings" data-update-settings="' + scope + '">' + inheritance + filter +
-      tabs(id,[...groups].map(([group,rows])=>[group,rows.join("")]),"Группы настроек обновления")+
-      '<p class="up-note" data-up-empty role="status" hidden>Подходящих параметров нет.</p></section>'
+    const search = '<div class="up-searchbar"><input class="up-control" type="search" data-up-search ' +
+      'aria-label="Найти параметр" placeholder="Найти параметр или раздел" autocomplete="off">' +
+      '<button type="button" data-up-reset aria-label="Сбросить поиск" title="Сбросить поиск" hidden>×</button></div>'
+    const sections = [...groups].map(([group,rows]) =>
+      '<details class="up-section"><summary><span class="up-section-name">' + escape(group) +
+      '</span><span class="up-count" aria-hidden="true">' + rows.length + '</span></summary>' +
+      '<div class="up-rows">' + rows.join("") + '</div></details>').join("")
+    return '<section class="update-settings" data-update-settings="' + scope + '">' + search +
+      '<p class="up-note" data-up-result role="status"></p><div class="up-sections">' + sections + '</div></section>'
+  }
+
+  function showInheritance(root, schema, globalValues, groupValues, groupName) {
+    if (!root) return
+    const definitions = new Map(schema.map(spec => [spec.key, spec]))
+    for (const sourceNote of root.querySelectorAll("[data-up-source]")) {
+      const spec = definitions.get(sourceNote.closest("[data-up-key]").dataset.upKey)
+      const fromGroup = Object.hasOwn(groupValues, spec.key)
+      const source = fromGroup ? "Группа «" + groupName + "»" :
+        spec.scopes.includes("global") ? "Общие настройки" : "По умолчанию"
+      const value = fromGroup ? groupValues[spec.key] : globalValues[spec.key] ?? spec.default
+      let label = displayValue(value, spec.kind)
+      if (Array.isArray(value) && value.length > 1) label = value[0] + " (ещё " + (value.length - 1) + ")"
+      if (spec.kind === "bool") label = value ? "Включено" : "Выключено"
+      if (spec.kind === "choice") label = spec.choices.find(item=>item.value===value)?.label || label
+      sourceNote.textContent = source + " · " + (label || "не задано")
+    }
   }
 
   function tabs(id, groups, label) {
@@ -128,8 +148,8 @@
     return value.toLocaleLowerCase("ru").replace(/ё/g, "е")
   }
 
-  function activate(root, selected) {
-    for (const tab of root.querySelectorAll('[role="tab"]')) {
+  function activate(list, selected) {
+    for (const tab of list.querySelectorAll('[role="tab"]')) {
       const active=tab===selected
       tab.tabIndex=active ? 0 : -1
       tab.setAttribute("aria-selected",String(active))
@@ -137,48 +157,65 @@
     }
   }
 
-  function filter(root, query) {
-    const words = normalize(query.trim()).split(/\s+/).filter(Boolean)
-    const selected=root.querySelector('[aria-selected="true"]')
-    if (words.length && !root.dataset.previousTab) root.dataset.previousTab=selected?.id || ""
-    for (const group of root.querySelectorAll("[data-up-group]")) {
-      const fields = [...group.querySelectorAll("[data-up-key]")]
+  function filter(root) {
+    const words = normalize(root.querySelector("[data-up-search]").value.trim()).split(/\s+/).filter(Boolean)
+    const groups = [...root.querySelectorAll(".up-section")]
+    if (words.length && !beforeSearch.has(root))
+      beforeSearch.set(root, new Set(groups.filter(group=>group.open)))
+    let total = 0
+    for (const group of groups) {
+      const name = group.querySelector(".up-section-name").textContent
       let matches = 0
-      for (const field of fields) {
+      for (const field of group.querySelectorAll("[data-up-key]")) {
         const label = field.querySelector(".up-label").textContent
         const help = field.querySelector(".up-help")?.textContent || ""
-        const text = normalize(group.dataset.upGroup + " " + label + " " + help + " " + field.dataset.upKey)
-        const match = words.every(word => text.includes(word))
+        const text = normalize(name + " " + label + " " + help + " " + field.dataset.upKey)
+        const match = !field.hasAttribute("data-up-unavailable") && words.every(word => text.includes(word))
         field.hidden = !match
         if (match) matches++
       }
-      document.getElementById(group.getAttribute("aria-labelledby")).hidden=!matches
+      group.querySelector(".up-count").textContent = matches
+      group.hidden = !matches
+      if (words.length) group.open = !!matches
+      else if (beforeSearch.has(root)) group.open = beforeSearch.get(root).has(group)
+      total += matches
     }
-    const first=root.querySelector('[role="tab"]:not([hidden])')
-    const previous=!words.length && document.getElementById(root.dataset.previousTab)
-    if (!words.length) delete root.dataset.previousTab
-    activate(root,first && (previous || (selected && !selected.hidden ? selected : first)))
-    root.querySelector("[data-up-empty]").hidden=!!first
+    if (!words.length) beforeSearch.delete(root)
+    root.querySelector("[data-up-reset]").hidden = !words.length
+    root.querySelector("[data-up-result]").textContent = !words.length ? "" :
+      total ? "Найдено параметров: " + total : "Подходящих параметров нет."
+  }
+
+  function setServerFields(root, server) {
+    if (!root?.querySelector("[data-up-search]") || root.dataset.server === String(server)) return
+    root.dataset.server = String(server)
+    for (const field of root.querySelectorAll('[data-up-key="maxdop"],[data-up-key="maxdop_enabled"]')) {
+      field.toggleAttribute("data-up-unavailable",!server)
+      field.querySelector("[data-up-control]").disabled = !server
+    }
+    filter(root)
   }
 
   function reveal(input) {
     const root = input.closest("[data-update-settings]")
-    const search = root.querySelector("[data-up-search]")
+    const search = root?.querySelector("[data-up-search]")
     if (search?.value) {
       search.value = ""
-      filter(root, "")
+      filter(root)
     }
-    const panel=input.closest("[data-up-group]")
-    if (panel) activate(root,document.getElementById(panel.getAttribute("aria-labelledby")))
-    // The host can also place the entire editor in a collapsed details element.
+    // Reveal every enclosing tab and disclosure, including the host base card.
     for (let node = input.parentElement; node; node = node.parentElement) {
       if (node.tagName === "DETAILS") node.open = true
+      if (node.matches("[data-up-group]")) {
+        const tab=document.getElementById(node.getAttribute("aria-labelledby"))
+        activate(tab.parentElement,tab)
+      }
     }
   }
 
   document.addEventListener("input", event => {
     const input = event.target
-    if (input.matches("[data-up-search]")) filter(input.closest("[data-update-settings]"), input.value)
+    if (input.matches("[data-up-search]")) filter(input.closest("[data-update-settings]"))
     if (input.matches("[data-up-control]")) input.setCustomValidity("")
   })
 
@@ -198,17 +235,31 @@
     const index=tabs.indexOf(tab)
     const target=event.key==="Home" ? tabs[0] : event.key==="End" ? tabs.at(-1) :
       tabs[(index+(event.key==="ArrowRight" ? 1 : -1)+tabs.length)%tabs.length]
-    activate(tab.closest("[data-update-settings]"),target)
+    activate(tab.parentElement,target)
     target.focus()
   })
 
   document.addEventListener("click",event=>{
+    const reset=event.target.closest("[data-up-reset]")
+    if (reset) {
+      const root=reset.closest("[data-update-settings]")
+      const input=root.querySelector("[data-up-search]")
+      input.value=""
+      filter(root)
+      input.focus()
+    }
     const tab=event.target.closest(".up-tabs [role=tab]")
-    if (tab) activate(tab.closest("[data-update-settings]"),tab)
+    if (tab) activate(tab.parentElement,tab)
   })
 
   document.addEventListener("invalid", event => {
-    if (event.target.matches("[data-up-control]") || event.target.closest('[data-update-settings="basic"] [data-up-group]'))
+    if (event.target.closest(".base-editor")) {
+      if (event.target===event.target.form.querySelector("input:invalid, select:invalid, textarea:invalid"))
+        reveal(event.target)
+      return
+    }
+    if (event.target.matches("[data-up-control]") ||
+      event.target.closest(':is([data-update-settings="basic"],[data-update-settings="archive-storage"]) [data-up-group]'))
       reveal(event.target)
   }, true)
 
@@ -249,6 +300,7 @@
     const scope = root.dataset.updateSettings
     const output = []
     for (const field of area.querySelectorAll("[data-up-key]")) {
+      if (field.hasAttribute("data-up-unavailable")) continue
       const key = field.dataset.upKey
       const kind = field.dataset.upKind
       const input = field.querySelector("[data-up-control]")
@@ -263,7 +315,7 @@
         input.reportValidity()
         throw new Error("Проверьте поле «" + field.querySelector(".up-label").textContent + "».")
       }
-      if (scope === "global" && value === initial(input).trim()) continue
+      if (scope !== "run" && value === initial(input).trim()) continue
       if (scope !== "global" && !value) {
         if (scope !== "run" && field.dataset.upOwn === "1") output.push([key, null])
         continue
@@ -282,5 +334,5 @@
     return Object.fromEntries(output)
   }
 
-  window.updateSettings = Object.freeze({render, read, tabs})
+  window.updateSettings = Object.freeze({render, read, tabs, showInheritance, setServerFields})
 })()

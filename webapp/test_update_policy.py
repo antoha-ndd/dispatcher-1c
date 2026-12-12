@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from app import Desk
+from app import Desk, uid
+import engine
 import update_policy
 import maintenance
 import releases
@@ -48,7 +49,9 @@ class UpdatePolicyTests(unittest.TestCase):
         self.assertEqual(len(notes),1)
 
     def test_group_schedule_enqueues_once_and_mutation_requires_confirmation(self):
-        data=dict(name="Группа",time="08:00",base_ids=[self.base],actions=["update_chain"],days=[0],retries=1)
+        data=dict(name="Группа",time="08:00",base_ids=[self.base],actions=["update_latest"],days=[0],retries=1)
+        with self.assertRaisesRegex(ValueError,"Выберите операции"):
+            self.desk.post("/api/group-schedules",dict(data,actions=["update_chain"],confirm=True))
         with self.assertRaisesRegex(ValueError,"Подтвердите"):
             self.desk.post("/api/group-schedules",data)
         self.desk.post("/api/group-schedules",dict(data,confirm=True))
@@ -61,6 +64,39 @@ class UpdatePolicyTests(unittest.TestCase):
             jobs=list(db.execute("SELECT * FROM jobs"))
         self.assertEqual(len(jobs),1)
         self.assertEqual(json.loads(jobs[0]["args"])["retries"],0)
+
+    def test_editing_daily_schedule_keeps_state_and_enqueues_ordered_steps(self):
+        path=self.desk.root/"scheduled.cfu"
+        path.write_bytes(b"fixture")
+        package=self.desk.post("/api/packages",dict(path=str(path)))["id"]
+        with self.desk.db() as db:
+            db.execute("INSERT INTO schedules VALUES (?,?,?,?,?,?,?,1)",
+                       (uid(),self.base,"update","23:56",package,engine.sha(path),""))
+        before=self.desk.state()["schedules"][0]
+        identifier=before["id"]
+        self.desk.post("/api/schedules/toggle",dict(id=identifier,enabled=False))
+        data=dict(id=identifier,name="Копия и обновление",time=before["time"],base_ids=[self.base],
+                  days=list(range(7)),actions=["backup","update","reindex_db"],package_ids={"1":package})
+        with self.assertRaisesRegex(ValueError,"Подтвердите"):
+            self.desk.post("/api/group-schedules/edit",data)
+        self.assertEqual(self.desk.state()["schedules"][0]["id"],identifier)
+        result=self.desk.post("/api/group-schedules/edit",dict(data,confirm=True))
+        self.assertEqual(result["id"],identifier)
+        self.assertEqual(self.desk.state()["schedules"],[])
+        plan=self.desk.state()["group_schedules"][0]
+        self.assertFalse(plan["enabled"])
+        self.assertEqual(plan["actions"],data["actions"])
+        self.assertEqual(plan["packages"][1],dict(package_id=package,fingerprint=before["fingerprint"]))
+        self.desk.post("/api/group-schedules/toggle",dict(id=identifier,enabled=True))
+        with self.desk.db() as db:
+            self.desk.queue_group_schedules(db,datetime(2099,12,7,23,58))
+            rows=db.execute("SELECT action,args FROM jobs ORDER BY rowid").fetchall()
+        self.assertEqual([row["action"] for row in rows],data["actions"])
+        steps=[json.loads(row["args"]) for row in rows]
+        self.assertEqual([step["schedule_step"] for step in steps],[0,1,2])
+        self.assertEqual(len({step["schedule_run"] for step in steps}),1)
+        self.assertEqual(steps[1]["path"],str(path))
+        self.assertEqual(steps[1]["fingerprint"],before["fingerprint"])
 
     def test_release_profile_has_explicit_edition_transition(self):
         data=dict(product="Accounting",version="2.0.60.1",platform="8.3.27.2074",target_product="Accounting",target_edition="3.0")

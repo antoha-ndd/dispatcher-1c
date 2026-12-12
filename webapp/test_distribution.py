@@ -71,7 +71,7 @@ def verify_designer(rpc, cli, headers, root, base, register):
     empty = register("Новая база", root / "Новая папка")
     headers["Authorization"] = token("--designer-admin", base, empty)
     names = {tool["name"] for tool in rpc("tools/list")["tools"]}
-    assert len(names) == 31, names
+    assert len(names) == 32, names
     result = rpc("tools/call", dict(name="infobase_create", arguments=dict(base_id=empty, confirm=True, locale="ru_RU")))
     assert not result.get("isError") and (root / "Новая папка/1Cv8.1CD").is_file(), result
     assert call("agent_start")["alive"]
@@ -98,11 +98,12 @@ def verify_designer(rpc, cli, headers, root, base, register):
     assert call("extension_properties_set",name="ProbeExtension",active=False,confirm=True)["ok"]
     assert call("extension_delete",name="ProbeExtension",confirm=True)["ok"]
     assert call("config_update_db",confirm=True,dynamic=False)["backup"].endswith(".dt")
-    assert call("config_dump_ib",confirm=True)["file"] == "base.dt"
+    backup = call("config_dump_ib",confirm=True)["file"]
+    assert backup.startswith("backups/") and backup.endswith(".dt")
     assert call("extension_create",name="AfterBackup",name_prefix="AB_",confirm=True)["ok"]
-    assert call("config_restore_ib",confirm=True,file_name="base.dt")["backup"].endswith(".dt")
+    assert call("config_restore_ib",confirm=True,file_name=backup)["backup"].endswith(".dt")
     assert not call("agent_status")["alive"]
-    assert "base.dt" in {item["path"] for item in call("agent_files")["files"]}
+    assert backup in {item["path"] for item in call("agent_files")["files"]}
     for _ in range(10):
         response = rpc("tools/call", dict(name="agent_start", arguments=dict(base_id=base)))
         if not response.get("isError"):
@@ -139,7 +140,7 @@ def verify(archive):
             with urllib.request.urlopen(url+path,timeout=10) as response:
                 return response.read()
         def cli(*args):
-            cmd=[os.environ["COMSPEC"],"/d","/c","dispatcher.cmd","--port",str(port),*args]
+            cmd=[os.environ["COMSPEC"],"/d","/c","dispatcher.cmd","--port",str(port),"--data",str(root/"profile"),*args]
             result=subprocess.run(cmd,cwd=app,capture_output=True,timeout=240)
             assert result.returncode==0,(result.stdout,result.stderr)
             return json.loads(result.stdout)
@@ -211,6 +212,21 @@ def verify(archive):
             modern_call={**modern_headers,"Mcp-Method":"tools/call","Mcp-Name":"list_infobases"}
             result=rpc("tools/call",params,modern_call)
             assert result["structuredContent"]["infobases"][0]["id"]==base
+            issue=urllib.request.Request(url+"/api/mcp/tokens",data=json.dumps(
+                dict(owner="Write probe",grants={base:["data_write"]})).encode(),
+                headers={"Content-Type":"application/json","X-CSRF":state["token"]})
+            with urllib.request.urlopen(issue,timeout=15) as response:
+                writer_headers={**headers,"Authorization":"Bearer "+json.load(response)["token"]}
+            item=str(uuid.uuid4())
+            write_args=dict(base_id=base,catalog="Probe",item_id=item,fields={"Description":"Created"},confirm=True)
+            def write(**options):
+                return rpc("tools/call",dict(name="write_catalog_item",arguments={**write_args,**options}),writer_headers)
+            assert write(create=True)["structuredContent"]["created"]
+            assert write(create=True)["isError"]
+            assert write(fields={"Description":"Updated"})["structuredContent"]["ok"]
+            stored=rpc("tools/call",dict(name="query_infobase",arguments={
+                "base_id":base,"query":"SELECT Description FROM Catalog.Probe"}))
+            assert stored["structuredContent"]["rows"]==[["Updated"]]
             verify_designer(rpc, cli, headers, root, base, register)
             assert cli("mcp-token","--revoke","--data",str(root/"profile"))=={"revoked":True}
             assert rpc("tools/list")==401

@@ -1,6 +1,11 @@
 """Local Designer agent process and its authenticated command channel."""
+import base64
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import hashlib
+import hmac
+import io
 import json
 import os
 from pathlib import Path
@@ -71,6 +76,74 @@ def ssh_library():
     if paramiko.__version__.split(".", 1)[0] != "4":
         raise AgentError("Для SSH агента 1С требуется Paramiko 4 из agent-requirements.txt.")
     return paramiko
+
+
+def fingerprint(key):
+    digest=base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode("ascii").rstrip("=")
+    return "SHA256:"+digest
+
+
+def validate_fingerprint(value):
+    if not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}",value):
+        raise ValueError("Укажите проверенный отпечаток ключа SSH-сервера в формате SHA256.")
+    return value
+
+
+def verify_fingerprint(key,expected):
+    actual=fingerprint(key)
+    if not hmac.compare_digest(actual,expected):
+        raise ValueError("Ключ SSH-сервера изменился или не совпадает. Получен "+actual+".")
+
+
+@contextmanager
+def exchange(host, ssh_port, opened=None):
+    ssh=ssh_library()
+    try:
+        sock=socket.create_connection((host,ssh_port),timeout=7)
+    except OSError as exc:
+        raise ValueError("SSH-сервер недоступен. Проверьте адрес и порт.") from exc
+    with sock:
+        sock.setsockopt(socket.SOL_SOCKET,socket.SO_KEEPALIVE,1)
+        if hasattr(socket,"SIO_KEEPALIVE_VALS"):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS,(1,30000,5000))
+        with ssh.Transport(sock) as transport:
+            if opened:
+                opened(transport)
+            transport.banner_timeout=7
+            transport.auth_timeout=8
+            try:
+                transport.start_client(timeout=9)
+                key=transport.get_remote_server_key()
+            except (OSError, EOFError, ssh.SSHException) as exc:
+                raise ValueError("SSH-сервер не завершил обмен ключами.") from exc
+            yield ssh,transport,key
+
+
+def clean_private_key_text(contents):
+    return b"\n".join(line.strip().strip(b"\\").strip()
+                       for line in contents.strip().removeprefix(b"\xef\xbb\xbf").splitlines())
+
+
+def parse_private_key(ssh, contents, passphrase=None):
+    from cryptography.exceptions import UnsupportedAlgorithm
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+    contents=clean_private_key_text(contents)
+    loader=(serialization.load_ssh_private_key if contents.startswith(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+            else serialization.load_pem_private_key)
+    try:
+        key=loader(contents,passphrase)
+        key_type=next((kind for algorithm,kind in (
+            (rsa.RSAPrivateKey,ssh.RSAKey),(ec.EllipticCurvePrivateKey,ssh.ECDSAKey),
+            (ed25519.Ed25519PrivateKey,ssh.Ed25519Key)) if isinstance(key,algorithm)),None)
+        if key_type is None:
+            raise ValueError("Unsupported key type")
+        normalized=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.OpenSSH,
+                                     serialization.NoEncryption())
+        return key_type.from_private_key(io.StringIO(normalized.decode("ascii"))),normalized
+    except (ValueError,TypeError,UnsupportedAlgorithm,ssh.SSHException):
+        raise ValueError("Проверьте закрытый ключ SSH и пароль к нему. Поддерживаются RSA, Ed25519 и ECDSA.") from None
 
 
 def available_port():

@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import zipfile
+import job_control
 
 
 def files(root):
@@ -23,13 +24,15 @@ def files(root):
 
 
 @contextmanager
-def hold_readonly(path):
+def hold_readonly(path, *, exclusive=False):
     kernel=ctypes.WinDLL("kernel32",use_last_error=True)
     create=kernel.CreateFileW
     create.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
     create.restype=wintypes.HANDLE
-    handle=create(str(path),0x80000000,1,None,3,0,None)
+    handle=create(str(path),0x80000000,0 if exclusive else 1,None,3,0,None)
     if handle==ctypes.c_void_p(-1).value:
+        if exclusive:
+            raise ctypes.WinError(ctypes.get_last_error())
         raise OSError(f"Файл занят или недоступен: {path.name}. Закройте пользователей базы 7.7.")
     try:
         yield
@@ -50,11 +53,11 @@ def archive(root,folder):
                 stack.enter_context(hold_readonly(path))
             with zipfile.ZipFile(partial,"x",compression=zipfile.ZIP_DEFLATED) as out:
                 for path in paths:
-                    out.write(path,path.relative_to(root).as_posix())
+                    job_control.zip_write(out,path,path.relative_to(root).as_posix())
             if files(root)!=paths:
                 raise ValueError("Состав файлов базы изменился во время архивации.")
         with zipfile.ZipFile(partial) as check:
-            if check.testzip() is not None:
+            if job_control.zip_test(check) is not None:
                 raise ValueError("Архив не прошёл проверку ZIP.")
         partial.rename(target)
     finally:

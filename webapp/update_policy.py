@@ -51,10 +51,10 @@ field("platform_unknown","Если минимальная версия неиз�
       choices=[("allow","Продолжить"),("error","Остановиться")])
 field("platform_mismatch","Если версия платформы ниже минимума","Платформа","choice","error",scopes=RUN,
       choices=[("error","Остановиться"),("warn","Предупреждение"),("skip_bsp","Предупреждение без запуска БСП")])
-field("session_mode","Политика занятых баз","Применение","choice","platform",scopes=RUN,
+field("session_mode","Политика занятых баз","Применение","choice","terminate",scopes=RUN,
       choices=[("platform","Штатная блокировка платформы"),("skip","Проверить и пропустить занятую"),("wait","Дождаться освобождения"),
-               ("cluster","Блокировать вход в кластерную базу"),("terminate","Блокировать вход и завершать сеансы")],
-      help="При выборе кластерного режима файловые базы используют штатную блокировку платформы.")
+               ("cluster","Блокировать вход в кластерную базу"),("terminate","Освободить базу перед работами")],
+      help="На сервере диспетчер завершает сеансы выбранной базы. В файловой базе устанавливает блокировку входа и ожидает выхода клиентов. В карточке можно отключить этот режим.")
 field("session_wait","Время на выход пользователей в минутах","Применение","int",5,maximum=120,scopes=RUN)
 field("session_message","Сообщение при блокировке","Применение",default="Обслуживание информационной базы 1С")
 field("publication_suspend","Сценарий приостановки публикации во время обновления","Применение","path",scopes=BASE)
@@ -95,10 +95,10 @@ field("rib_exchange","Сценарий получения изменений и�
       help="Локальный .ps1 вызывает настроенный штатный обмен базы. Затем диспетчер применяет полученную конфигурацию.")
 field("rib_com_method","COM-процедура обмена РИБ","Хранилище","com_method",scopes=BASE,
       help="ОбщийМодуль.Метод без аргументов. После завершения обмена диспетчер применяет полученную конфигурацию.")
-field("backup_copy","Дополнительная выгрузка после обновления","Контроль и копии","choice","off",scopes=RUN,
-      choices=[("off","По карточке"),("cf_step","CF после каждого релиза"),("dt_step","DT после каждого релиза"),
-               ("both_step","CF и DT после каждого релиза"),("cf_final","CF в конце"),("dt_final","DT в конце"),
-               ("both_final","CF и DT в конце")])
+field("backup_before","Архивировать базу перед обновлением","Контроль и копии","bool",True,scopes=RUN,
+      help="Одна копия DT перед первым пакетом на всю операцию обновления. Автоматический откат всегда требует этой копии.")
+field("backup_copy","Дополнительная выгрузка конфигурации","Контроль и копии","choice","off",scopes=RUN,
+      choices=[("off","Выключена"),("cf_step","CF после каждого релиза"),("cf_final","CF в конце")])
 field("backup_dir","Папка для дополнительных выгрузок","Контроль и копии","path")
 field("rollback","Автоматический откат DT при ошибке обновления","Контроль и копии","bool",False,scopes=RUN)
 field("check_before","Проверка базы перед обновлением","Контроль и копии","choice","off",scopes=RUN,
@@ -106,6 +106,7 @@ field("check_before","Проверка базы перед обновление�
 field("check_after","Проверка базы после обновления","Контроль и копии","choice","off",scopes=RUN,
       choices=[("off","Выключена"),("logical","Логическая целостность"),("refs","Логическая и ссылочная целостность"),("compress","Проверка и сжатие")])
 DEFINITIONS = {spec["key"]: spec for spec in SCHEMA}
+LEGACY_BACKUP_COPY = {"dt_step":"off","dt_final":"off","both_step":"cf_step","both_final":"cf_final"}
 RETIRED = ("notification", "smtp_host", "smtp_port", "smtp_login", "smtp_password", "smtp_sender", "smtp_recipient",
            "min_age", "unknown_age", "catalog_name", "com_agent", "rac_host", "rac_user", "rac_password",
            "merge_settings", "final_cf", "bsp_adapter", "before_operation", "before_lock", "before_update",
@@ -129,6 +130,8 @@ def validate(values, scope, *, deletions=False):
         elif kind == "int":
             valid = type(value) is int and spec["min"] <= value <= spec["max"]
         elif kind == "choice":
+            if key=="backup_copy" and isinstance(value,str):
+                value=LEGACY_BACKUP_COPY.get(value,value)
             valid = value in [item["value"] for item in spec["choices"]]
         elif kind in ("lines","paths"):
             valid = isinstance(value,list) and len(value)<=100 and all(
@@ -191,6 +194,8 @@ def settings(db,scope,owner="", *, secrets=False):
     for key in list(values):
         if key not in DEFINITIONS:
             del values[key]
+        elif key=="backup_copy":
+            values[key]=LEGACY_BACKUP_COPY.get(values[key],values[key])
         elif DEFINITIONS[key]["kind"]=="secret":
             if secrets:
                 values[key]=engine.protect(b64decode(values[key]),decrypt=True).decode()
@@ -225,4 +230,13 @@ def effective(db,base=None,override=None, *, secrets=False):
                     result[password]=""
             result.update(values)
     result.update({k:v for k,v in (override or {}).items() if k in DEFINITIONS and not (k=="modified" and v=="settings")})
+    if base is not None:
+        if not base["run_bsp"]:
+            result["bsp_mode"]="none"
+        elif result["bsp_mode"]=="inherit":
+            result["bsp_mode"]="client"
+        if result["session_mode"]=="terminate" and not base["force_terminate_sessions"]:
+            result["session_mode"]="platform"
+        result["force_terminate_sessions"]=base["kind"]=="server" and result["session_mode"]=="terminate"
+    result["backup_copy"]=LEGACY_BACKUP_COPY.get(result["backup_copy"],result["backup_copy"])
     return result

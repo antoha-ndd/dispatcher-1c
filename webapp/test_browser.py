@@ -1,12 +1,15 @@
 """Explicit Chromium acceptance run. Requires Python Playwright and its Chromium installation."""
 import json
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
+import zipfile
 
 from app import Desk, now, uid
 
@@ -18,12 +21,18 @@ def verify(root):
     for name in ("Учебная А","Учебная Б","Учебная В"):
         desk.post("/api/bases",dict(kind="file",name=name,connection=str(root/name)))
     desk.post("/api/bases",dict(kind="web",name="Веб-публикация",connection="https://example.test/1c/"))
+    (data/"mcp-os.json").write_text(json.dumps({"profiles":{"observer":{
+        "diagnostics":True,"roots":{"scripts":{"rights":["read"]}}
+    }}}),encoding="utf-8")
     server_profile=desk.post("/api/servers",dict(name="Тестовый кластер",host="cluster.example"))["id"]
     base_ids={base["name"]:base["id"] for base in desk.state()["bases"]}
     base=base_ids["Учебная А"]
+    # Keep background configuration reads deterministic on hosts with a local 1C platform.
+    for name in ("Учебная Б","Учебная В"):
+        desk.remember_configuration(base_ids[name],dict(Name="Демо",Version="1.0"))
     with desk.db() as db:
         db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
-                   (uid(),base_ids["Учебная Б"],"Учебная Б","check","success",now(),now(),"Другая база","{}"))
+                   (uid(),base_ids["Учебная Б"],"Учебная Б","check","error",now(),now(),"Проверка подключения не пройдена","{}"))
         db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",[
             (uid(),base,"Учебная А","check","success",now(),now(),f"Архивная строка {i}","{}") for i in range(305)])
     dt=root/"Внешняя копия.dt"
@@ -46,6 +55,14 @@ def verify(root):
                     break
             except OSError:
                 time.sleep(.1)
+        with urllib.request.urlopen(url+"/",timeout=10) as response:
+            assert response.status==200 and "WWW-Authenticate" not in response.headers
+        try:
+            with urllib.request.urlopen(url+"/api/settings",data=b"{}",timeout=10):
+                raise AssertionError("Принят запрос без токена CSRF.")
+        except urllib.error.HTTPError as error:
+            assert error.code==403
+            error.close()
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True,args=["--no-proxy-server"])
             page=browser.new_page()
@@ -103,19 +120,67 @@ def verify(root):
             dialog.get_by_text("Архивная строка 5",exact=True).wait_for()
             dialog.get_by_role("button",name="Закрыть").click()
             page.get_by_role("button",name="Новее").click()
+            page.get_by_label("Состояние",exact=True).select_option("failed")
+            expect(page.get_by_text("Проверка подключения не пройдена",exact=True)).to_be_visible()
+            assert page.locator("#content tbody tr").count()==1
+            page.get_by_label("Состояние",exact=True).focus()
+            with desk.db() as db:
+                db.execute("UPDATE jobs SET message='Ошибка подключения к кластеру' WHERE base_id=?",(base_ids["Учебная Б"],))
+            expect(page.get_by_text("Ошибка подключения к кластеру",exact=True)).to_be_visible(timeout=12000)
+            expect(page.get_by_label("Состояние",exact=True)).to_be_focused()
+            page.get_by_label("База",exact=True).select_option(base)
+            expect(page.get_by_text("Нет подходящих операций",exact=True)).to_be_visible()
+            page.reload()
+            expect(page.get_by_label("Состояние",exact=True)).to_have_value("failed")
+            page.get_by_role("link",name="Все операции").click()
             fits(320)
             page.set_viewport_size(dict(width=1280,height=800))
             page.goto(url+"/#bases")
             select_all=page.get_by_role("checkbox",name="Отметить все доступные базы в текущем списке")
             page.get_by_role("columnheader",name="Конфигурация",exact=True).wait_for()
             page.get_by_role("columnheader",name="Версия",exact=True).wait_for()
+            page.get_by_role("columnheader",name="Переходов до актуальной",exact=True).wait_for()
             for label in ("Последняя копия","Последняя операция","Последний отчёт"):
                 assert page.get_by_role("columnheader",name=label,exact=True).count()==0
             desk.remember_configuration(base,dict(Name="УчебнаяКонфигурация",Version="3.0.1.2"))
             base_row=page.get_by_role("row").filter(has_text="Учебная А")
             base_row.get_by_role("cell",name="УчебнаяКонфигурация",exact=True).wait_for(timeout=15000)
             assert base_row.get_by_role("cell",name="3.0.1.2",exact=True).is_visible()
-            assert page.locator("#nav a").count()==4
+            transitions=base_row.locator('[data-label="Переходов до актуальной"]')
+            expect(transitions).to_have_text("—")
+            with desk.db() as db:
+                db.execute("INSERT INTO its_registry_releases VALUES (?,?,?,?,?,?)",
+                           ("УчебнаяКонфигурация","3.0.1.2",desk.default,"3.0.9.4",now(),3))
+            expect(transitions).to_have_text("3",timeout=15000)
+            page.get_by_role("button",name="Есть обновления").click()
+            expect(page.locator("[data-registry-base]")).to_have_count(1)
+            expect(base_row).to_be_visible()
+            page.keyboard.press("/")
+            expect(page.locator("#base-search")).to_be_focused()
+            page.locator("#base-search").fill("3.0.9.4")
+            expect(base_row).to_be_visible()
+            page.locator("#registry-clear").click()
+            page.get_by_role("button",name="Требуют внимания",exact=False).click()
+            problem=page.locator("[data-registry-base]")
+            expect(problem).to_have_count(1)
+            problem.get_by_role("button",name="Ошибка",exact=True).press("Enter")
+            expect(dialog).to_contain_text("Ошибка подключения к кластеру")
+            page.keyboard.press("Escape")
+            expect(problem.get_by_role("button",name="Ошибка",exact=True)).to_be_focused()
+            page.get_by_role("button",name="Все базы",exact=False).click()
+            base_row.get_by_role("button",name="Учебная А",exact=True).click()
+            expect(dialog.get_by_text("Последняя резервная копия",exact=True)).to_be_visible()
+            dialog.get_by_role("button",name="Добавить расписание").click()
+            expect(dialog.locator('input[name="base_ids"]:checked')).to_have_count(1)
+            expect(dialog.locator('input[name="base_ids"]:checked')).to_have_value(base)
+            dialog.get_by_role("button",name="Закрыть").click()
+            lookup=page.get_by_role("searchbox",name="Найти базу")
+            lookup.fill("3.0.1.2")
+            expect(page.locator("[data-registry-base]")).to_have_count(1)
+            lookup.fill("Несуществующее название")
+            page.get_by_role("button",name="Сбросить фильтры").click()
+            expect(lookup).to_be_focused()
+            assert page.locator("#nav a").count()==5
             assert page.get_by_role("button",name="Архивировать выбранные",exact=True).count()==0
             archive_button=base_row.get_by_role("button",name="Архивировать",exact=True)
             assert archive_button.is_visible()
@@ -125,17 +190,27 @@ def verify(root):
                 assert base_row.get_by_role("button",name=label,exact=True).count()==0
             for width in (320,390,768,930,931,1024,1440):
                 fits(width)
+            page.get_by_role("button",name="Действия базы «Веб-публикация»").click()
+            web_menu=page.get_by_role("group",name="Действия базы «Веб-публикация»")
+            expect(web_menu.get_by_role("button",name="Диагностика")).to_have_count(0)
+            web_menu.get_by_role("button",name="Настройки базы").click()
+            expect(dialog.get_by_label("Адрес веб-публикации")).to_have_value("https://example.test/1c/")
+            expect(dialog.get_by_role("tab",name="Обновление",exact=True)).to_have_count(0)
+            dialog.get_by_role("button",name="Отмена").click()
             page.set_viewport_size(dict(width=320,height=850))
             menu_button=base_row.get_by_role("button",name="Действия базы «Учебная А»")
             menu=base_row.get_by_role("group",name="Действия базы «Учебная А»")
-            menu_button.click()
+            menu_button.press("ArrowDown")
             menu.wait_for()
+            expect(menu.get_by_role("button",name="Настройки базы")).to_be_focused()
+            page.keyboard.press("End")
+            expect(menu.get_by_role("button",name="Удалить из реестра")).to_be_focused()
             assert not dialog.is_visible()
             assert menu.evaluate("(el) => el.getBoundingClientRect().right <= innerWidth")
             page.keyboard.press("Escape")
             menu.wait_for(state="hidden")
             menu_button.click()
-            menu.get_by_role("button",name="Копии",exact=True).click()
+            menu.get_by_role("button",name="Копии и восстановление",exact=True).click()
             assert dialog.get_by_label("Куда восстановить").input_value()=="new"
             assert dialog.get_by_label("Новая папка").is_visible()
             assert dialog.get_by_role("button",name="Подключить файл DT").is_visible()
@@ -143,14 +218,79 @@ def verify(root):
             assert not dialog.get_by_label("Новая папка").is_visible()
             dialog.get_by_role("button",name="Закрыть").click()
             menu_button.click()
-            menu.get_by_role("button",name="Настройки",exact=True).click()
-            assert dialog.get_by_role("button",name="Изменить карточку",exact=True).is_visible()
-            assert dialog.get_by_role("button",name="Обновить из файла",exact=True).is_visible()
+            menu.get_by_role("button",name="Настройки базы",exact=True).click()
+            expect(dialog.get_by_role("heading",name="Настройки базы · Учебная А")).to_be_visible()
+            settings_tab=dialog.get_by_role("tab",name="Основное",exact=True)
+            update_tab=dialog.get_by_role("tab",name="Обновление",exact=True)
+            expect(dialog.get_by_role("tab",name="Резервирование")).to_have_count(0)
+            expect(settings_tab).to_have_attribute("aria-selected","true")
+            draft_name=dialog.get_by_label("Название",exact=True)
+            draft_name.fill("Черновик настроек")
+            advanced_tab=dialog.get_by_role("tab",name="Дополнительно",exact=True)
+            advanced_tab.click()
+            advanced=dialog.locator('[data-update-settings="base"]')
+            route_section=advanced.locator("details").filter(has=page.get_by_text("Маршрут",exact=True))
+            route_section.locator("summary").click()
+            search_policy=advanced.get_by_role("searchbox",name="Найти параметр")
+            search_policy.fill("платформ")
+            assert advanced.locator("details[open]:visible").count()>1
+            search_policy.fill("maxdop")
+            expect(advanced.get_by_text("Подходящих параметров нет.")).to_be_visible()
+            advanced.get_by_role("button",name="Сбросить поиск").click()
+            expect(search_policy).to_be_focused()
+            expect(route_section).to_have_attribute("open","")
+            steps_field=advanced.get_by_label("Максимум релизов за запуск",exact=True)
+            steps_field.fill("12")
+            assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
+            settings_tab.click()
+            expect(draft_name).to_have_value("Черновик настроек")
+            draft_name.fill("Учебная А")
+            settings_tab.press("ArrowRight")
+            expect(dialog.get_by_role("tab",name="Доступ и платформа")).to_be_focused()
+            advanced_tab.click()
+            expect(steps_field).to_have_value("12")
+            steps_field.fill("1000")
+            search_policy.fill("расширения")
+            settings_tab.click()
+            dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(advanced_tab).to_have_attribute("aria-selected","true")
+            expect(steps_field).to_be_focused()
+            expect(search_policy).to_have_value("")
+            steps_field.fill("12")
+            update_tab.click()
+            maximum=dialog.locator('[name="max_version"]')
+            maximum.fill("ошибка")
+            settings_tab.click()
+            dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(update_tab).to_have_attribute("aria-selected","true")
+            expect(maximum).to_be_focused()
+            maximum.fill("")
+            with page.expect_response(lambda r:r.url.endswith("/api/bases/edit")) as saved:
+                dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            assert saved.value.ok and saved.value.request.post_data_json["kind"]=="file"
+            assert saved.value.request.post_data_json["update_policy"]=={"max_steps":12}
+            menu_button.click()
+            menu.get_by_role("button",name="Диагностика",exact=True).click()
+            for label in ("Проверить подключение","Версия и расширения","Тестирование ИБ",
+                          "Реиндексация ИБ","Тестирование и исправление ИБ"):
+                expect(dialog.get_by_role("button",name=label,exact=True)).to_be_visible()
+            dialog.get_by_role("button",name="Закрыть").click()
+            menu_button.click()
+            menu.get_by_role("button",name="Обслуживание",exact=True).click()
+            expect(dialog.get_by_role("heading",name="Обновить из файла")).to_be_visible()
+            expect(dialog.get_by_role("button",name="Выгрузить конфигурацию")).to_be_visible()
+            dialog.get_by_label("Полный путь к файлу CFU или CF").fill(str(package))
+            dialog.get_by_role("button",name="Проверить файл").click()
+            expect(dialog.get_by_role("heading",name="Обновление из CFU или CF · Учебная А")).to_be_visible()
+            expect(dialog.locator('input[name="confirm"]')).not_to_be_checked()
             dialog.get_by_role("button",name="Закрыть").click()
             page.set_viewport_size(dict(width=1280,height=800))
             menu_button.click()
-            menu.get_by_role("link",name="Отчёты",exact=True).click()
+            menu.get_by_role("link",name="История операций",exact=True).click()
             page.get_by_role("heading",name="История запусков · Учебная А").wait_for()
+            page.get_by_role("button",name="Карточка базы").click()
+            expect(dialog.get_by_role("heading",name="Учебная А",exact=True)).to_be_visible()
+            dialog.get_by_role("button",name="Закрыть").click()
             page.get_by_role("button",name="Раньше").click()
             page.get_by_role("button",name="Новее").wait_for()
             assert page.locator("#content tbody tr").count()==6
@@ -159,37 +299,94 @@ def verify(root):
             page.get_by_role("heading",name="История запусков",exact=True).wait_for()
             page.goto(url+"/#bases")
 
-            preview_id="a"*32
             submitted=[]
-            def preview_request(route):
+            def update_request(route):
                 body=route.request.post_data_json
                 submitted.append(body)
-                route.fulfill(json={"id":preview_id})
-            page.route("**/api/jobs",preview_request)
-            page.route(f"**/api/jobs/{preview_id}?view=status",lambda route:route.fulfill(json={
-                "job":{"id":preview_id,"base_id":base,"base_name":"Учебная А","status":"success"},
-                "facts":{"update_preview":{"current":"3.0.121.2","route":["3.0.122.1"],"target":"3.0.122.1",
-                    "source":"Локальный пакет","platform":"8.3.27.2074","requirements":[],"bsp":False}},
+                route.fulfill(json={"id":"a"*32})
+            page.route("**/api/jobs",update_request)
+            base_row.get_by_role("button",name="Обновить",exact=True).click()
+            dialog.get_by_role("button",name="Поставить в очередь",exact=True).wait_for()
+            assert submitted==[]
+            dialog.get_by_role("button",name="Отмена",exact=True).click()
+            assert submitted==[]
+            preview="a"*32
+            preview_url=f"**/api/jobs/{preview}?view=status"
+            page.route(preview_url,lambda route:route.fulfill(json={
+                "job":{"id":preview,"base_id":base,"base_name":"Учебная А","status":"success"},
+                "facts":{"update_preview":{"current":"3.0.1.2","route":["3.0.9.4"],
+                                           "source":"Тестовый маршрут","platform":"8.3","requirements":[]}}
             }))
             base_row.get_by_role("button",name="Обновить",exact=True).click()
-            page.locator("#notice").get_by_text("Обновление поставлено в очередь.",exact=False).wait_for()
+            dialog.get_by_role("button",name="Подготовить план").click()
+            expect(dialog.get_by_text("3.0.1.2 → 3.0.9.4")).to_be_visible()
+            assert submitted==[{"base_id":base,"action":"plan_update","prepare":True}]
+            dialog.get_by_role("button",name="Обновить",exact=True).click()
+            assert len(submitted)==1
+            dialog.get_by_role("checkbox",name=re.compile("Подтверждаю переходы")).check()
+            dialog.get_by_role("button",name="Обновить",exact=True).click()
+            dialog.wait_for(state="hidden")
+            assert submitted[1]==dict(base_id=base,preview_id=preview,action="update_latest",confirm=True)
+            page.unroute(preview_url)
+            submitted.clear()
+            base_row.get_by_role("button",name="Обновить",exact=True).click()
+            dialog.get_by_role("button",name="Поставить в очередь",exact=True).click()
+            expect(page.locator("#notice")).to_contain_text("Операция поставлена в очередь.")
             assert submitted==[{"base_id":base,"action":"update_latest","confirm":True}]
             assert not dialog.is_visible()
             submitted.clear()
             selected=page.get_by_role("checkbox",name="Отметить базу «Учебная А»")
+            second=page.get_by_role("checkbox",name="Отметить базу «Учебная Б»")
             selected.check()
+            second.check()
+            third=page.get_by_role("checkbox",name="Отметить базу «Учебная В»")
+            third.check()
+            targets=[base,base_ids["Учебная Б"],base_ids["Учебная В"]]
+            plans=[uid() for _ in targets]
+            def batch_request(route):
+                submitted.append(route.request.post_data_json)
+                route.fulfill(json={"ids":plans})
+            def batch_status(route):
+                index=plans.index(route.request.url.split("/")[-1].split("?")[0])
+                route.fulfill(json={
+                    "job":{"id":plans[index],"base_id":targets[index],"base_name":f"База {index}",
+                           "status":"error" if index==1 else "success","message":"Нет доступа"},
+                    "facts":{} if index==1 else {"update_preview":{
+                        "current":"1.0","route":["1.1"],"source":"Тест","platform":"8.3","requirements":[]}}
+                })
+            page.route("**/api/jobs/batch",batch_request)
+            page.route("**/api/jobs/*?view=status",batch_status)
             page.get_by_role("button",name="Обновить выбранные",exact=True).click()
-            dialog.get_by_text("3.0.121.2 → 3.0.122.1",exact=True).wait_for()
-            assert not dialog.locator("form").evaluate("(form) => form.checkValidity()")
-            dialog.locator('[name="confirm"]').check()
+            dialog.get_by_role("button",name="Подготовить план").click()
+            expect(dialog.get_by_text("Пропущено",exact=True)).to_have_count(1)
+            expect(dialog.get_by_text("Нет доступа",exact=True)).to_be_visible()
+            dialog.get_by_role("checkbox",name=re.compile("Подтверждаю переходы")).check()
             dialog.get_by_role("button",name="Обновить",exact=True).click()
             dialog.wait_for(state="hidden")
             assert submitted==[
-                {"base_id":base,"action":"plan_update","prepare":True},
-                {"base_id":base,"preview_id":preview_id,"action":"update_latest","confirm":True},
+                dict(action="plan_update",base_ids=targets,prepare=True),
+                dict(action="update_latest",base_ids=targets[::2],
+                     preview_ids={targets[0]:plans[0],targets[2]:plans[2]},confirm=True),
             ]
+            submitted.clear()
+            page.unroute("**/api/jobs/batch",batch_request)
+            page.unroute("**/api/jobs/*?view=status",batch_status)
+            third.uncheck()
+            page.get_by_role("button",name="Обновить выбранные",exact=True).click()
+            with page.expect_response(lambda r:r.url.endswith("/api/jobs/batch")) as response:
+                dialog.get_by_role("button",name="Поставить в очередь",exact=True).click()
+            assert response.value.request.post_data_json=={
+                "action":"update_latest","base_ids":[base,base_ids["Учебная Б"]],"confirm":True
+            }
+            assert len(response.value.json()["ids"])==2
+            dialog.wait_for(state="hidden")
+            assert submitted==[]
             selected.uncheck()
+            second.uncheck()
             page.unroute("**/api/jobs")
+            archive_button.click()
+            dialog.get_by_role("heading",name="Резервная копия базы · Учебная А").wait_for()
+            dialog.get_by_role("button",name="Отмена",exact=True).click()
             assert page.get_by_role("checkbox",name="Отметить базу «Веб-публикация»").is_disabled()
             page.get_by_role("checkbox",name="Отметить базу «Учебная Б»").check()
             assert select_all.evaluate("(input) => input.indeterminate")
@@ -201,11 +398,18 @@ def verify(root):
             assert page.get_by_text("Отмечено баз: 1",exact=True).is_visible()
             select_all.check()
             search.fill("Учебная В")
+            expect(page.get_by_text("Вне списка: 2",exact=True)).to_be_visible()
             assert not page.get_by_role("checkbox",name="Отметить базу «Учебная В»").is_checked()
+            page.get_by_role("button",name="Отмечено баз: 2",exact=True).click()
+            expect(page.locator("[data-registry-base]")).to_have_count(2)
+            expect(page.locator("[data-registry-base] input:checked")).to_have_count(2)
+            expect(search).to_have_value("")
+            page.get_by_role("button",name="Показать весь реестр").click()
+            search.fill("Учебная В")
             page.get_by_role("button",name="Архивировать выбранные",exact=True).click()
             assert dialog.get_by_text("Отмеченные базы (2)",exact=True).is_visible()
-            assert dialog.get_by_text("Учебная А",exact=False).count()==1
-            assert dialog.get_by_text("Учебная Б",exact=False).count()==1
+            assert dialog.get_by_text("Учебная А",exact=True).count()==1
+            assert dialog.get_by_text("Учебная Б",exact=True).count()==1
             assert dialog.get_by_text("Учебная В",exact=False).count()==0
             with page.expect_response(lambda r:r.url.endswith("/api/jobs/batch")) as response:
                 dialog.get_by_role("button",name="Поставить в очередь").click()
@@ -222,36 +426,97 @@ def verify(root):
             assert not select_all.evaluate("(input) => input.indeterminate")
             page.goto(url+"/#schedules")
             page.get_by_role("button",name="Добавить расписание").click()
-            assert dialog.get_by_label("Операция").input_value()=="backup"
+            first_operation=dialog.get_by_role("combobox",name="Операция 1",exact=True)
+            expect(first_operation).to_have_value("backup")
+            expect(first_operation.get_by_role("option")).to_have_text([
+                "Выберите операцию","Резервное копирование","Отправка во внешнее хранилище",
+                "Индексирование","Тестирование и исправление","Обновление"])
+            add_operation=dialog.get_by_role("button",name="Добавить операцию")
+            assert add_operation.bounding_box()["y"]<first_operation.bounding_box()["y"]
+            schedule_search=dialog.get_by_role("searchbox",name="Найти базу для расписания")
+            schedule_search.fill("Учебная А")
             dialog.get_by_role("checkbox",name="Учебная А").check()
+            schedule_search.fill("Учебная Б")
+            dialog.get_by_label("Выбрать все показанные").check()
+            dialog.get_by_role("button",name="Будни",exact=True).click()
+            expect(dialog.get_by_label("Сб",exact=True)).not_to_be_checked()
+            expect(dialog.locator("[data-schedule-summary]")).to_contain_text("Учебная А, Учебная Б")
+            dialog.get_by_role("combobox",name="Операция 1",exact=True).select_option("update_latest")
+            expect(dialog.locator('[name="confirm"]')).to_be_visible()
+            dialog.get_by_role("combobox",name="Операция 1",exact=True).select_option("backup")
+            expect(dialog.locator('[name="confirm"]')).to_be_disabled()
+            assert dialog.evaluate("d=>d.scrollWidth<=d.clientWidth")
             with page.expect_response(lambda r:r.url.endswith("/api/group-schedules")) as response:
                 dialog.get_by_role("button",name="Сохранить расписание").click()
             assert response.value.ok
+            assert response.value.request.post_data_json["days"]==[0,1,2,3,4]
+            assert set(response.value.request.post_data_json["base_ids"])=={base,base_ids["Учебная Б"]}
             dialog.wait_for(state="hidden")
+            page.get_by_role("button",name="Учебная А",exact=True).click()
+            dialog.get_by_role("link",name="Заданий · 1").click()
+            expect(page.get_by_role("heading",name="Задания · Учебная А")).to_be_visible()
+            page.get_by_role("link",name="Все расписания",exact=True).click()
+            expect(page.get_by_role("heading",name="Задания",exact=True)).to_be_visible()
             with page.expect_response(lambda r:r.url.endswith("/api/group-schedules/toggle")) as response:
                 page.get_by_role("button",name="Приостановить").click()
             assert response.value.ok
             page.get_by_text("На паузе",exact=True).wait_for()
             page.get_by_role("button",name="Изменить расписание").click()
+            expect(dialog.get_by_label("Сб",exact=True)).not_to_be_checked()
+            dialog.get_by_role("button",name="Каждый день",exact=True).click()
             dialog.get_by_label("Время").fill("04:00")
+            dialog.get_by_role("button",name="Добавить операцию").click()
+            dialog.get_by_role("combobox",name="Операция 2",exact=True).select_option("reindex_db")
+            dialog.get_by_role("button",name="Поднять операцию 2").click()
+            expect(dialog.get_by_role("combobox",name="Операция 1",exact=True)).to_have_value("reindex_db")
+            dialog.locator('[name="confirm"]').check()
             with page.expect_response(lambda r:r.url.endswith("/api/group-schedules/edit")) as response:
                 dialog.get_by_role("button",name="Сохранить расписание").click()
             assert response.value.ok
+            assert response.value.request.post_data_json["actions"]==["reindex_db","backup"]
             dialog.wait_for(state="hidden")
             page.get_by_text("Каждый день · 04:00",exact=True).wait_for()
             fits(320)
+            desk.post("/api/schedules",dict(base_id=base,action="backup",time="23:57"))
+            page.reload()
+            daily=page.get_by_role("row").filter(has_text="Каждый день · 23:57")
+            daily.get_by_role("button",name="Изменить расписание").click()
+            expect(dialog.get_by_role("combobox",name="Операция 1",exact=True)).to_have_value("backup")
+            dialog.get_by_role("button",name="Добавить операцию").click()
+            second=dialog.get_by_role("combobox",name="Операция 2",exact=True)
+            expect(second).to_be_focused()
+            second.select_option("repair_db")
+            dialog.locator('[name="confirm"]').check()
+            with page.expect_response(lambda r:r.url.endswith("/api/group-schedules/edit")) as response:
+                dialog.get_by_role("button",name="Сохранить расписание").click()
+            assert response.value.ok
+            assert response.value.request.post_data_json["actions"]==["backup","repair_db"]
+            dialog.wait_for(state="hidden")
+            page.reload()
+            daily.get_by_role("button",name="Изменить расписание").click()
+            expect(dialog.get_by_role("combobox",name="Операция 1",exact=True)).to_have_value("backup")
+            expect(second).to_have_value("repair_db")
+            dialog.get_by_role("button",name="Закрыть").click()
 
             page.goto(url+"/#packages")
             page.get_by_text(package.name,exact=True).wait_for()
             fits(320)
             fits(931)
             page.set_viewport_size(dict(width=1280,height=800))
+            package.unlink()
+            with page.expect_response(lambda r:r.url.endswith("/api/packages/check")) as response:
+                page.get_by_role("button",name="Проверить наличие",exact=True).click()
+            assert response.value.json()["removed"]==1
+            expect(page.get_by_text(package.name,exact=True)).to_have_count(0)
+            expect(page.locator("#notice")).to_contain_text("Удалено записей: 1")
 
             page.goto(url+"/#settings")
             page.locator('input[name="retain_count"]').fill("3")
-            page.get_by_role("tab",name="Источники и хранение",exact=True).click()
-            assert page.locator('input[name="retain_weeks"]').count()==0
+            expect(page.get_by_role("tab",name="Хранение копий")).to_have_attribute("aria-selected","true")
+            assert page.locator('input[name="retain_weeks"]').input_value()=="0"
             page.locator('input[name="retain_months"]').fill("8")
+            page.get_by_role("tab",name="Платформа 1С",exact=True).click()
+            expect(page.locator('input[name="release_source"]')).to_be_visible()
             with page.expect_response(lambda r:r.url.endswith("/api/settings")) as response:
                 page.get_by_role("button",name="Сохранить настройки").click()
             assert response.value.ok
@@ -272,7 +537,7 @@ def verify(root):
             page.get_by_role("searchbox",name="Найти параметр").fill("максимум релизов")
             steps.fill("5")
             global_policy.get_by_role("link",name="Отмена").click()
-            page.get_by_role("tab",name="Копии и запуск").wait_for()
+            page.get_by_role("tab",name="Хранение копий").wait_for()
             update_tab.click()
             page.get_by_role("searchbox",name="Найти параметр").fill("максимум релизов")
             assert steps.input_value()==str(settings["update_defaults"]["max_steps"])
@@ -293,9 +558,10 @@ def verify(root):
             page.reload()
             settings_nav.get_by_role("link",name="Групповые настройки").click()
             page.get_by_text("Параметры обновления · Сохранённая группа",exact=True).wait_for()
-            page.get_by_role("tab",name="Маршрут",exact=True).click()
+            page.locator("summary").filter(has_text="Маршрут").click()
             assert steps.input_value()=="7"
-            page.get_by_role("tab",name="Источники",exact=True).click()
+            expect(steps.locator("..").locator("[data-up-source]")).to_have_text("Общие настройки · 6")
+            page.locator("summary").filter(has_text="Источники").click()
             source=page.locator('[data-up-key="source_dirs"]')
             source.get_by_role("button",name="Выбрать каталог").click()
             picker=page.get_by_role("dialog",name="Выбрать каталог")
@@ -303,13 +569,27 @@ def verify(root):
             picker.get_by_role("button",name="Перейти").click()
             picker.get_by_role("button",name="Выбрать этот каталог").click()
             assert source.locator("textarea").input_value()==str(root)
-            page.get_by_role("tab",name="Маршрут",exact=True).click()
             assert steps.input_value()=="7"
-            assert page.get_by_role("tab",name="События",exact=True).count()==0
+            page.goto(url+"/#bases")
+            page.get_by_role("button",name="Действия базы «Учебная А»").click()
+            page.get_by_role("button",name="Настройки базы",exact=True).click()
+            advanced_tab.click()
+            search_policy.fill("максимум релизов")
+            expect(steps_field).to_have_value("12")
+            update_tab=dialog.get_by_role("tab",name="Обновление",exact=True)
+            update_tab.click()
+            dialog.get_by_label("Группа настроек обновления").select_option("Сохранённая группа")
+            advanced_tab.click()
+            expect(advanced.locator('[data-up-key="max_steps"] [data-up-source]')).to_have_text("Группа «Сохранённая группа» · 7")
+            steps_field.fill("")
+            with page.expect_response(lambda r:r.url.endswith("/api/bases/edit")) as inherited:
+                dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            assert inherited.value.ok and inherited.value.request.post_data_json["update_policy"]=={"max_steps":None}
+            page.goto(url+"/#settings/group")
 
             page.set_viewport_size(dict(width=390,height=844))
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            settings_nav.get_by_role("link",name="Серверы 1С").click()
+            settings_nav.get_by_label("Раздел настроек").select_option("settings/servers")
             page.route("**/api/servers/check",lambda route:route.fulfill(json={"checks":[
                 {"method":"Агент 1С (COM)","ok":True,"message":"Доступ подтверждён."},
             ]}))
@@ -328,7 +608,7 @@ def verify(root):
             assert response.value.request.post_data_json=={"id":server_profile}
             dialog.get_by_text("Доступ подтверждён.",exact=True).wait_for()
             dialog.get_by_role("button",name="Закрыть").click()
-            settings_nav.get_by_role("link",name="Подключения к СУБД").click()
+            settings_nav.get_by_label("Раздел настроек").select_option("settings/sql")
             page.get_by_role("button",name="Добавить подключение").click()
             page.route("**/api/sql-profiles/check",lambda route:route.fulfill(json={"checks":[
                 {"method":"СУБД","ok":False,"message":"Сервер отклонил подключение."},
@@ -357,7 +637,7 @@ def verify(root):
             assert response.value.request.post_data_json=={"id":profile_id}
             dialog.get_by_text("Сервер отклонил подключение.",exact=True).wait_for()
             dialog.get_by_role("button",name="Закрыть").click()
-            settings_nav.get_by_role("link",name="Резервирование",exact=True).click()
+            settings_nav.get_by_label("Раздел настроек").select_option("settings/backup")
             page.get_by_label("Способ резервирования").select_option("sql")
             assert page.locator('select[name="sql_profile_id"]').count()==0
             with page.expect_response(lambda r:r.url.endswith("/api/backup-policy")) as response:
@@ -368,11 +648,45 @@ def verify(root):
             page.goto(url+"/#bases")
             page.get_by_role("button",name="Добавить базу").click()
             assert dialog.get_by_text("Папка базы или сервер и имя базы",exact=True).is_visible()
-            assert not dialog.locator("#base-kind").is_visible()
+            expect(dialog.locator("#base-kind")).to_have_value("auto")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-            dialog.get_by_role("button",name="Закрыть").click()
+            name_field=dialog.get_by_label("Название",exact=True)
+            name_field.fill("Черновик базы")
+            bounds=name_field.bounding_box()
+            page.mouse.move(bounds["x"]+5,bounds["y"]+5)
+            page.mouse.down()
+            page.mouse.move(4,4)
+            page.mouse.up()
+            expect(dialog).to_be_visible()
+            dialog.get_by_role("button",name="Выбрать каталог").click()
+            expect(picker).to_be_visible()
+            page.mouse.click(4,4)
+            expect(picker).to_be_hidden()
+            expect(name_field).to_have_value("Черновик базы")
+            dialog.get_by_role("tab",name="Обновление",exact=True).click()
+            force_sessions=dialog.locator('[name="force_terminate_sessions"]')
+            expect(force_sessions).to_be_checked()
+            expect(dialog.locator('[name="run_bsp"]')).to_be_checked()
+            dialog.get_by_role("tab",name="Основное",exact=True).click()
+            dialog.locator('[name="connection"]').fill(r"server1c\training")
+            advanced_tab.click()
+            search_policy.fill("MAXDOP")
+            expect(advanced.get_by_label("Временный MAXDOP",exact=True)).to_be_visible()
+            expect(advanced.get_by_text("Найдено параметров: 2",exact=True)).to_be_visible()
+            dialog.get_by_role("tab",name="Резервирование",exact=True).click()
+            expect(dialog.get_by_label("Подключение к СУБД",exact=True)).to_be_visible()
+            dialog.get_by_role("tab",name="Обновление",exact=True).click()
+            expect(force_sessions).to_be_visible()
+            expect(force_sessions).to_be_checked()
+            force_sessions.uncheck()
+            expect(force_sessions).not_to_be_checked()
+            force_sessions.check()
+            expect(force_sessions).to_be_checked()
+            page.mouse.click(4,4)
+            expect(dialog).to_be_hidden()
             group_ids=[]
             for name in ("Ярославль","Архив"):
+                page.get_by_role("button",name="Управление реестром").click()
                 page.get_by_role("button",name="Новая группа",exact=True).click()
                 dialog.get_by_label("Название группы").fill(name)
                 with page.expect_response(lambda r:r.url.endswith("/api/registry/groups")) as response:
@@ -383,6 +697,7 @@ def verify(root):
             yar, archive=group_ids
             page.get_by_role("checkbox",name="Отметить базу «Учебная А»").check()
             page.get_by_role("checkbox",name="Отметить базу «Учебная Б»").check()
+            page.get_by_role("button",name="Ещё действия").click()
             page.get_by_role("button",name="Переместить в группу",exact=True).click()
             dialog.get_by_label("Группа реестра",exact=True).select_option(yar)
             with page.expect_response(lambda r:r.url.endswith("/api/registry/assign")) as response:
@@ -399,6 +714,7 @@ def verify(root):
             page.reload()
             page.get_by_role("button",name="Развернуть группу «Ярославль»",exact=True).click()
             base_row.wait_for()
+            page.get_by_role("button",name="Управление реестром").click()
             page.get_by_role("button",name="Порядок",exact=True).click()
             page.get_by_role("button",name="По названию А–Я",exact=True).click()
             groups=page.locator("[data-registry-group]")
@@ -421,12 +737,432 @@ def verify(root):
             assert response.value.ok
             page.get_by_role("row").filter(has_text="Учебная В").wait_for(state="hidden")
             assert marker.is_file()
+            with desk.db() as db:
+                saved_base=db.execute("SELECT * FROM bases WHERE id=?",(base,)).fetchone()
+                queued=desk.enqueue(db,saved_base,"check",dict(retry_at="2099-01-01T00:00:00"))
+                running=desk.enqueue(db,saved_base,"inspect",{})
+                db.execute("UPDATE jobs SET status='running' WHERE id=?",(running,))
+            search=page.get_by_role("searchbox",name="Найти базу")
+            search.fill("Учебная А")
+            expect(base_row.get_by_role("link",name="Выполняется")).to_be_visible(timeout=12000)
+            page.goto(url+"/#jobs")
+            page.locator(f'tr[data-report-id="{running}"]').get_by_role("button",name="Открыть отчёт").click()
+            stop_button=dialog.locator("#report-job-actions").get_by_role("button",name="Принудительно отменить операцию")
+            expect(stop_button).to_be_in_viewport()
+            stop_button.click()
+            dialog.get_by_role("button",name="Вернуться к отчёту").click()
+            expect(stop_button).to_be_in_viewport()
+            stop_button.click()
+            with page.expect_response(lambda r:r.url.endswith("/api/jobs/stop")) as response:
+                dialog.get_by_role("button",name="Принудительно отменить",exact=True).click()
+            assert response.value.ok and response.value.request.post_data_json==dict(id=running,confirm=True)
+            expect(dialog.get_by_role("heading",name="Отчёт об операции")).to_be_visible()
+            expect(dialog.get_by_text("Принудительная отмена выполняется…",exact=True)).to_be_visible()
+            with desk.db() as db:
+                db.execute("UPDATE jobs SET status='success',finished=? WHERE id=?",(now(),running))
+            expect(stop_button).to_have_count(0)
+            expect(dialog.get_by_text("Принудительная отмена выполняется…",exact=True)).to_have_count(0,timeout=10000)
+            dialog.get_by_role("button",name="Закрыть").click()
+            page.goto(url+"/#bases")
+            search.fill("Учебная А")
+            expect(base_row.get_by_role("link",name="В очереди")).to_be_visible(timeout=12000)
+            expect(search).to_be_focused()
+            fits(320)
+            page.goto(url+"/#jobs")
+            waiting=page.locator(f'tr[data-report-id="{queued}"]')
+            waiting.get_by_role("button",name="Отменить операцию").click()
+            expect(waiting.get_by_text("Отменено",exact=True)).to_be_visible()
+            assert waiting.get_by_role("button",name="Отменить операцию").count()==0
+            page.goto(url+"/#bases")
+            expect(base_row.get_by_role("link",name="В очереди")).to_have_count(0)
+            page.reload()
+            base_row.wait_for()
+            menu_button.click()
+            menu.wait_for()
+            menu.get_by_role("button",name="Считать сведения из 1С",exact=True).click()
+            expect(dialog.get_by_text("Диспетчер проверит доступ к базе и прочитает название и версию конфигурации.")).to_be_visible()
+            with page.expect_response(lambda r:r.url.endswith("/api/jobs")) as response:
+                dialog.get_by_role("button",name="Поставить в очередь",exact=True).click()
+            assert response.value.ok
+            assert response.value.request.post_data_json=={"base_id":base,"action":"check"}
+            expect(dialog).to_be_hidden()
+            page.set_viewport_size(dict(width=1280,height=800))
+            page.goto(url+"/#settings")
+            expect(page.get_by_role("link",name="SSH",exact=True)).to_have_count(0)
+            page.get_by_role("tab",name="Выполнение",exact=True).click()
+            page.get_by_label("Рабочих потоков").fill("3")
+            with page.expect_response(lambda r:r.url.endswith("/api/settings")) as response:
+                page.get_by_role("button",name="Сохранить настройки").click()
+            assert response.value.ok and response.value.request.post_data_json["job_workers"]==3
+            page.get_by_role("link",name="Внешние хранилища").click()
+            page.get_by_role("button",name="Добавить хранилище").click()
+            expect(dialog.get_by_role("tab",name="Отправка",exact=True)).to_have_count(0)
+            fingerprint="SHA256:"+"A"*43
+            expected_fingerprint=dialog.get_by_label("Отпечаток ключа SSH-сервера")
+            dialog.get_by_label("Сервер",exact=True).fill("archive.example")
+            page.route("**/api/archive-storages/fingerprint",lambda route:route.fulfill(json={"fingerprint":fingerprint}))
+            with page.expect_response("**/api/archive-storages/fingerprint") as result:
+                dialog.get_by_role("button",name="Получить отпечаток",exact=True).click()
+            assert result.value.request.post_data_json=={"host":"archive.example","port":None}
+            expect(expected_fingerprint).to_have_value(fingerprint)
+            dialog.get_by_label("Порт",exact=True).fill("2222")
+            expect(expected_fingerprint).to_have_value("")
+            expect(dialog.get_by_label("Открытый SSH-ключ пользователя")).to_be_hidden()
+            dialog.get_by_label("Способ входа").select_option("key")
+            expect(dialog.get_by_label("Открытый SSH-ключ пользователя")).to_be_visible()
+            expect(dialog.get_by_label("Открытый ключ SSH-сервера")).to_have_count(0)
+            expect(dialog.get_by_label("Закрытый SSH-ключ пользователя")).to_be_hidden()
+            dialog.get_by_label("Способ входа").select_option("private")
+            expect(dialog.get_by_label("Закрытый SSH-ключ пользователя")).to_be_editable()
+            expect(dialog.get_by_label("Пароль закрытого ключа")).to_be_editable()
+            expect(dialog.get_by_label("Открытый SSH-ключ пользователя")).to_be_hidden()
+            dialog.get_by_label("Способ входа").select_option("password")
+            expect(dialog.get_by_label("Открытый SSH-ключ пользователя")).to_be_hidden()
+            dialog.get_by_label("Название",exact=True).fill("WebDAV архив")
+            dialog.get_by_label("Протокол").select_option("webdav")
+            expect(expected_fingerprint).to_be_hidden()
+            dialog.get_by_label("Адрес WebDAV").fill("https://archive.example/dav")
+            page.route("**/api/archive-storages/check",lambda route:route.fulfill(json={"checks":[
+                {"method":"WebDAV","ok":True,"message":"Пробный файл записан, прочитан и удалён."},
+            ]}))
+            dialog.get_by_role("button",name="Проверить подключение",exact=True).click()
+            expect(dialog.get_by_text("Пробный файл записан, прочитан и удалён.")).to_be_visible()
+            dialog.get_by_role("tab",name="Хранение",exact=True).click()
+            dialog.get_by_label("Недель",exact=True).fill("4")
+            with page.expect_response(lambda r:r.url.endswith("/api/archive-storages")) as response:
+                dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            assert response.value.ok
+            assert "schedule" not in response.value.request.post_data_json
+            assert response.value.request.post_data_json["retention"]["weeks"]==4
+            expect(page.get_by_text("WebDAV архив",exact=True)).to_be_visible()
+            fits(320)
+            page.get_by_label("Раздел настроек").select_option("settings/application")
+            page.route("**/api/application/check-updates",lambda route:route.fulfill(json={
+                "version":"9.0.0","available":True,"installable":True,
+                "link":"https://github.com/antoha-ndd/dispatcher-1c/releases/tag/v9.0.0",
+            }))
+            page.route("**/api/application/service",lambda route:route.fulfill(json={
+                "installed":False,"running":False,"can_manage":True,"port":8792,
+            }))
+            page.get_by_role("button",name="Проверить обновления в GitHub").click()
+            page.get_by_role("button",name="Установить обновление").click()
+            expect(dialog.get_by_text("Установить версию 9.0.0 из GitHub? Диспетчер перезапустится.")).to_be_visible()
+            dialog.get_by_role("button",name="Отмена",exact=True).click()
+            page.get_by_role("button",name="Показать состояние службы").click()
+            page.get_by_role("button",name="Установить службу",exact=True).click()
+            expect(dialog.get_by_role("heading",name="Установить службу Windows")).to_be_visible()
+            dialog.get_by_role("button",name="Отмена",exact=True).click()
+            page.get_by_role("button",name="Открыть меню").click()
+            page.get_by_role("link",name="MCP",exact=True).click()
+            assert page.locator("#nav a").all_text_contents()[:4]==["Базы","Журнал операций","Расписание","MCP"]
+            page.get_by_role("button",name="Выдать токен").click()
+            dialog.get_by_label("Владелец").fill("Тестовый аналитик")
+            matrix=dialog.get_by_role("table",name="Права по базам")
+            web_row=matrix.get_by_role("row").filter(has_text="Веб-публикация")
+            assert web_row.get_by_role("checkbox").count()==6
+            assert matrix.get_by_role("checkbox").count()==(matrix.locator("tbody tr").count()-1)*10+6
+            assert matrix.locator(":checked").count()==0
+            page.set_viewport_size(dict(width=390,height=844))
+            assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
+            assert matrix.evaluate("table => table.scrollWidth > table.parentElement.clientWidth")
+            page.set_viewport_size(dict(width=1280,height=800))
+            matrix.get_by_label("Чтение данных для базы «Учебная А»",exact=True).check()
+            matrix.get_by_label("Запись данных для базы «Учебная А»",exact=True).check()
+            matrix.get_by_label("Чтение конфигурации для базы «Учебная Б»",exact=True).check()
+            matrix.get_by_label("Изменение конфигурации для базы «Учебная Б»",exact=True).check()
+            matrix.get_by_label("Изменение конфигурации для базы «Учебная А»",exact=True).check()
+            matrix.get_by_label("Изменение конфигурации для базы «Учебная А»",exact=True).uncheck()
+            dialog.get_by_text("Операции и статусы",exact=True).click()
+            expect(dialog.get_by_label("get_operation_status",exact=True)).to_be_disabled()
+            matrix.get_by_label("Просмотр операций для базы «Учебная А»",exact=True).check()
+            dialog.get_by_label("get_operation_status",exact=True).check()
+            expect(dialog.get_by_label("queue_infobase_operation",exact=True)).to_be_disabled()
+            dialog.locator("summary").filter(has_text=re.compile("^Расписания$")).click()
+            expect(dialog.get_by_label("save_dispatcher_schedule",exact=True)).to_be_disabled()
+            dialog.get_by_text("Архивные хранилища",exact=True).click()
+            dialog.get_by_label("list_archive_storages",exact=True).check()
+            expect(dialog.get_by_text("Выбрано баз: 2",exact=True)).to_be_visible()
+            dialog.get_by_text("Данные и метаданные 1С",exact=True).click()
+            dialog.get_by_label("query_infobase",exact=True).check()
+            dialog.get_by_label("list_registered_infobases",exact=True).check()
+            dialog.get_by_text("Сценарии PowerShell",exact=True).click()
+            expect(dialog.get_by_label("os_script_list",exact=True)).to_be_disabled()
+            dialog.get_by_text("Windows и файлы",exact=True).click()
+            expect(dialog.get_by_label("os_status",exact=True)).to_be_disabled()
+            dialog.get_by_label("Профиль ОС").select_option("observer")
+            dialog.get_by_label("os_status",exact=True).check()
+            dialog.get_by_label("os_script_list",exact=True).check()
+            expect(dialog.get_by_label("os_script_run",exact=True)).to_be_disabled()
+            expect(dialog.get_by_label("os_file_delete",exact=True)).to_be_disabled()
+            assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
+            with page.expect_response(lambda r:r.url.endswith("/api/mcp/tokens")) as issued:
+                dialog.get_by_role("button",name="Выдать токен").click()
+            assert issued.value.request.post_data_json["grants"]=={
+                base:["data_read","data_write","job_read"],base_ids["Учебная Б"]:["config_read","config_write"]
+            }
+            assert set(issued.value.request.post_data_json["tools"])=={
+                "query_infobase","list_registered_infobases","os_status","get_operation_status","list_archive_storages",
+                "os_script_list"
+            }
+            secret=dialog.get_by_label("Токен").input_value(timeout=10000)
+            assert len(secret)==43
+            dialog.get_by_role("button",name="Закрыть",exact=True).last.click()
+            expect(dialog).to_be_hidden()
+            denied=page.request.post(url+"/mcp", headers={"Authorization":"Bearer "+secret}, data={
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"query_infobase","arguments":{"base_id":base_ids["Учебная Б"],"query":"SELECT 1"}},
+            })
+            assert denied.json()["result"]["isError"]
+            status=page.request.post(url+"/mcp", headers={"Authorization":"Bearer "+secret}, data={
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"get_operation_status","arguments":{"job_id":job_id}},
+            })
+            assert json.loads(status.json()["result"]["content"][0]["text"])["job"]["id"]==job_id
+            expect(page.get_by_role("cell",name="Отказано в доступе")).to_be_visible(timeout=10000)
+            event=page.get_by_role("row").filter(has_text="query_infobase")
+            expect(event).to_contain_text("Тестовый аналитик")
+            expect(event).to_contain_text("Учебная Б")
+            assert page.locator("#content").get_by_text(secret,exact=False).count()==0
+            fits(320)
+            page.get_by_role("link",name="Токены доступа",exact=True).click()
+            page.get_by_role("button",name="Отозвать",exact=True).click()
+            dialog.get_by_role("button",name="Отозвать",exact=True).click()
+            page.get_by_role("link",name="Журнал MCP",exact=True).click()
+            expect(page.get_by_role("cell",name="Отзыв токена")).to_be_visible()
+            assert page.request.get(url+"/mcp",headers={"Authorization":"Bearer "+secret}).status==401
+            page.get_by_role("button",name="Выдать токен").click()
+            dialog.get_by_label("Владелец").fill("Тестовый администратор")
+            dialog.get_by_label("Режим доступа").select_option("super")
+            expect(dialog.get_by_role("table",name="Права по базам")).to_be_hidden()
+            with page.expect_response(lambda r:r.url.endswith("/api/mcp/tokens")) as issued:
+                dialog.get_by_role("button",name="Выдать токен").click()
+            assert issued.value.ok and issued.value.request.post_data_json["super_access"] is True
+            secret=dialog.get_by_label("Токен").input_value(timeout=10000)
+            dialog.get_by_role("button",name="Закрыть",exact=True).last.click()
+            response=page.request.post(url+"/mcp",headers={"Authorization":"Bearer "+secret},data={
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"list_registered_infobases"},
+            })
+            rows=json.loads(response.json()["result"]["content"][0]["text"])["infobases"]
+            assert any(row["name"]=="Веб-публикация" for row in rows)
+            page.get_by_role("link",name="Токены доступа",exact=True).click()
+            expect(page.get_by_text("Супер-токен · полный доступ",exact=True)).to_be_visible()
+            page.get_by_role("link",name="Туннель MCP",exact=True).click()
+            tunnel=page.locator("#mcp-tunnel-settings")
+            expect(tunnel.get_by_role("heading",name="Подключение")).to_be_visible()
+            expect(tunnel.get_by_label("Пароль SSH")).to_be_hidden()
+            tunnel.get_by_label("Способ входа").select_option("password")
+            expect(tunnel.get_by_label("Открытый ключ для копирования")).to_be_hidden()
+            tunnel.get_by_label("Адрес сервера",exact=True).fill("ssh.example.test")
+            tunnel.get_by_label("Пользователь",exact=True).fill("dispatcher")
+            tunnel.get_by_label("Пароль SSH").fill("browser-only-password")
+            fingerprint="SHA256:"+"A"*43
+            fingerprint_route="**/api/mcp/tunnel/fingerprint"
+            page.route(fingerprint_route,lambda route:route.fulfill(json={"fingerprint":fingerprint}))
+            tunnel.get_by_role("button",name="Получить отпечаток").click()
+            expect(tunnel.get_by_label("Отпечаток ключа SSH-сервера")).to_have_value(fingerprint)
+            tunnel.get_by_label("Порт на SSH-сервере").fill("18765")
+            expect(tunnel.get_by_label("Порт веб-интерфейса на SSH-сервере")).to_be_hidden()
+            tunnel.get_by_label("Пробрасывать веб-интерфейс").check()
+            require_panel_password=tunnel.get_by_label("Требовать пароль для входа в панель")
+            expect(require_panel_password).to_be_checked()
+            tunnel.get_by_label("Порт веб-интерфейса на SSH-сервере").fill("18766")
+            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(tunnel.get_by_text("Настройки сохранены.")).to_be_visible()
+            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_have_value(re.compile(r"^[A-Za-z0-9_-]+$"))
+            expect(tunnel.get_by_text("На SSH-сервере · http://127.0.0.1:18766/")).to_be_visible()
+            expect(tunnel.get_by_label("Пароль SSH")).to_have_value("")
+            expect(tunnel.get_by_label("Адрес MCP на SSH-сервере")).to_have_count(0)
+            expect(tunnel.get_by_label("Внешний HTTPS-адрес")).to_have_count(0)
+            page.reload()
+            expect(tunnel.get_by_label("Пользователь",exact=True)).to_have_value("dispatcher")
+            assert tunnel.get_by_label("Пароль SSH").get_attribute("placeholder")=="Пароль сохранён"
+            require_panel_password.uncheck()
+            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_be_hidden()
+            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(tunnel.get_by_text("Настройки сохранены.")).to_be_visible()
+            page.reload()
+            expect(tunnel.get_by_text("На SSH-сервере · http://127.0.0.1:18766/")).to_be_visible()
+            expect(require_panel_password).not_to_be_checked()
+            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_be_hidden()
+            require_panel_password.check()
+            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_have_value(re.compile(r"^[A-Za-z0-9_-]+$"))
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import ed25519
+            key=ed25519.Ed25519PrivateKey.generate()
+            private=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.OpenSSH,
+                                      serialization.NoEncryption()).decode("ascii")
+            tunnel.get_by_label("Способ входа").select_option("agent")
+            pasted="\n".join("\\"+line+"\\" for line in private.splitlines())
+            tunnel.get_by_label("Открытый SSH-ключ пользователя").fill(pasted)
+            expect(tunnel.get_by_label("Способ входа")).to_have_value("key")
+            private_field=tunnel.get_by_label("Закрытый SSH-ключ",exact=True)
+            expect(private_field).to_be_editable()
+            expect(private_field).to_have_value(pasted)
+            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(tunnel.get_by_label("Открытый ключ для копирования")).to_have_value(re.compile("^ssh-ed25519 "))
+            expect(private_field).to_have_value("")
+            tunnel.get_by_label("Способ входа").select_option("agent")
+            agent_key=tunnel.get_by_label("Открытый SSH-ключ пользователя")
+            expect(agent_key).to_be_editable()
+            public=key.public_key().public_bytes(serialization.Encoding.OpenSSH,serialization.PublicFormat.OpenSSH).decode()
+            agent_key.fill(public)
+            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(tunnel.get_by_text("Настройки сохранены.")).to_be_visible()
+            page.reload()
+            expect(agent_key).to_have_value(public)
+            page.unroute(fingerprint_route)
+            fits(320)
+            direct="https://1cfresh.com/downloads/platform/setuptc_8.3.27.2074_x86-64.exe"
+            page.route("**/api/platform/thin-client/catalog",lambda route:route.fulfill(json={
+                "versions":[{"version":"8.3.27.2074","downloads":{"x64":direct}}]}))
+            page.goto(url+"/#settings/platform")
+            expect(page.get_by_text("Нет сохранённых дистрибутивов")).to_be_visible()
+            page.route("**/api/platform/thin-client/download",lambda route:route.fulfill(
+                status=400,json={"error":"Дистрибутив недоступен на сайте 1С."}))
+            with page.expect_response(lambda r:r.url.endswith("/thin-client/download")) as response:
+                page.get_by_role("button",name="Скачать x64").click()
+            assert response.value.request.post_data_json=={
+                "version":"8.3.27.2074","architecture":"x64","url":direct
+            }
+            distribution=root/"setuptc64_8_3_27_2074.zip"
+            with zipfile.ZipFile(distribution,"w") as archive:
+                archive.writestr("setup.exe",b"MZ")
+            page.get_by_role("button",name="Добавить файл").click()
+            dialog.get_by_label("Файл дистрибутива").fill(str(distribution))
+            dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(dialog).to_be_hidden()
+            expect(page.locator("td").filter(has_text="Windows x64").last).to_be_visible()
+            fits(320)
+            page.reload()
+            link=page.get_by_role("link",name="Скачать файл")
+            with page.expect_download() as downloaded:
+                link.click()
+            assert downloaded.value.suggested_filename==distribution.name
+            with zipfile.ZipFile(downloaded.value.path()) as archive:
+                assert archive.namelist()==["setup.exe"]
+                assert archive.read("setup.exe")==b"MZ"
+            web_a, web_b = (desk.post("/api/bases",dict(kind="file",name=name,
+                connection=str(root/alias)))["id"] for name,alias in (("Веб А","web_a"),("Веб Б","web_b")))
+            for base_id in (web_a,web_b):
+                desk.remember_configuration(base_id,dict(Name="УчебнаяКонфигурация",Version="1.0"))
+            conf=root/"httpd.conf"
+            conf.write_text("# isolated browser test",encoding="utf-8")
+            page.set_viewport_size(dict(width=1280,height=800))
+            page.goto(url+"/#settings/publications")
+            page.get_by_role("button",name="Добавить веб-сервер").click()
+            dialog.get_by_label("Название").fill("Тестовый Apache")
+            dialog.get_by_label("Веб-сервер",exact=True).select_option("apache24")
+            editor=dialog.locator("textarea[name=restart_script]")
+            assert "$httpd -k restart" in editor.input_value()
+            editor.fill("Write-Output 'custom'")
+            dialog.get_by_label("Веб-сервер",exact=True).select_option("iis")
+            expect(editor).to_have_value("Write-Output 'custom'")
+            dialog.get_by_role("button",name="Сгенерировать сценарий").click()
+            assert "W3SVC" in editor.input_value()
+            dialog.get_by_label("Веб-сервер",exact=True).select_option("apache24")
+            assert "$httpd -k restart" in editor.input_value()
+            expect(dialog.get_by_label("Адрес веб-сервера")).to_have_count(0)
+            dialog.get_by_label("Корневая папка публикаций").fill(str(root/"published"))
+            dialog.get_by_label("Файл конфигурации Apache").fill(str(conf))
+            dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(dialog).to_be_hidden()
+            expect(page.get_by_text("Тестовый Apache",exact=True)).to_be_visible()
+            page.goto(url+"/#bases")
+            page.get_by_role("button",name="Действия базы «Веб А»").click()
+            page.get_by_role("group",name="Действия базы «Веб А»").get_by_role("button",name="Веб-публикация",exact=True).click()
+            dialog.get_by_role("button",name="Настроить публикацию").click()
+            expect(dialog.get_by_label("Имя публикации")).to_have_value("web_a")
+            dialog.get_by_label("Имя публикации").fill("web-a")
+            dialog.get_by_label("Имя публикации").blur()
+            expect(dialog.get_by_label("Имя публикации")).to_have_value("web-a")
+            dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(dialog).to_be_hidden()
+            page.get_by_role("button",name="Действия базы «Веб А»").click()
+            page.get_by_role("group",name="Действия базы «Веб А»").get_by_role("button",name="Веб-публикация",exact=True).click()
+            dialog.get_by_role("button",name="Опубликовать или обновить публикацию").click()
+            dialog.locator('[name="confirm"]').check()
+            page.route("**/api/jobs",lambda route:route.fulfill(json={"id":"b"*32}))
+            with page.expect_response(lambda r:r.url.endswith("/api/jobs")) as response:
+                dialog.get_by_role("button",name="Поставить в очередь").click()
+            assert response.value.request.post_data_json=={
+                "base_id":web_a,"action":"publication_publish","confirm":True
+            }
+            expect(dialog).to_be_hidden()
+            page.unroute("**/api/jobs")
+            existing=root/"published"/"web-b"
+            existing.mkdir(parents=True)
+            (existing/"default.vrd").write_text(
+                f'<point xmlns="http://v8.1c.ru/8.3/virtual-resource-system" base="/web-b" '
+                f'ib="File=&quot;{root / "web_b"}&quot;;" enable="false">'
+                '<httpServices publishByDefault="true" publishExtensionsByDefault="true"/>'
+                '</point>',encoding="utf-8")
+            conf.write_text(f'Alias "/web-b" "{existing.as_posix()}"\n',encoding="utf-8")
+            page.get_by_role("button",name="Действия базы «Веб Б»").click()
+            page.get_by_role("group",name="Действия базы «Веб Б»").get_by_role("button",name="Веб-публикация",exact=True).click()
+            expect(dialog.get_by_text("Зарегистрирована",exact=True)).to_be_visible()
+            dialog.get_by_role("button",name="Настроить публикацию").click()
+            expect(dialog.get_by_label("Имя публикации")).to_have_value("web-b")
+            expect(dialog.get_by_label("HTTP-сервисы по умолчанию",exact=True)).to_be_checked()
+            expect(dialog.get_by_label("Клиентские приложения",exact=True)).not_to_be_checked()
+            dialog.get_by_role("button",name="Закрыть",exact=True).click()
+            page.get_by_role("checkbox",name="Отметить базу «Веб А»").check()
+            page.get_by_role("checkbox",name="Отметить базу «Веб Б»").check()
+            page.get_by_role("button",name="Ещё действия").click()
+            page.get_by_role("button",name="Настроить публикации").click()
+            expect(dialog.get_by_label("Веб А",exact=True)).to_have_value("web-a")
+            expect(dialog.get_by_label("Веб Б",exact=True)).to_have_value("web-b")
+            dialog.get_by_role("button",name="Сохранить",exact=True).click()
+            expect(dialog).to_be_hidden()
+            page.get_by_role("button",name="Ещё действия").click()
+            page.get_by_role("button",name="Операции с выбранными").click()
+            dialog.get_by_label("Операция").select_option("publication_check")
+            expect(dialog.get_by_text("/web-a/",exact=True)).to_be_visible()
+            expect(dialog.get_by_text("/web-b/",exact=True)).to_be_visible()
+            with page.expect_response(lambda r:r.url.endswith("/api/jobs/batch")) as response:
+                dialog.get_by_role("button",name="Поставить в очередь").click()
+            assert response.value.ok
+            assert set(response.value.request.post_data_json["base_ids"])=={web_a,web_b}
+            assert len(response.value.json()["ids"])==2
+            page.goto(url+"/#settings/publications")
+            expect(page.get_by_role("heading",name="Найденные публикации")).to_be_visible()
+            inventory=page.get_by_role("row").filter(has_text="/web-b")
+            expect(inventory.get_by_role("button",name="Веб Б",exact=True)).to_be_visible()
+            expect(inventory.get_by_text("HTTP расширений",exact=False)).to_be_visible()
+            page.goto(url+"/#bases")
+            page.get_by_role("button",name="Действия базы «Веб А»",exact=True).click()
+            page.get_by_role("button",name="Отправить архивы",exact=True).click()
+            dialog.get_by_label("Какие архивы отправить").select_option("latest")
+            with page.expect_response(lambda r:r.url.endswith("/api/jobs")) as sent:
+                dialog.get_by_role("button",name="Поставить в очередь").click()
+            assert sent.value.ok and sent.value.request.post_data_json["archive_mode"]=="latest"
+            destination=sent.value.request.post_data_json["storage_id"]
+            dialog.wait_for(state="hidden")
+            page.goto(url+"/#bases")
+            if page.get_by_role("button",name="Снять отметки").is_visible():
+                page.get_by_role("button",name="Снять отметки").click()
+            page.get_by_role("checkbox",name="Отметить базу «Веб Б»").check()
+            page.get_by_role("button",name="Ещё действия").click()
+            page.get_by_role("button",name="Операции с выбранными").click()
+            dialog.get_by_label("Операция").select_option("send_archives")
+            with page.expect_response(lambda r:r.url.endswith("/api/jobs/batch")) as batch:
+                dialog.get_by_role("button",name="Поставить в очередь").click()
+            assert batch.value.ok and batch.value.request.post_data_json["storage_id"]==destination
+            dialog.wait_for(state="hidden")
+            page.goto(url+"/#schedules")
+            page.get_by_role("button",name="Добавить расписание").click()
+            dialog.get_by_role("combobox",name="Операция 1",exact=True).select_option("send_archives")
+            dialog.get_by_role("checkbox",name="Веб А",exact=True).check()
+            with page.expect_response(lambda r:r.url.endswith("/api/group-schedules")) as schedule:
+                dialog.get_by_role("button",name="Сохранить расписание").click()
+            assert schedule.value.ok and schedule.value.request.post_data_json["storage_id"]==destination
             browser.close()
             assert not errors,errors
     finally:
         proc.terminate()
         proc.wait(timeout=15)
-    print("PASS Chromium: journal, update confirmation, copies, scheduling, settings and mobile layout.")
+    print("PASS Chromium: job journal, bulk updates, copies, scheduling, settings, MCP, thin clients and publications.")
 
 
 if __name__=="__main__":

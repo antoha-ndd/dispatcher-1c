@@ -13,13 +13,21 @@ DIGEST = "8b4fd2737ade4e70c057ef4a49deb7cffe94b0fb9d7587c189d149823f21a1dc"
 URL = f"https://downloads.rclone.org/v1.76.0/{RELEASE}.zip"
 
 
-def install():
+def executable():
     bundled=Path(__file__).resolve().parent/"tools"/"rclone.exe"
     if bundled.is_file():
         return bundled
     existing = shutil.which("rclone")
     if existing:
         return Path(existing)
+    installed=Path(os.environ["LOCALAPPDATA"])/"Dispatcher1C/tools/rclone.exe"
+    return installed if installed.is_file() else None
+
+
+def install():
+    existing=executable()
+    if existing is not None:
+        return existing
     dest = Path(os.environ["LOCALAPPDATA"])/"Dispatcher1C/tools"
     dest.mkdir(parents=True,exist_ok=True)
     exe = dest/"rclone.exe"
