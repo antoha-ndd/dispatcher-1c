@@ -92,9 +92,15 @@ def websocket_stream(url, token):
     except ImportError as exc:
         raise ValueError("Установите зависимости из agent-requirements.txt или запустите ZIP-выпуск.") from exc
 
+    tls = None
+    if urlsplit(url).scheme == "wss":
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.check_hostname = False
+        tls.verify_mode = ssl.CERT_NONE
+
     try:
         connection = connect(
-            url, additional_headers={"Authorization": "Bearer " + token},
+            url, ssl=tls, additional_headers={"Authorization": "Bearer " + token},
             proxy=None, compression=None, max_size=BLOCK, max_queue=4,
             open_timeout=8, ping_interval=20, ping_timeout=20, close_timeout=2, logger=LOGGER,
         )
@@ -102,8 +108,6 @@ def websocket_stream(url, token):
         status = exc.response.status_code
         detail = " Проверьте токен шлюза." if status in (401, 403) else ""
         raise ValueError(f"HTTP-шлюз отклонил WebSocket (HTTP {status}).{detail}") from exc
-    except ssl.SSLCertVerificationError as exc:
-        raise ValueError("Не удалось проверить TLS-сертификат HTTP-шлюза.") from exc
     except (OSError, EOFError, WebSocketException) as exc:
         raise ValueError("HTTP-шлюз недоступен. Проверьте URL и поддержку WebSocket.") from exc
 
@@ -183,6 +187,14 @@ def tcp_port(value):
     return port
 
 
+def relay_tls_context(cert, key):
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    # Avoid TLS 1.3 tickets during the threaded client's WebSocket handshake.
+    tls.num_tickets = 0
+    tls.load_cert_chain(cert, key)
+    return tls
+
+
 def main():
     parser = argparse.ArgumentParser(description="Relay SSH over HTTP WebSocket to a local SSH server.")
     parser.add_argument("--bind", default=LOOPBACK)
@@ -198,10 +210,7 @@ def main():
         parser.error("a public listener requires TLS (--cert and --key)")
     try:
         token = args.token_file.read_text(encoding="ascii").strip()
-        tls = None
-        if args.cert:
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(args.cert, args.key)
+        tls = relay_tls_context(args.cert, args.key) if args.cert else None
     except (OSError, UnicodeError) as exc:
         parser.error(f"failed to load token or TLS configuration: {exc}")
     if not TOKEN_FORMAT.fullmatch(token):

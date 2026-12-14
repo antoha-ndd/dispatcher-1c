@@ -3,6 +3,7 @@ import asyncio
 import base64
 from concurrent.futures import Future
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 from pathlib import Path
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 from app import Desk, tunnel_listener
 import mcp_tunnel
-from ssh_http_relay import serve_relay
+from ssh_http_relay import relay_tls_context, serve_relay
 
 
 def until(predicate, seconds=8):
@@ -140,11 +141,11 @@ def ssh_relay(ssh, password, public_key=None):
 
 
 @contextmanager
-def http_relay(ssh_port, token):
+def http_relay(ssh_port, token, tls=None):
     ready=Future()
 
     async def serve():
-        async with serve_relay(mcp_tunnel.LOOPBACK,0,ssh_port,token) as server:
+        async with serve_relay(mcp_tunnel.LOOPBACK,0,ssh_port,token,tls=tls) as server:
             stop=asyncio.Event()
             ready.set_result((server.sockets[0].getsockname()[1],asyncio.get_running_loop(),stop))
             await stop.wait()
@@ -162,7 +163,8 @@ def http_relay(ssh_port, token):
     worker.start()
     port,loop,stop=ready.result(timeout=5)
     try:
-        yield f"ws://127.0.0.1:{port}/ssh"
+        scheme="wss" if tls else "ws"
+        yield f"{scheme}://127.0.0.1:{port}/ssh"
     finally:
         loop.call_soon_threadsafe(stop.set)
         worker.join(5)
@@ -222,6 +224,33 @@ class MCPTunnelTests(unittest.TestCase):
             self.assertEqual(saved.inspect_host(dict(settings,relay_token=""))["fingerprint"],relay.fingerprint)
             with self.assertRaisesRegex(ValueError,"токен"):
                 saved.inspect_host(dict(settings,relay_url="wss://other.example.test/ssh",relay_token=""))
+
+    def test_self_signed_wss_uses_ssh_host_fingerprint(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+        name=x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME,"relay.test")])
+        now=datetime.now(timezone.utc)
+        cert=(x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+              .serial_number(x509.random_serial_number()).not_valid_before(now-timedelta(days=1))
+              .not_valid_after(now+timedelta(days=1)).sign(key,hashes.SHA256()))
+        cert_file=self.desk.root/"relay.pem"
+        key_file=self.desk.root/"relay.key"
+        cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                              serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+        tls=relay_tls_context(cert_file,key_file)
+        token="r"*43
+        tunnel=self.desk.mcp_tunnel
+        with ssh_relay(self.ssh,"temporary password") as relay, http_relay(relay.port,token,tls=tls) as url:
+            settings=self.settings(relay,transport="http",relay_url=url,relay_token=token)
+            self.assertEqual(tunnel.inspect_host(settings)["fingerprint"],relay.fingerprint)
+            with self.assertRaisesRegex(ValueError,"не совпадает"):
+                tunnel.check(dict(settings,fingerprint="SHA256:"+"A"*43))
+            self.assertEqual(relay.calls,[])
+            self.assertIn("открыл",tunnel.check(settings)["message"])
 
     def exercise_password_forward(self,relay,settings):
         tunnel=self.desk.mcp_tunnel
