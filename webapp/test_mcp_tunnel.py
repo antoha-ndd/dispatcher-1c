@@ -1,5 +1,7 @@
 """Exercise MCP over an actual reverse SSH forward on the loopback interface."""
+import asyncio
 import base64
+from concurrent.futures import Future
 from contextlib import contextmanager
 import http.client
 import json
@@ -15,6 +17,7 @@ from unittest.mock import patch
 
 from app import Desk, tunnel_listener
 import mcp_tunnel
+from ssh_http_relay import serve_relay
 
 
 def until(predicate, seconds=8):
@@ -136,6 +139,37 @@ def ssh_relay(ssh, password, public_key=None):
                 worker.join(3)
 
 
+@contextmanager
+def http_relay(ssh_port, token):
+    ready=Future()
+
+    async def serve():
+        async with serve_relay(mcp_tunnel.LOOPBACK,0,ssh_port,token) as server:
+            stop=asyncio.Event()
+            ready.set_result((server.sockets[0].getsockname()[1],asyncio.get_running_loop(),stop))
+            await stop.wait()
+
+    def run():
+        try:
+            asyncio.run(serve())
+        except Exception as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            else:
+                raise
+
+    worker=threading.Thread(target=run,daemon=True)
+    worker.start()
+    port,loop,stop=ready.result(timeout=5)
+    try:
+        yield f"ws://127.0.0.1:{port}/ssh"
+    finally:
+        loop.call_soon_threadsafe(stop.set)
+        worker.join(5)
+        if worker.is_alive():
+            raise AssertionError("HTTP relay failed to stop")
+
+
 class MCPTunnelTests(unittest.TestCase):
     def setUp(self):
         try:
@@ -158,72 +192,103 @@ class MCPTunnelTests(unittest.TestCase):
                          enabled=True),**overrides)
 
     def test_password_forward_limits_access_and_reconnects(self):
+        with ssh_relay(self.ssh,"temporary password") as relay:
+            self.exercise_password_forward(relay,self.settings(relay))
+
+    def test_http_forward_limits_access_and_reconnects(self):
+        from websockets.exceptions import InvalidStatus
+        from websockets.sync.client import connect
+
+        tunnel=self.desk.mcp_tunnel
+        token="r"*43
+        with ssh_relay(self.ssh,"temporary password") as relay, http_relay(relay.port,token) as url:
+            settings=self.settings(relay,transport="http",relay_url=url,relay_token=token)
+            with self.assertRaisesRegex(ValueError,"токен"):
+                tunnel.inspect_host(dict(settings,relay_token="w"*43))
+            for endpoint,status in ((url,401),(url.replace("/ssh","/"),404)):
+                with self.assertRaises(InvalidStatus) as error:
+                    connect(endpoint,open_timeout=3)
+                self.assertEqual(error.exception.response.status_code,status)
+            self.assertEqual(relay.connections,[])
+            with self.assertRaisesRegex(ValueError,"wss://"):
+                tunnel.inspect_host(dict(settings,relay_url="ws://example.test/ssh"))
+
+            self.exercise_password_forward(relay,settings)
+            saved=Desk(self.desk.root).mcp_tunnel
+            self.assertTrue(saved.snapshot()["has_relay_token"])
+            self.assertNotIn(token,json.dumps(saved.snapshot()))
+            with self.desk.db() as db:
+                self.assertNotEqual(saved.stored_relay_secret(db),token.encode())
+            self.assertEqual(saved.inspect_host(dict(settings,relay_token=""))["fingerprint"],relay.fingerprint)
+            with self.assertRaisesRegex(ValueError,"токен"):
+                saved.inspect_host(dict(settings,relay_url="wss://other.example.test/ssh",relay_token=""))
+
+    def exercise_password_forward(self,relay,settings):
         tunnel=self.desk.mcp_tunnel
         self.assertEqual(tunnel.snapshot()["status"]["state"],"disabled")
-        with ssh_relay(self.ssh,"temporary password") as relay:
-            settings=self.settings(relay)
-            self.assertEqual(tunnel.inspect_host(settings)["fingerprint"],relay.fingerprint)
-            with self.assertRaisesRegex(ValueError,"не совпадает"):
-                tunnel.check({**settings,"fingerprint":"SHA256:"+"A"*43})
-            self.assertEqual(relay.calls,[])
-            saved=tunnel.save(settings)
-            self.assertTrue(saved["has_password"])
-            self.assertNotIn(settings["password"],json.dumps(saved))
-            with self.desk.db() as db:
-                _,encrypted,_,_=tunnel.read(db)
-                self.assertNotEqual(encrypted,settings["password"].encode())
-            self.assertTrue(Desk(self.desk.root).mcp_tunnel.snapshot()["settings"]["enabled"])
+        self.assertEqual(tunnel.inspect_host(settings)["fingerprint"],relay.fingerprint)
+        with self.assertRaisesRegex(ValueError,"не совпадает"):
+            tunnel.check({**settings,"fingerprint":"SHA256:"+"A"*43})
+        self.assertEqual(relay.calls,[])
+        saved=tunnel.save(settings)
+        self.assertTrue(saved["has_password"])
+        self.assertNotIn(settings["password"],json.dumps(saved))
+        with self.desk.db() as db:
+            _,encrypted,_,_=tunnel.read(db)
+            self.assertNotEqual(encrypted,settings["password"].encode())
+        self.assertTrue(Desk(self.desk.root).mcp_tunnel.snapshot()["settings"]["enabled"])
 
-            worker=threading.Thread(target=tunnel.run,args=(lambda origins:tunnel_listener(self.control,origins),),
-                                    daemon=True)
-            worker.start()
-            try:
-                until(lambda:tunnel.snapshot()["status"]["state"]=="active")
-                self.assertEqual(tunnel.check({**settings,"password":""})["message"],mcp_tunnel.STATUS["active"])
-                self.assertIn((mcp_tunnel.LOOPBACK,settings["remote_port"]),relay.calls)
+        worker=threading.Thread(target=tunnel.run,args=(lambda origins:tunnel_listener(self.control,origins),),
+                                daemon=True)
+        worker.start()
+        try:
+            until(lambda:tunnel.snapshot()["status"]["state"]=="active")
+            self.assertEqual(tunnel.check({**settings,"password":"","relay_token":""})["message"],
+                             mcp_tunnel.STATUS["active"])
+            self.assertIn((mcp_tunnel.LOOPBACK,settings["remote_port"]),relay.calls)
 
-                def rpc(path="/mcp",host=f"127.0.0.1:{settings['remote_port']}",origin=None,token=None):
-                    conn=http.client.HTTPConnection(mcp_tunnel.LOOPBACK,settings["remote_port"],timeout=4)
-                    headers={"Host":host,"Content-Type":"application/json","Accept":"application/json, text/event-stream"}
-                    if origin:
-                        headers["Origin"]=origin
-                    if token:
-                        headers["Authorization"]="Bearer "+token
-                    try:
-                        conn.request("POST",path,json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/list",
-                                                             "params":{}}),headers)
-                        response=conn.getresponse()
-                        content=response.read()
-                        return response.status,json.loads(content) if content else None
-                    finally:
-                        conn.close()
+            def rpc(path="/mcp",host=f"127.0.0.1:{settings['remote_port']}",origin=None,token=None):
+                conn=http.client.HTTPConnection(mcp_tunnel.LOOPBACK,settings["remote_port"],timeout=4)
+                headers={"Host":host,"Content-Type":"application/json","Accept":"application/json, text/event-stream"}
+                if origin:
+                    headers["Origin"]=origin
+                if token:
+                    headers["Authorization"]="Bearer "+token
+                try:
+                    conn.request("POST",path,json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/list",
+                                                         "params":{}}),headers)
+                    response=conn.getresponse()
+                    content=response.read()
+                    return response.status,json.loads(content) if content else None
+                finally:
+                    conn.close()
 
-                self.assertEqual(rpc("/")[0],404)
-                self.assertEqual(rpc("/api/state")[0],404)
-                self.assertEqual(rpc("/api/mcp/tunnel")[0],404)
-                self.assertEqual(rpc(host="wrong.example.test")[0],403)
-                self.assertEqual(rpc(origin="http://mcp.example.test")[0],403)
-                self.assertEqual(rpc()[0],401)
-                self.assertEqual(rpc(host=f"127.0.0.1:{settings['remote_port']}")[0],401)
-                status,body=rpc(origin=f"http://127.0.0.1:{settings['remote_port']}",token=self.token["token"])
-                self.assertEqual(status,200)
-                tools={tool["name"] for tool in body["result"]["tools"]}
-                self.assertIn("query_infobase",tools)
-                self.assertNotIn("write_catalog_item",tools)
+            self.assertEqual(rpc("/")[0],404)
+            self.assertEqual(rpc("/api/state")[0],404)
+            self.assertEqual(rpc("/api/mcp/tunnel")[0],404)
+            self.assertEqual(rpc(host="wrong.example.test")[0],403)
+            self.assertEqual(rpc(origin="http://mcp.example.test")[0],403)
+            self.assertEqual(rpc()[0],401)
+            self.assertEqual(rpc(host=f"127.0.0.1:{settings['remote_port']}")[0],401)
+            status,body=rpc(origin=f"http://127.0.0.1:{settings['remote_port']}",token=self.token["token"])
+            self.assertEqual(status,200)
+            tools={tool["name"] for tool in body["result"]["tools"]}
+            self.assertIn("query_infobase",tools)
+            self.assertNotIn("write_catalog_item",tools)
 
-                relay.connections[-1][0].close()
-                until(lambda:relay.calls.count((mcp_tunnel.LOOPBACK,settings["remote_port"]))>=2 and
-                      tunnel.snapshot()["status"]["state"]=="active")
-                self.assertEqual(rpc(token=self.token["token"])[0],200)
-                self.desk.post("/api/mcp/tokens/revoke",{"id":self.token["id"]})
-                self.assertEqual(rpc(token=self.token["token"])[0],401)
-                self.assertEqual(tunnel.disable()["status"]["state"],"disabled")
-                self.assertFalse(Desk(self.desk.root).mcp_tunnel.snapshot()["settings"]["enabled"])
-            finally:
-                self.desk.stopping.set()
-                tunnel.close()
-                worker.join(8)
-                self.assertFalse(worker.is_alive())
+            relay.connections[-1][0].close()
+            until(lambda:relay.calls.count((mcp_tunnel.LOOPBACK,settings["remote_port"]))>=2 and
+                  tunnel.snapshot()["status"]["state"]=="active")
+            self.assertEqual(rpc(token=self.token["token"])[0],200)
+            self.desk.post("/api/mcp/tokens/revoke",{"id":self.token["id"]})
+            self.assertEqual(rpc(token=self.token["token"])[0],401)
+            self.assertEqual(tunnel.disable()["status"]["state"],"disabled")
+            self.assertFalse(Desk(self.desk.root).mcp_tunnel.snapshot()["settings"]["enabled"])
+        finally:
+            self.desk.stopping.set()
+            tunnel.close()
+            worker.join(8)
+            self.assertFalse(worker.is_alive())
 
     def test_generated_key_and_port_probe(self):
         tunnel=self.desk.mcp_tunnel

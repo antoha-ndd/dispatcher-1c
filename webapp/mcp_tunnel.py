@@ -15,11 +15,13 @@ from archive_storage import ssh_public_key
 from designer_agent import (AgentError, clean_private_key_text, exchange, fingerprint, parse_private_key,
                             ssh_library, validate_fingerprint, verify_fingerprint)
 import engine
+from ssh_http_relay import TOKEN_FORMAT, validate_url, websocket_stream
 
 
 LOOPBACK = "127.0.0.1"
 DEFAULTS = dict(host="", ssh_port=22, username="", remote_port=8765, fingerprint="",
-                method="key", enabled=False, web_enabled=False, web_port=8791, web_auth_required=True)
+                method="key", enabled=False, web_enabled=False, web_port=8791, web_auth_required=True,
+                transport="ssh", relay_url="")
 STATUS = dict(disabled="Туннель выключен.", connecting="Подключение к SSH-серверу…",
               active="Удалённый порт подтверждён сервером SSH.")
 
@@ -27,9 +29,12 @@ STATUS = dict(disabled="Туннель выключен.", connecting="Подк�
 def prepare(db):
     db.execute("""CREATE TABLE IF NOT EXISTS mcp_tunnel(
         id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL, password BLOB NOT NULL,
-        private_key BLOB NOT NULL, public_key TEXT NOT NULL, panel_secret BLOB NOT NULL DEFAULT X'')""")
-    if "panel_secret" not in {row[1] for row in db.execute("PRAGMA table_info(mcp_tunnel)")}:
-        db.execute("ALTER TABLE mcp_tunnel ADD COLUMN panel_secret BLOB NOT NULL DEFAULT X''")
+        private_key BLOB NOT NULL, public_key TEXT NOT NULL, panel_secret BLOB NOT NULL DEFAULT X'',
+        relay_secret BLOB NOT NULL DEFAULT X'')""")
+    columns={row[1] for row in db.execute("PRAGMA table_info(mcp_tunnel)")}
+    for name in ("panel_secret","relay_secret"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE mcp_tunnel ADD COLUMN {name} BLOB NOT NULL DEFAULT X''")
     db.execute("INSERT OR IGNORE INTO mcp_tunnel(id,settings,password,private_key,public_key) VALUES (1,?,?,?,?)",
                (json.dumps(DEFAULTS),b"",b"",""))
     db.execute("""UPDATE mcp_tunnel SET settings=json_remove(settings,'$.public_url')
@@ -64,6 +69,23 @@ def ssh_host(data):
     return value.lower()
 
 
+def endpoint(data):
+    transport=text(data,"transport",8)
+    if transport not in ("ssh","http"):
+        raise ValueError("Выберите транспорт туннеля.")
+    host=ssh_host(data) if transport=="ssh" or text(data,"host",255) else ""
+    url=validate_url(text(data,"relay_url",512)) if transport=="http" else ""
+    return dict(host=host,ssh_port=port(data,"ssh_port"),transport=transport,relay_url=url)
+
+
+def connection(settings, relay_secret, opened=None):
+    socket_context=None
+    if settings["transport"]=="http":
+        token=engine.protect(relay_secret,decrypt=True).decode("ascii")
+        socket_context=websocket_stream(settings["relay_url"],token)
+    return exchange(settings["host"],settings["ssh_port"],opened,socket_context=socket_context)
+
+
 def config(data):
     method=text(data,"method",16)
     username=text(data,"username",128)
@@ -74,7 +96,7 @@ def config(data):
     if not username or method not in ("key","agent","password") or type(enabled) is not bool:
         raise ValueError("Проверьте пользователя и способ входа в SSH.")
     validate_fingerprint(expected)
-    settings=dict(host=ssh_host(data),ssh_port=port(data,"ssh_port"),username=username,method=method,
+    settings=dict(**endpoint(data),username=username,method=method,
                 fingerprint=expected,remote_port=port(data,"remote_port"),
                 enabled=enabled,web_enabled=web_enabled,web_port=port(data,"web_port"),
                 web_auth_required=web_auth_required)
@@ -250,7 +272,25 @@ class Tunnel:
         with self.lock,self.desk.db() as db:
             settings,password,_,key=self.read(db)
             return dict(settings=settings,has_password=bool(password),public_key=key,status=dict(self.status),
+                        has_relay_token=bool(self.stored_relay_secret(db)),
                         web_password=self.panel_password(db) if settings["web_enabled"] and settings["web_auth_required"] else "")
+
+    def stored_relay_secret(self,db):
+        return db.execute("SELECT relay_secret FROM mcp_tunnel WHERE id=1").fetchone()[0]
+
+    def relay_secret(self,db,settings,data,old):
+        if settings["transport"]!="http":
+            return b""
+        supplied=text(data,"relay_token",128)
+        stored=self.stored_relay_secret(db) if settings["relay_url"]==old["relay_url"] else b""
+        if not supplied and stored:
+            return stored
+        if not TOKEN_FORMAT.fullmatch(supplied):
+            raise ValueError("Укажите токен HTTP-шлюза из 43 символов.")
+        token=supplied.encode("ascii")
+        if stored and secrets.compare_digest(token,engine.protect(stored,decrypt=True)):
+            return stored
+        return engine.protect(token)
 
     def credentials(self,settings,data):
         supplied=data.get("password","")
@@ -286,16 +326,19 @@ class Tunnel:
             password,private_key,public=self.credentials(settings,data)
             with self.desk.db() as db:
                 old,old_password,old_key,_=self.read(db)
-                if old==settings and old_password==password and old_key==private_key:
+                relay_secret=self.relay_secret(db,settings,data,old)
+                old_relay_secret=self.stored_relay_secret(db)
+                same_credentials=(old_password,old_key,old_relay_secret)==(password,private_key,relay_secret)
+                if old==settings and same_credentials:
                     return self.snapshot()
-                db.execute("UPDATE mcp_tunnel SET settings=?,password=?,private_key=?,public_key=? WHERE id=1",
-                           (json.dumps(settings),password,private_key,public))
+                db.execute("UPDATE mcp_tunnel SET settings=?,password=?,private_key=?,public_key=?,relay_secret=? WHERE id=1",
+                           (json.dumps(settings),password,private_key,public,relay_secret))
                 if settings["web_enabled"] and settings["web_auth_required"]:
                     db.execute("UPDATE mcp_tunnel SET panel_secret=? WHERE id=1 AND length(panel_secret)=0",
                                (engine.protect(secrets.token_urlsafe(24).encode("ascii")),))
                 # Changing only the panel password requirement can keep the HTTP request and the MCP forward alive.
                 same_connection=(old | {"web_auth_required":settings["web_auth_required"]})==settings
-                access=self.panel_access if same_connection and old_password==password and old_key==private_key else None
+                access=self.panel_access if same_connection and same_credentials else None
                 if access is not None:
                     authorization=self.panel_authorization(db,settings)
             if access is None:
@@ -334,30 +377,41 @@ class Tunnel:
         return {"public_key":public}
 
     def inspect_host(self,data):
-        with exchange(ssh_host(data),port(data,"ssh_port")) as (_,_,key):
+        settings=endpoint(data)
+        with self.lock,self.desk.db() as db:
+            old,*_=self.read(db)
+            relay_secret=self.relay_secret(db,settings,data,old)
+        with connection(settings,relay_secret) as (_,_,key):
             return {"fingerprint":fingerprint(key)}
 
     def check(self,data):
         settings=config(data)
         with self.lock,self.desk.db() as db:
             old,_,_,_=self.read(db)
-            identity=("host","ssh_port","username","fingerprint","method","agent_public_key")
+            identity=("username","fingerprint","method","agent_public_key")
+            route=("host","ssh_port","transport","relay_url")
             ports={settings["remote_port"]}
             if settings["web_enabled"]:
                 ports.add(settings["web_port"])
+            same_ssh=all(old.get(key)==settings.get(key) for key in identity)
+            same_route=all(old[key]==settings[key] for key in route)
             if (self.status["state"]=="active" and not data.get("password") and not data.get("private_key") and
-                all(old.get(key)==settings.get(key) for key in identity)):
+                same_ssh and (same_route or old["transport"]=="http" or settings["transport"]=="http")):
+                # The active connection already holds these ports on the verified SSH peer.
                 ports.discard(old["remote_port"])
                 if old["web_enabled"]:
                     ports.discard(old["web_port"])
-                if not ports:
+                if not ports and same_route and not data.get("relay_token"):
                     return {"message":self.status["message"]}
             password,private_key,_=self.credentials(settings,data)
-        with exchange(settings["host"],settings["ssh_port"]) as (ssh,transport,key):
+            relay_secret=self.relay_secret(db,settings,data,old)
+        with connection(settings,relay_secret) as (ssh,transport,key):
             authenticate(ssh,transport,key,settings,password,private_key)
             for remote in sorted(ports):
                 open_port(ssh,transport,remote,lambda channel,*_:channel.close())
-        return {"message":"Вход выполнен. SSH-сервер открыл и освободил пробные порты."}
+        message=("Вход выполнен. SSH-сервер открыл и освободил пробные порты." if ports
+                 else "Вход выполнен. Порты открыты действующим туннелем.")
+        return {"message":message}
 
     def run(self,listener,panel_listener=None):
         delay=2
@@ -366,6 +420,7 @@ class Tunnel:
                 self.wake.clear()
                 revision=self.revision
                 settings,password,private_key,_=self.read(db)
+                relay_secret=self.stored_relay_secret(db)
                 self.set_status("connecting" if settings["enabled"] else "disabled")
             if not settings["enabled"]:
                 self.wake.wait()
@@ -379,7 +434,7 @@ class Tunnel:
                     self.transport=transport
 
             try:
-                with exchange(settings["host"],settings["ssh_port"],remember) as (ssh,transport,key):
+                with connection(settings,relay_secret,remember) as (ssh,transport,key):
                     authenticate(ssh,transport,key,settings,password,private_key)
                     with ExitStack() as listeners:
                         target=listeners.enter_context(listener(origins(settings["remote_port"])))
@@ -389,7 +444,8 @@ class Tunnel:
                             if panel_listener is None:
                                 raise ValueError("Сохраните настройки веб-интерфейса туннеля.")
                             with self.desk.db() as db:
-                                panel_access=PanelAccess(settings["host"],self.panel_authorization(db,settings))
+                                host=urlsplit(settings["relay_url"]).hostname if settings["transport"]=="http" else settings["host"]
+                                panel_access=PanelAccess(host,self.panel_authorization(db,settings))
                             web=listeners.enter_context(panel_listener(panel_access))
                             routes[settings["web_port"]]=forward_to(web)
 

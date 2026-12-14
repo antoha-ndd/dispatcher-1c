@@ -17,8 +17,13 @@ function paintMcpTunnel(root) {
     '<small class="sub">Удалённый порт доступен на самом SSH-сервере.</small></div>') +
     panel("Подключение", '<form class="form form-area" data-tunnel-form>' +
       '<div class="light-section"><h3>SSH-сервер</h3>' +
-      '<div class="formcols"><label>Адрес сервера<input name="host" required placeholder="ssh.example.com" maxlength="255" spellcheck="false"></label>' +
+      '<label>Транспорт<select name="transport"><option value="ssh">Прямой SSH</option>' +
+      '<option value="http">HTTP (WebSocket)</option></select></label>' +
+      '<div class="formcols" data-tunnel-direct><label>Адрес сервера<input name="host" required placeholder="ssh.example.com" maxlength="255" spellcheck="false"></label>' +
       '<label>Порт SSH<input name="ssh_port" type="number" min="1" max="65535" required></label></div>' +
+      '<div class="form" data-tunnel-http hidden>' +
+      '<label>URL HTTP-шлюза<input name="relay_url" placeholder="wss://relay.example.com/ssh" maxlength="512" dir="ltr" spellcheck="false"></label>' +
+      '<label>Токен HTTP-шлюза<input name="relay_token" type="password" maxlength="43" autocomplete="new-password"></label></div>' +
       '<div class="formcols"><label>Пользователь<input name="username" required maxlength="128" autocomplete="off"></label>' +
       '<label>Способ входа<select name="method"><option value="key">Закрытый SSH-ключ</option>' +
       '<option value="agent">Открытый ключ через SSH-агент</option>' +
@@ -86,6 +91,15 @@ function bindMcpTunnel(root, initial) {
   let revision = 0
 
   function sync() {
+    const overHttp = field("transport").value === "http"
+    root.querySelector("[data-tunnel-direct]").hidden = overHttp
+    root.querySelector("[data-tunnel-http]").hidden = !overHttp
+    field("host").disabled = field("ssh_port").disabled = overHttp
+    field("relay_url").disabled = field("relay_token").disabled = !overHttp
+    field("relay_url").required = overHttp
+    const savedToken = latest.has_relay_token && field("relay_url").value.trim() === latest.settings.relay_url
+    field("relay_token").required = overHttp && !savedToken
+    field("relay_token").placeholder = savedToken ? "Токен сохранён" : ""
     const method = field("method").value
     const byKey = method === "key"
     const byAgent = method === "agent"
@@ -134,6 +148,7 @@ function bindMcpTunnel(root, initial) {
       else if (field(name)) field(name).value = value
     }
     field("password").value = ""
+    field("relay_token").value = ""
     field("password").placeholder = snapshot.has_password ? "Пароль сохранён" : ""
     field("public_key").value = snapshot.public_key
     field("agent_public_key").value = snapshot.settings.agent_public_key || ""
@@ -159,7 +174,15 @@ function bindMcpTunnel(root, initial) {
   }
 
   function endpoint() {
-    return {host: field("host").value.trim(), ssh_port: field("ssh_port").valueAsNumber}
+    const transport = field("transport").value
+    return {transport, host: field("host").value.trim(), ssh_port: field("ssh_port").valueAsNumber || 22,
+      relay_url: transport === "http" ? field("relay_url").value.trim() : "",
+      relay_token: transport === "http" ? field("relay_token").value.trim() : ""}
+  }
+
+  function endpointValid() {
+    const names = field("transport").value === "http" ? ["relay_url", "relay_token"] : ["host", "ssh_port"]
+    return names.every(name => field(name).reportValidity())
   }
 
   function settings() {
@@ -203,7 +226,8 @@ function bindMcpTunnel(root, initial) {
   })
 
   form.addEventListener("input", event => {
-    if (["host", "ssh_port"].includes(event.target.name)) field("fingerprint").value = ""
+    if (["host", "ssh_port", "transport", "relay_url"].includes(event.target.name)) field("fingerprint").value = ""
+    if (["transport", "relay_url"].includes(event.target.name)) sync()
     if (event.target.name === "private_key") sync()
     if (event.target.name === "agent_public_key") {
       const pasted = event.target.value.trim()
@@ -229,7 +253,7 @@ function bindMcpTunnel(root, initial) {
     if (cmd === "key") action(async () => {
       field("public_key").value = (await api(mcpTunnelApi + "/key", {})).public_key
     })
-    if (cmd === "fingerprint" && field("host").reportValidity() && field("ssh_port").reportValidity()) {
+    if (cmd === "fingerprint" && endpointValid()) {
       const address = endpoint()
       action(async () => {
         const result = await api(mcpTunnelApi + "/fingerprint", address)

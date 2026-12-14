@@ -19,11 +19,12 @@ import cloud
 ROOT=Path(__file__).resolve().parent
 RUNTIME_SHA256="90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 RUNTIME_URL="https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
+WEBSOCKETS_WHEEL = "websockets-16.0-py3-none-any.whl"
 FILES=("README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","com_bridge.py","com_worker.ps1","mcp_server.py",
        "mcp_access.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_tunnel.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
        "update_policy.py","maintenance.py","platform_ops.py","thin_archives.py","publications.py","web_server_config.py","server_profiles.py","sql_profiles.py","registry.py",
        "releases.py","startup.py","launch.py","shadow.ps1","start.cmd","cloud-config.cmd","dispatcher.cmd","cli.py",
-       "archive_storage.py","release_update.py","windows_service.py")
+       "archive_storage.py","release_update.py","windows_service.py","ssh_http_relay.py")
 AGENT_WHEELS = {
     "paramiko-4.0.0-py3-none-any.whl": "0e20e00ac666503bf0b4eda3b6d833465a2b7aff2e2b3d79a8bba5ef144ee3b9",
     "bcrypt-5.1.0-cp39-abi3-win_amd64.whl": "d9e79c79748f58817e1b74dcf9b6d838b6079e4b6a5065bb8a2dd8dcc4e62629",
@@ -32,6 +33,7 @@ AGENT_WHEELS = {
     "invoke-3.0.3-py3-none-any.whl": "f11327165e5cbb89b2ad1d88d3292b5113332c43b8553b494da435d6ec6f5053",
     "pycparser-3.12-py3-none-any.whl": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e",
     "pynacl-1.6.2-cp38-abi3-win_amd64.whl": "62985f233210dee6548c223301b6c25440852e13d59a8b81490203c3227c5ba0",
+    WEBSOCKETS_WHEEL: "1637db62fad1dc833276dded54215f2c7fa46912301a24bd94d45d46a011ceec",
 }
 SETUP_FILES = ("DispatcherSetup.cs", "PlatformSetup.cs", "DispatcherSetup.manifest",
                "DispatcherInstaller.wxs", "DispatcherInstallChecks.cs")
@@ -92,7 +94,7 @@ def verify_package(archive):
         archive.extractall(directory)
         python = Path(directory)/"runtime"/"python.exe"
         checked = subprocess.run([python, "-B", "-c",
-            "import app,json;print(json.dumps(app.BUILD))"], cwd=directory,
+            "import app,json,websockets.asyncio.server,websockets.sync.client;print(json.dumps(app.BUILD))"], cwd=directory,
             capture_output=True, timeout=60, check=False)
         if checked.returncode:
             raise ValueError("Ошибка импорта из дистрибутива. "+checked.stderr.decode(errors="replace")[-1400:])
@@ -156,6 +158,7 @@ def build(runtime, rclone, dest, supplied_wheels=None, *, allow_dirty=False, wix
     print(f"{target}\nSHA-256 {digest}")
     if wix_dir is not None:
         build_installer(target, wix_dir.resolve())
+    build_relay(dest, supplied_wheels, allow_dirty)
 
 
 def write_checksum(target):
@@ -170,6 +173,30 @@ def write_checksum(target):
     finally:
         pending.unlink(missing_ok=True)
     return digest
+
+
+def build_relay(dest, supplied_wheels, allow_dirty):
+    suffix = "-dev" if allow_dirty else ""
+    target = dest / f"Dispatcher1C-SSH-HTTP-Relay-{VERSION}{suffix}.pyz"
+    temp = target.with_suffix(".partial")
+    try:
+        wheel = WEBSOCKETS_WHEEL
+        with (
+            agent_wheel(wheel, AGENT_WHEELS[wheel], supplied_wheels) as source,
+            zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as archive,
+        ):
+            main = zipfile.ZipInfo("__main__.py", date_time=(2026,12,8,0,0,0))
+            archive.writestr(main, (ROOT / "ssh_http_relay.py").read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+            for entry in source.infolist():
+                if not entry.is_dir():
+                    archive.writestr(entry, source.read(entry), compress_type=zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(temp) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("Ошибка проверки архива HTTP-шлюза.")
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+    print(f"{target}\nSHA-256 {write_checksum(target)}")
 
 
 def installer_file_list(payload, output):

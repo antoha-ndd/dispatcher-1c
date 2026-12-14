@@ -1,6 +1,6 @@
 """Local Designer agent process and its authenticated command channel."""
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -96,16 +96,19 @@ def verify_fingerprint(key,expected):
 
 
 @contextmanager
-def exchange(host, ssh_port, opened=None):
+def exchange(host, ssh_port, opened=None, *, socket_context=None):
     ssh=ssh_library()
-    try:
-        sock=socket.create_connection((host,ssh_port),timeout=7)
-    except OSError as exc:
-        raise ValueError("SSH-сервер недоступен. Проверьте адрес и порт.") from exc
-    with sock:
-        sock.setsockopt(socket.SOL_SOCKET,socket.SO_KEEPALIVE,1)
-        if hasattr(socket,"SIO_KEEPALIVE_VALS"):
-            sock.ioctl(socket.SIO_KEEPALIVE_VALS,(1,30000,5000))
+    with ExitStack() as stack:
+        if socket_context is None:
+            try:
+                sock=stack.enter_context(socket.create_connection((host,ssh_port),timeout=7))
+            except OSError as exc:
+                raise ValueError("SSH-сервер недоступен. Проверьте адрес и порт.") from exc
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_KEEPALIVE,1)
+            if hasattr(socket,"SIO_KEEPALIVE_VALS"):
+                sock.ioctl(socket.SIO_KEEPALIVE_VALS,(1,30000,5000))
+        else:
+            sock=stack.enter_context(socket_context)
         with ssh.Transport(sock) as transport:
             if opened:
                 opened(transport)
