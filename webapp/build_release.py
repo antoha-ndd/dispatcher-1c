@@ -1,4 +1,4 @@
-"""Build a Windows x64 distribution from the official embeddable Python ZIP."""
+"""Build the Windows x64 ZIP and optional offline service installer."""
 import argparse
 import hashlib
 import io
@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 from urllib.request import urlopen
+import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 
 from version import VERSION
@@ -17,8 +19,8 @@ import cloud
 ROOT=Path(__file__).resolve().parent
 RUNTIME_SHA256="90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 RUNTIME_URL="https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
-FILES=("README.md","version.py","app.py","engine.py","job_control.py","job_reports.py","com_bridge.py","com_worker.ps1","mcp_server.py",
-       "mcp_access.py","mcp_dispatcher.py","mcp_files.py","mcp_os.py","mcp_scripts.py","mcp_tunnel.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
+FILES=("README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","com_bridge.py","com_worker.ps1","mcp_server.py",
+       "mcp_access.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_tunnel.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
        "update_policy.py","maintenance.py","platform_ops.py","thin_archives.py","publications.py","web_server_config.py","server_profiles.py","sql_profiles.py","registry.py",
        "releases.py","startup.py","launch.py","shadow.ps1","start.cmd","cloud-config.cmd","dispatcher.cmd","cli.py",
        "archive_storage.py","release_update.py","windows_service.py")
@@ -31,6 +33,9 @@ AGENT_WHEELS = {
     "pycparser-3.12-py3-none-any.whl": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e",
     "pynacl-1.6.2-cp38-abi3-win_amd64.whl": "62985f233210dee6548c223301b6c25440852e13d59a8b81490203c3227c5ba0",
 }
+SETUP_FILES = ("DispatcherSetup.cs", "PlatformSetup.cs", "DispatcherSetup.manifest",
+               "DispatcherInstaller.wxs", "DispatcherInstallChecks.cs")
+INSTALLER_UPGRADE_CODE = uuid.UUID("D1202529-96EF-4F8D-AFA6-8C7A2EA78540")
 
 
 def agent_wheel(filename, digest, supplied):
@@ -48,13 +53,15 @@ def agent_wheel(filename, digest, supplied):
     return zipfile.ZipFile(io.BytesIO(data))
 
 
-def source_identity(allow_dirty):
+def source_identity(allow_dirty, *, installer=False):
     def git(*args):
         return subprocess.check_output(["git","-C",str(ROOT.parent),*args],encoding="utf-8").strip()
 
     revision=git("rev-parse","HEAD")
     paths=["webapp/"+name for name in (*FILES,"DispatcherLauncher.cs","build_release.py")]
     paths.append("webapp/static")
+    if installer:
+        paths.extend("webapp/"+name for name in SETUP_FILES)
     dirty=bool(git("status","--porcelain","--untracked-files=all","--",*paths))
     if not allow_dirty:
         if dirty or f"v{VERSION}" not in git("tag","--points-at","HEAD").splitlines():
@@ -65,18 +72,36 @@ def source_identity(allow_dirty):
             "launcher_source_sha256":hashlib.sha256((ROOT/"DispatcherLauncher.cs").read_bytes()).hexdigest()}
 
 
-def launcher_binary():
+def compile_windows(path, *arguments):
     compiler=Path(os.environ["SystemRoot"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    subprocess.run([compiler,"/nologo","/utf8output","/optimize+","/target:winexe","/platform:x64",
+                    "/reference:System.ServiceProcess.dll","/reference:System.Windows.Forms.dll",
+                    f"/out:{path}", ROOT/"DispatcherLauncher.cs", *arguments],check=True,timeout=60)
+
+
+def launcher_binary():
     with tempfile.TemporaryDirectory(prefix="dispatcher-launcher-") as directory:
         path=Path(directory)/"Dispatcher1C.exe"
-        subprocess.run([compiler,"/nologo","/optimize+","/target:winexe","/platform:x64",
-                        "/reference:System.ServiceProcess.dll","/reference:System.Windows.Forms.dll",
-                        f"/out:{path}",ROOT/"DispatcherLauncher.cs"],check=True,timeout=60)
+        compile_windows(path)
         return path.read_bytes()
 
 
-def build(runtime, rclone, dest, supplied_wheels=None, *, allow_dirty=False):
-    identity=source_identity(allow_dirty)
+def verify_package(archive):
+    import app
+    with tempfile.TemporaryDirectory(prefix="dispatcher-package-") as directory:
+        archive.extractall(directory)
+        python = Path(directory)/"runtime"/"python.exe"
+        checked = subprocess.run([python, "-B", "-c",
+            "import app,json;print(json.dumps(app.BUILD))"], cwd=directory,
+            capture_output=True, timeout=60, check=False)
+        if checked.returncode:
+            raise ValueError("Ошибка импорта из дистрибутива. "+checked.stderr.decode(errors="replace")[-1400:])
+        if json.loads(checked.stdout) != app.BUILD:
+            raise ValueError("Состав приложения или каталог MCP отличается от исходного.")
+
+
+def build(runtime, rclone, dest, supplied_wheels=None, *, allow_dirty=False, wix_dir=None):
+    identity=source_identity(allow_dirty, installer=wix_dir is not None)
     with runtime.open("rb") as stream:
         if hashlib.file_digest(stream,"sha256").hexdigest()!=RUNTIME_SHA256:
             raise ValueError(f"Используйте оригинальный архив CPython 3.14.10 x64: {RUNTIME_URL}")
@@ -123,20 +148,97 @@ def build(runtime, rclone, dest, supplied_wheels=None, *, allow_dirty=False):
         with zipfile.ZipFile(temp) as archive:
             if archive.testzip() is not None:
                 raise ValueError("Ошибка проверки ZIP")
+            verify_package(archive)
         temp.replace(target)
     finally:
         temp.unlink(missing_ok=True)
+    digest = write_checksum(target)
+    print(f"{target}\nSHA-256 {digest}")
+    if wix_dir is not None:
+        build_installer(target, wix_dir.resolve())
+
+
+def write_checksum(target):
     with target.open("rb") as stream:
         digest=hashlib.file_digest(stream,"sha256").hexdigest()
     checksum=target.with_name(target.name+".sha256")
-    with tempfile.NamedTemporaryFile(dir=dest,prefix=".sha256-",delete=False) as stream:
+    with tempfile.NamedTemporaryFile(dir=target.parent,prefix=".sha256-",delete=False) as stream:
         pending=Path(stream.name)
         stream.write(f"{digest}  {target.name}\n".encode("ascii"))
     try:
         pending.replace(checksum)
     finally:
         pending.unlink(missing_ok=True)
-    print(f"{target}\nSHA-256 {digest}")
+    return digest
+
+
+def installer_file_list(payload, output):
+    wix = ET.Element("Wix", xmlns="http://schemas.microsoft.com/wix/2006/wi")
+    fragment = ET.SubElement(wix, "Fragment")
+    group = ET.SubElement(fragment, "ComponentGroup", Id="DispatcherFiles")
+    directories = {payload: ET.SubElement(fragment, "DirectoryRef", Id="INSTALLFOLDER")}
+    for path in sorted(payload.rglob("*")):
+        relative = path.relative_to(payload)
+        identifier = hashlib.sha256(relative.as_posix().encode()).hexdigest()[:32]
+        if path.is_dir():
+            directories[path] = ET.SubElement(
+                directories[path.parent], "Directory", Id="Dir_" + identifier, Name=path.name)
+        elif relative.as_posix() != "Dispatcher1C.exe":
+            component = "Comp_" + identifier
+            entry = ET.SubElement(directories[path.parent], "Component", Id=component, Guid="*", Win64="yes")
+            ET.SubElement(entry, "File", Id="File_" + identifier, KeyPath="yes", Source=str(path))
+            ET.SubElement(group, "ComponentRef", Id=component)
+    ET.ElementTree(wix).write(output, encoding="utf-8", xml_declaration=True)
+
+
+def build_installer(package, wix_dir):
+    target=package.with_name(package.stem+"-Setup.exe")
+    msi=target.with_suffix(".msi")
+    tools = tuple(wix_dir / name for name in ("candle.exe", "light.exe", "WixUIExtension.dll", "WixUtilExtension.dll"))
+    if not all(path.is_file() for path in tools):
+        raise ValueError("Для --installer укажите папку бинарников WiX Toolset 3.14 через --wix-dir.")
+    candle, light, ui, util = tools
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".dispatcher-setup-") as directory:
+        stage=Path(directory).resolve()
+        payload=stage/"payload"
+        with zipfile.ZipFile(package) as archive:
+            archive.extractall(payload)
+        checks=stage/"DispatcherInstallChecks.exe"
+        compile_windows(checks,"/main:DispatcherInstallChecks","/reference:System.Web.Extensions.dll",
+                        ROOT/"DispatcherInstallChecks.cs")
+        files=stage/"DispatcherFiles.wxs"
+        installer_file_list(payload, files)
+        product_code=uuid.uuid5(INSTALLER_UPGRADE_CODE, VERSION)
+        subprocess.run([candle,"-nologo","-arch","x64","-ext",util,
+                        f"-dVersion={VERSION}", f"-dProductCode={product_code}",
+                        f"-dUpgradeCode={INSTALLER_UPGRADE_CODE}",
+                        f"-dPayload={payload}", f"-dChecks={checks}",
+                        ROOT/"DispatcherInstaller.wxs", files], cwd=stage, check=True, timeout=100)
+        database=stage/msi.name
+        subprocess.run([light,"-nologo","-cultures:ru-ru","-ext",ui,"-ext",util,
+                        "-out",database,stage/"DispatcherInstaller.wixobj",stage/"DispatcherFiles.wixobj"],
+                       cwd=stage, check=True, timeout=180)
+        with database.open("rb") as stream:
+            digest=hashlib.file_digest(stream, "sha256").hexdigest()
+        payload_digest=stage/"payload.sha256"
+        payload_digest.write_text(digest, encoding="ascii")
+        version_file=stage/"AssemblyVersion.cs"
+        version_file.write_text(
+            "using System.Reflection;\n"
+            '[assembly: AssemblyTitle("Dispatcher 1C Setup")]\n'
+            '[assembly: AssemblyProduct("Dispatcher 1C")]\n'
+            f'[assembly: AssemblyFileVersion("{VERSION}.0")]\n',
+            encoding="ascii")
+        candidate=stage/target.name
+        compile_windows(candidate,"/main:DispatcherSetup",f"/win32manifest:{ROOT/'DispatcherSetup.manifest'}",
+                        f"/resource:{database},DispatcherInstaller.msi",
+                        f"/resource:{payload_digest},DispatcherInstaller.msi.sha256",
+                        ROOT/"DispatcherSetup.cs", ROOT/"PlatformSetup.cs", version_file)
+        subprocess.run([candidate.resolve(),"--verify"], check=True, timeout=100)
+        candidate.replace(target)
+        database.replace(msi)
+    print(f"{target}\nSHA-256 {write_checksum(target)}")
+    print(f"{msi}\nSHA-256 {write_checksum(msi)}")
 
 
 if __name__=="__main__":
@@ -145,6 +247,11 @@ if __name__=="__main__":
     parser.add_argument("--rclone",required=True,type=Path,help=cloud.URL)
     parser.add_argument("--agent-wheels",type=Path,help="Локальная папка закреплённых колёс агента Конфигуратора, иначе загрузка с PyPI")
     parser.add_argument("--output",type=Path,default=ROOT.parent/"release")
-    parser.add_argument("--allow-dirty",action="store_true",help="Собрать локальный ZIP с суффиксом -dev.")
+    parser.add_argument("--allow-dirty",action="store_true",help="Собрать локальный выпуск с суффиксом -dev.")
+    parser.add_argument("--installer",action="store_true",help="Дополнительно собрать MSI и автономный Setup.exe.")
+    parser.add_argument("--wix-dir",type=Path,help="Папка бинарников WiX Toolset 3.14 для --installer.")
     args=parser.parse_args()
-    build(args.runtime,args.rclone,args.output,args.agent_wheels,allow_dirty=args.allow_dirty)
+    if args.installer and args.wix_dir is None:
+        parser.error("--installer требует --wix-dir")
+    build(args.runtime,args.rclone,args.output,args.agent_wheels,allow_dirty=args.allow_dirty,
+          wix_dir=args.wix_dir if args.installer else None)

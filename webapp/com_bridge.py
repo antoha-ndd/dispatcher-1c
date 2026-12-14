@@ -9,7 +9,8 @@ import job_control
 
 WORKER = Path(__file__).with_name("com_worker.ps1")
 MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "application_procedure", "cluster_lock",
-             "cluster_restore", "cluster_terminate", "mcp_write_catalog"}
+             "cluster_restore", "cluster_terminate", "mcp_write_catalog",
+             "update_infobase_scheduled_job", "run_infobase_scheduled_job"}
 
 
 class Unavailable(ValueError):
@@ -68,7 +69,8 @@ def call(platform, operation, *, timeout=60, **fields):
         result = json.loads(lines[-1])
         status = result["status"]
     except (ValueError, KeyError, TypeError, IndexError):
-        _failed(operation, proc.stdout, "Процесс COM завершился без результата.")
+        details = f" Код процесса: 0x{proc.returncode & 0xFFFFFFFF:08X}." if proc.returncode else ""
+        _failed(operation, proc.stdout, "Процесс COM завершился без результата." + details)
     if status == "ok":
         return result["value"]
     details = str(result.get("error") or "Платформа не вернула описание.")
@@ -86,7 +88,7 @@ def call(platform, operation, *, timeout=60, **fields):
 
 def _failed(operation, output, message):
     if operation in MUTATIONS and b"DISPATCHER_COM_WRITE\n" in output.replace(b"\r\n", b"\n"):
-        raise OutcomeUnknown(message + " Платформа уже получила команду изменения.")
+        raise OutcomeUnknown(message + " Вызов изменения начат. Подтверждение платформы не получено.")
     raise Unavailable(message)
 
 

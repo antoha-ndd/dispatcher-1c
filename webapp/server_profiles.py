@@ -33,6 +33,37 @@ def address(connection):
     return endpoint(connection.partition("\\")[0], CLUSTER_PORT)
 
 
+def target_key(connection):
+    host, port = address(connection)
+    return host, port, connection.partition("\\")[2].casefold()
+
+
+def aliases(db):
+    """Old registries can have two cards for the same cluster + infobase."""
+    targets = {}
+    for entry in db.execute("SELECT id,connection FROM bases WHERE kind='server'"):
+        try:
+            key = target_key(entry["connection"])
+        except ValueError:
+            continue
+        targets.setdefault(key, []).append(entry["id"])
+    return {i: group for group in targets.values() if len(group)>1 for i in group}
+
+
+def blocked_aliases(db, *, queued=False, extra=()):
+    groups = aliases(db)
+    if not groups:
+        return []
+    statuses=["running"]
+    if queued:
+        statuses.append("queued")
+    placeholders=",".join("?" for _ in statuses)
+    owners = set(extra)
+    owners.update(r[0] for r in db.execute(f"""SELECT DISTINCT base_id FROM jobs WHERE status IN ({placeholders})
+                                          UNION SELECT base_id FROM designer_reservations""",statuses))
+    return sorted({other for owner in owners for other in groups.get(owner, ())})
+
+
 def previous_endpoint(value, default):
     if not value:
         return "", None

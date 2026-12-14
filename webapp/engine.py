@@ -207,7 +207,8 @@ def discover(root):
     return result
 
 
-def compatible(rows, config, platform, *, cf_route="off", enforce_platform=True, package_priority="cfu"):
+def compatible(rows, config, platform, *, cf_route="off", enforce_platform=True, package_priority="cfu",
+               transition_allowed=None):
     def numeric(ver):
         return tuple(map(int,ver.split("."))) if re.fullmatch(r"\d+(?:\.\d+)+",ver) else ()
     current=numeric(config["Version"])
@@ -224,6 +225,8 @@ def compatible(rows, config, platform, *, cf_route="off", enforce_platform=True,
             continue
         if enforce_platform and numeric(row["app_version"])>version_key(Path(platform)):
             continue
+        if transition_allowed is not None and not transition_allowed(config["Version"],row):
+            continue
         result.append(row)
     return sorted(result,key=lambda row:(numeric(row["version"]),row["kind"].lower()==package_priority),reverse=True)
 
@@ -238,7 +241,7 @@ def within_limit(version, maximum):
 
 
 def release_chain(rows, config, platform, *, sequential=False, cf_route="off", enforce_platform=True,
-                  package_priority="cfu", new_paths=()):
+                  package_priority="cfu", new_paths=(), transition_allowed=None):
     """Find the highest reachable release, preferring routes that reuse local packages."""
     def number(version):
         return tuple(map(int,version.split(".")))
@@ -249,7 +252,8 @@ def release_chain(rows, config, platform, *, sequential=False, cf_route="off", e
                      and number(r["version"])>number(current)},key=number)
     routes={current:[]}
     scores={current:(0,0,0)}
-    options=dict(cf_route=cf_route,enforce_platform=enforce_platform,package_priority=package_priority)
+    options=dict(cf_route=cf_route,enforce_platform=enforce_platform,package_priority=package_priority,
+                 transition_allowed=transition_allowed)
     for version in [current,*versions]:
         if version not in routes:
             continue
@@ -428,6 +432,13 @@ def designer(base, platform, args, folder, step, *, timeout=None, full_output=Fa
         return _designer(base,platform,args,folder,step,stage,timeout,full_output=full_output)
 
 
+class DesignerFailure(ValueError):
+    def __init__(self, step, stage, output):
+        self.output = output
+        self.result = stage["platform_result"]
+        super().__init__(f"{step}: код процесса {stage['exit_code']}, результат платформы: {self.result}. {output[-1600:]}")
+
+
 def _designer(base, platform, args, folder, step, stage, timeout, *, full_output=False):
     if not platform or not Path(platform).is_file():
         raise ValueError("Не найдена выбранная платформа 1С.")
@@ -465,7 +476,7 @@ def _designer(base, platform, args, folder, step, stage, timeout, *, full_output
         stage["output"]=msg if len(msg)<=8000 else "…\n"+msg[-8000:]
         stage["output_logged"]=True
     if process.returncode or result_code != "0":
-        raise ValueError(f"{step}: код процесса {process.returncode}, результат платформы: {stage['platform_result']}. {msg[-1600:]}")
+        raise DesignerFailure(step, stage, msg)
     return msg if full_output else msg[-1800:]
 
 
@@ -505,13 +516,20 @@ def com_credentials(base):
     return dict(connection=connection, password=password, permission_code=code)
 
 
-def try_com(base, platform, folder, step, operation, **options):
+def infobase_com_timeout(base, timeout):
+    # Killing PowerShell while Connect is loading a server configuration leaves
+    # a disconnected session in the cluster. Keep native/Designer limits separate.
+    return max(120, timeout) if base["kind"] == "server" else timeout
+
+
+def try_com(base, platform, folder, step, operation, *, timeout=60, **options):
     credentials = com_credentials(base)
     if credentials is None:
         return None
     with job_reports.step(folder,COM_OPERATIONS.get(operation,"Внешнее соединение с 1С"),method="COM",code=step) as stage:
         try:
-            result = com_bridge.call(platform, operation, **credentials, **options)
+            result = com_bridge.call(platform, operation, timeout=infobase_com_timeout(base, timeout),
+                                     **credentials, **options)
         except com_bridge.Unavailable as exc:
             stage.update(status="fallback",output=f"COM недоступен. {exc}")
             return None

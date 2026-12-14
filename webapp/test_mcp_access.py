@@ -47,6 +47,18 @@ class MCPAccessTests(unittest.TestCase):
         self.assertFalse(result.get("isError"), result)
         return json.loads(result["content"][0]["text"])
 
+    def test_extension_tools_group_and_grants_are_independent(self):
+        names = ("list_infobase_extensions", "check_infobase_extension_applicability",
+                 "set_infobase_extensions_active")
+        catalog = {item["name"]: item for item in mcp_server.tool_catalog(include_super_only=False)}
+        self.assertEqual([catalog[name]["group"] for name in names], ["extensions"] * 3)
+        self.assertEqual([catalog[name]["base_rights"] for name in names],
+                         [[["config_read"]], [["config_read"]], [["config_write"]]])
+        reader = self.dispatcher_token([names[1]], {self.alpha: ["config_read"], self.beta: ["data_read"]})
+        self.assertEqual(self.tool_names(reader), {names[1]})
+        message = self.call_dispatcher(reader, names[1], denied=True, base_id=self.beta, name="Probe")
+        self.assertIn("не предоставлен доступ", message)
+
     def test_registered_base_management_does_not_inherit_legacy_permissions(self):
         legacy = self.access(self.desk.post("/api/mcp/tokens", dict(owner="Legacy", grants={self.alpha:["data_read"]})))
         self.assertNotIn("get_dispatcher_settings", self.tool_names(legacy))
@@ -56,7 +68,7 @@ class MCPAccessTests(unittest.TestCase):
         web = self.call_dispatcher(registration, "register_infobase", kind="web", name="Web",
                                    connection="https://example.test/1c/", registry_group=group, confirm=True)["id"]
         tools = ["get_infobase_settings", "set_infobase_settings", "edit_registered_infobase",
-                 "unregister_infobase", "list_managed_infobases", "list_archive_storages"]
+                 "preview_infobase_unregistration", "list_managed_infobases", "list_archive_storages"]
         editor = self.dispatcher_token(tools, {web:["settings_read","settings_write"]})
         rows = self.call_dispatcher(editor, "list_managed_infobases")["infobases"]
         self.assertEqual([row["id"] for row in rows], [web])
@@ -66,7 +78,15 @@ class MCPAccessTests(unittest.TestCase):
         self.assertEqual((current["name"], current["connection"], current["registry_group"]),
                          ("Renamed", "https://example.test/1c/", ""))
         self.call_dispatcher(editor, "set_infobase_settings", base_id=self.alpha, max_version="3.1", confirm=True, denied=True)
-        self.call_dispatcher(editor, "unregister_infobase", base_id=web, confirm=True)
+        preview=self.call_dispatcher(editor,"preview_infobase_unregistration",base_id=web)
+        self.assertTrue(preview["allowed"])
+        self.assertNotIn("unregister_infobase",self.tool_names(editor))
+        self.desk.post("/api/bases/remove",dict(id=web,connection=preview["connection"],confirm=True))
+        self.assertEqual(self.desk.state()["archived_bases"][0]["id"],web)
+        self.desk.post("/api/bases/restore-card",dict(id=web,connection=preview["connection"],confirm=True))
+        with self.desk.db() as db:
+            restored=db.execute("SELECT name FROM bases WHERE id=?",(web,)).fetchone()
+        self.assertEqual(restored[0],"Renamed")
         self.call_dispatcher(editor, "get_infobase_settings", base_id=web, denied=True)
         self.assertEqual(self.call_dispatcher(editor, "list_archive_storages"), {"storages":[]})
 
@@ -256,7 +276,8 @@ class MCPAccessTests(unittest.TestCase):
             self.assertTrue(denied["isError"])
             designer.assert_called_once()
         for base in grants:
-            self.desk.post("/api/bases/remove", dict(id=base))
+            preview=self.desk.post("/api/bases/remove-preview",dict(id=base))
+            self.desk.post("/api/bases/remove",dict(id=base,connection=preview["connection"],confirm=True))
         self.assertEqual(self.tool_names(self.access(issued)), {mcp_access.REGISTRY_TOOL})
         for invalid in (["unknown"], ["os_status"], ["agent_command"], [], "list_infobases"):
             with self.assertRaises(ValueError):
@@ -266,7 +287,8 @@ class MCPAccessTests(unittest.TestCase):
 
     def test_super_token_covers_all_tools_and_new_bases(self):
         for base in (self.alpha, self.beta):
-            self.desk.post("/api/bases/remove", dict(id=base))
+            preview=self.desk.post("/api/bases/remove-preview",dict(id=base))
+            self.desk.post("/api/bases/remove",dict(id=base,connection=preview["connection"],confirm=True))
         issued = self.desk.post("/api/mcp/tokens", dict(owner="Admin", super_access=True))
         access = self.access(issued)
         self.assertTrue(access["super_access"])
@@ -288,6 +310,44 @@ class MCPAccessTests(unittest.TestCase):
         self.desk.post("/api/mcp/tokens/revoke", dict(id=issued["id"]))
         self.assertIsNone(self.access(issued))
         self.assertTrue(self.rpc(access, "tools/call", name=mcp_access.REGISTRY_TOOL)["isError"])
+
+    def test_infobase_job_tools_require_explicit_base_rights_and_confirmation(self):
+        test_cases = {
+            "list_infobase_scheduled_jobs": "job_read",
+            "list_infobase_background_jobs": "job_read",
+            "read_infobase_event_log": "data_read",
+            "update_infobase_scheduled_job": "schedule_write",
+            "run_infobase_scheduled_job": "job_run",
+        }
+        self.alpha = self.desk.post("/api/bases",dict(name="Jobs",kind="server",connection=r"demo\Jobs"))["id"]
+        issued = self.desk.post("/api/mcp/tokens", dict(owner="Job operator", tools=list(test_cases), grants={
+            self.alpha: sorted(set(test_cases.values())),
+            self.beta: ["config_read"],
+        }))
+        access = self.access(issued)
+        self.assertEqual(self.tool_names(access), set(test_cases))
+        job_id = str(uuid4())
+        with (
+            patch("mcp_server.engine.com_credentials", return_value={"connection": "test"}),
+            patch("mcp_server.com_bridge.call", return_value={"items": []}) as com,
+        ):
+            for name in test_cases:
+                denied = self.rpc(access, "tools/call", name=name, arguments=dict(
+                    base_id=self.beta, **{
+                        "read_infobase_event_log": dict(start="2026-01-01T00:00:00", end="2026-01-01T01:00:00"),
+                        "update_infobase_scheduled_job": dict(scheduled_job_id=job_id, enabled=True, confirm=True),
+                        "run_infobase_scheduled_job": dict(scheduled_job_id=job_id, confirm=True),
+                    }.get(name, {})))
+                self.assertTrue(denied["isError"], name)
+            for confirm in (False, 1):
+                denied = self.rpc(access, "tools/call", name="run_infobase_scheduled_job",
+                                  arguments=dict(base_id=self.alpha, scheduled_job_id=job_id, confirm=confirm))
+                self.assertTrue(denied["isError"])
+            com.assert_not_called()
+            result = self.rpc(access, "tools/call", name="list_infobase_scheduled_jobs",
+                              arguments=dict(base_id=self.alpha, name="Загрузка курсов валют"))
+            self.assertFalse(result.get("isError"), result)
+            com.assert_called_once()
 
     def test_scopes_are_checked_for_each_base_and_audited(self):
         issued = self.desk.post("/api/mcp/tokens", dict(owner="Analyst", grants={

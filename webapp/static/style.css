@@ -878,6 +878,9 @@ td .sub {
 .form, .dialog-content, #notice { overflow-wrap: anywhere; }
 #notice:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; }
 #notice .iconbtn { margin-left: auto; color: inherit; }
+#delivery-notice:not([hidden]) { display:flex; align-items:center; gap:10px; }
+#delivery-notice .iconbtn { margin-left:auto; flex:none; color:inherit; }
+#delivery-notice [role="status"] { min-width:0; overflow-wrap:anywhere; }
 .update-options, .update-target { display: grid; gap: 6px; justify-items: start; font-size: .92rem; }
 .update-target { background: #f4f7fc; border-radius: 8px; padding: 12px 14px; }
 .update-plan { padding: 0; list-style: none; }
@@ -1256,11 +1259,13 @@ dialog:has([data-form="mcp-issue"]) { width: min(1050px, calc(100vw - 20px)); }
 }
 .mcp-tool-group summary, .mcp-tool-summary summary { cursor: pointer; }
 .mcp-tool-group summary { font-weight: 600; }
+.mcp-tool-group-count { float: inline-end; margin-inline-start: 8px; font-variant-numeric: tabular-nums; }
 .mcp-tool-group .risk-check { margin-top: 6px; }
 .mcp-tool-group label:has(:disabled) { color: var(--muted); }
 .mcp-tool-group small { display: block; }
 .mcp-tool-group code, .mcp-tool-summary code { overflow-wrap: anywhere; }
 .mcp-tool-summary { margin-top: 4px; }
+.mcp-token-tool-section { margin-top: 6px; }
 .grant-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px; }
 .grant-scroll { max-height: 48dvh; overflow: auto; scroll-padding-top: 4.5rem; border: 1px solid var(--line); border-radius: 8px; }
 .grant-table { width: 100%; min-width: 845px; border-spacing: 0; table-layout: fixed; }
@@ -1745,3 +1750,70 @@ main:focus { outline: none; }
 .schedule-step-controls .iconbtn { min-width: 30px; width: 30px; }
 .schedule-step-controls .ico { width: 16px; height: 16px; }
 .schedule-step-controls .iconbtn:disabled { opacity: .35; }
+.archive-progress:empty { display: none; }
+.archive-progress { margin-top: 6px; min-width: 0; max-width: 20rem; overflow-wrap: anywhere; white-space: normal; font-variant-numeric: tabular-nums; }
+.archive-progress-text, .archive-done, .archive-metrics, .archive-file { display: block; line-height: 1.4; }
+.archive-progress-text { font-size: .86rem; font-weight: 600; color: #173c70; }
+.archive-done { color: #17613e; font-size: .82rem; margin-bottom: 3px; }
+.archive-metrics { color: #475b73; font-size: .81rem; margin-top: 4px; }
+.archive-progress progress { display: block; width: 100%; height: .65rem; margin-top: 5px; accent-color: #235bc4; }
+.report-block.archive-progress { max-width: none; padding: 12px 14px; border-radius: 8px; border: 1px solid #c5d6ef; background: #f4f8ff; }
+.report-block .archive-progress-text { font-size: 1rem; }
+.report-block .archive-metrics { font-size: .9rem; }
+.archive-file { font-size: .88rem; margin-bottom: 6px; }
+.remote-copy-entry { margin-bottom: 12px; }
+dialog:has(#remote-catalog) { width: min(960px, calc(100vw - 32px)); }
+#remote-catalog .tablewrap { margin-bottom: 12px; }
+.menu-section > strong { display:block; font-size:.8rem; color:#4b617c; padding:6px 9px 2px; }
+.admin-links { margin-block: 10px; }
+.base-menu .admin-links { display:grid; margin:0; gap:0; }
+.base-menu .admin-links .btn { padding-left: 35px; }
+.admin-panel, .admin-panel section, .admin-panel label, .event-target, .build-info, [data-access-preview] { min-width:0; overflow-wrap:anywhere; }
+.admin-panel pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:40dvh; overflow:auto; }
+.admin-panel section > .actions { margin-top:8px; }
+.admin-panel [role=status]:empty, .admin-panel [data-admin-result]:empty { display:none; }
+.admin-panel [role=status] { font-weight:650; }
+.notice-inline { display:block; border-left:3px solid #b87521; background:#fff6e3; padding:9px 12px; color:#73420f; overflow-wrap:anywhere; }
+.schedule-preview { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; align-items:baseline; margin-bottom:5px; }
+.schedule-preview strong { color:#174f95; }
+.schedule-preview [data-schedule-warning] { width:100%; padding:6px 9px; color:#6a3903; font-weight:650; font-size:.9rem; background:#fff1cf; border-radius:5px; }
+.schedule-body,.schedule-body > *,[data-schedule-target],.mcp-scope,.grant-scroll,.access-summary { min-width:0; overflow-wrap:anywhere; }
+.schedule-footer { flex:none; }
+.schedule-body { min-height:90px; }
+@media (max-height:520px) {
+  dialog:has(.schedule-editor) .dialog-content { display:block; overflow:auto; }
+  .schedule-body { overflow:visible; }
+}
+.grant-groups { display:flex; gap:5px; flex-wrap:wrap; }
+.grant-groups button[aria-pressed=true] { background:#ebf2ff; border-color:#8ba8d5; color:#224e8c; }
+.access-summary { position:sticky; top:0; z-index:4; background:#eff5ff; padding:9px 12px; border:1px solid #b3c9ed; border-radius:8px; color:#214870; font-size:.9rem; }
+.access-summary summary, #effective-rights summary { cursor:pointer; padding-block:4px; font-weight:600; }
+[data-access-preview] { max-height:28dvh; overflow:auto; }
+[data-access-preview] code,#effective-rights code,.mcp-tool-group code { white-space:normal; overflow-wrap:anywhere; }
+[data-form=mcp-issue] { scroll-padding-top:6rem; }
+[data-form=mcp-issue] :is(button,input,select,summary) { scroll-margin-top:6rem; }
+.mcp-tool-group summary { display:list-item; }
+.mcp-tool-group-count { font-weight:400; }
+.mcp-tool-group label > span { min-width:0; }
+.grant-table { min-width:930px; }
+@media(max-width:940px) {
+  .grant-scroll { max-height:48dvh; scroll-padding-top:3rem; }
+  .grant-table,.grant-table tbody { display:block; width:100%; min-width:0; }
+  .grant-table thead,.grant-table colgroup { display:none; }
+  .grant-table tbody tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:100%; }
+  .grant-table tbody th { grid-column:1/-1; position:sticky; top:0; z-index:1; padding:8px; background:#eef3fc; }
+  .grant-table tbody td { display:block; min-width:0; }
+  .grant-table .grant-cell { display:flex; gap:6px; justify-content:flex-start; text-align:left; height:100%; padding:6px; min-height:46px; }
+  .grant-table .grant-cell::after { content:attr(data-right); font-size:.8rem; line-height:1.2; }
+  .grant-table .grant-cell input { flex:none; }
+  .grant-groups button { padding:5px; font-size:.8rem; }
+  .mcp-tool-group-count { display:block; float:none; margin:3px 0 0; }
+  .mcp-tool-group { padding:7px; }
+}
+@media(max-width:600px) {
+  .access-summary { padding:6px 8px; font-size:.84rem; }
+  [data-cmd=backup-base] { width:auto; gap:4px; padding:5px 8px; }
+  [data-cmd=backup-base]::after { content:"Создать копию"; font-size:.82rem; }
+  .schedule-footer p { max-height:4.5em; overflow:auto; }
+  .admin-panel .actions > label { min-width:0; width:100%; }
+}

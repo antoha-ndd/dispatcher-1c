@@ -65,6 +65,57 @@ class UpdatePolicyTests(unittest.TestCase):
         self.assertEqual(len(jobs),1)
         self.assertEqual(json.loads(jobs[0]["args"])["retries"],0)
 
+    def test_move_skipped_schedule_to_later_today_without_repeating_a_real_run(self):
+        created=datetime(2026,12,13,11,32)
+        plan=dict(name="Архив",time="10:35",base_ids=[self.base],actions=["backup"],days=list(range(7)))
+        with patch("app.datetime",wraps=datetime) as clock:
+            clock.now.return_value=created
+            identifier=self.desk.post("/api/group-schedules",plan)["id"]
+            with self.desk.db() as db:
+                self.desk.queue_group_schedules(db,created)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],0)
+            skipped=self.desk.state(live=True)["group_schedules"][0]
+            self.assertEqual(skipped["last_day"],"2026-12-13")
+            self.assertFalse(skipped["dispatched_today"])
+            self.desk.post("/api/group-schedules/edit",dict(plan,id=identifier,time="12:00"))
+            for enabled in (False,True):
+                self.desk.post("/api/group-schedules/toggle",dict(id=identifier,enabled=enabled))
+            with self.desk.db() as db:
+                self.desk.queue_group_schedules(db,created.replace(hour=11,minute=59))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],0)
+                self.desk.queue_group_schedules(db,created.replace(hour=12,minute=0))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],1)
+            clock.now.return_value=created.replace(hour=12,minute=1)
+            self.assertTrue(self.desk.state(live=True)["group_schedules"][0]["dispatched_today"])
+            self.desk.post("/api/group-schedules/edit",dict(plan,id=identifier,time="13:00"))
+            for enabled in (False,True):
+                self.desk.post("/api/group-schedules/toggle",dict(id=identifier,enabled=enabled))
+            with self.desk.db() as db:
+                self.desk.queue_group_schedules(db,created.replace(hour=13,minute=0))
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],1)
+
+    def test_restart_recovers_only_future_schedules_that_never_dispatched(self):
+        current=datetime(2026,12,13,11,45)
+        today=current.date().isoformat()
+        plan=dict(name="Архив",time="12:00",base_ids=[self.base],actions=["backup"],days=list(range(7)))
+        with patch("app.datetime",wraps=datetime) as clock:
+            clock.now.return_value=current
+            future=self.desk.post("/api/group-schedules",plan)["id"]
+            past=self.desk.post("/api/group-schedules",dict(plan,name="Прошедшее время",time="10:35"))["id"]
+            already_dispatched=self.desk.post("/api/group-schedules",dict(plan,name="Запущенное ранее",time="12:05"))["id"]
+            with self.desk.db() as db:
+                # The old implementation reused the same marker for skipped and dispatched runs.
+                db.execute("UPDATE group_schedules SET last_day=?",(today,))
+                db.execute("INSERT INTO group_schedule_runs VALUES (?,?,?,'scheduled')",
+                           (already_dispatched,self.base,today))
+            reopened=Desk(self.desk.root)
+            marks={s["id"]:s["last_day"] for s in reopened.state(live=True)["group_schedules"]}
+            self.assertEqual(marks,{future:"",past:today,already_dispatched:today})
+            with reopened.db() as db:
+                reopened.queue_group_schedules(db,current.replace(hour=12,minute=6))
+                queued=db.execute("SELECT json_extract(args,'$.group_schedule') FROM jobs").fetchall()
+            self.assertEqual([row[0] for row in queued],[future])
+
     def test_editing_daily_schedule_keeps_state_and_enqueues_ordered_steps(self):
         path=self.desk.root/"scheduled.cfu"
         path.write_bytes(b"fixture")

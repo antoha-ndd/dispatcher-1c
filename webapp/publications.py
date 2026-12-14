@@ -248,7 +248,8 @@ def snapshot(db):
     profiles = {row["id"]: dict(id=row["id"], **json.loads(row["settings"]))
                 for row in db.execute("SELECT id,settings FROM publication_servers ORDER BY rowid")}
     entries = {}
-    for row in db.execute("SELECT base_id,server_id,alias,settings,status,checked FROM publications"):
+    for row in db.execute("""SELECT p.base_id,p.server_id,p.alias,p.settings,p.status,p.checked
+                             FROM publications p JOIN registry_bases r ON r.base_id=p.base_id"""):
         entry = dict(row)
         entry.update(json.loads(entry.pop("settings")))
         profile = profiles.get(entry["server_id"])
@@ -256,7 +257,8 @@ def snapshot(db):
             entries[entry["base_id"]] = {**entry, "url": profile["url"] + "/" + entry["alias"] + "/" if profile.get("url") else "",
                                          "directory": str(Path(profile["root"]) / entry["alias"])}
     aliases = {row["id"]: default_alias(row)
-               for row in db.execute("SELECT id,kind,connection FROM bases WHERE kind IN ('file','server')")}
+               for row in db.execute("""SELECT b.id,b.kind,b.connection FROM bases b JOIN registry_bases r ON r.base_id=b.id
+                                       WHERE b.kind IN ('file','server')""")}
     return dict(servers=list(profiles.values()), bases=entries, aliases=aliases)
 
 
@@ -572,7 +574,10 @@ def webinst(profile, action, entry, template, folder):
         raise ValueError("Установите компонент 1С «Модули расширения веб-сервера» для выбранной платформы.")
     if os.name == "nt" and not ctypes.windll.shell32.IsUserAnAdmin():
         raise ValueError("Запустите Диспетчер с правами администратора локального веб-сервера.")
-    args = [str(exe), action, "-" + profile["kind"], "-descriptor", str(template)]
+    args = [str(exe), action, "-" + profile["kind"]]
+    if action=="-delete":
+        args.extend(("-wsdir",entry["alias"]))
+    args.extend(("-descriptor",str(template)))
     if action == "-publish" or profile["kind"] != "iis":
         args.extend(("-dir", str(destination(profile, entry["alias"]))))
     if profile["conf"]:
@@ -778,10 +783,17 @@ def operate(desk, action, base, entry, profile, folder):
             desk.log(folder, note)
         directory.mkdir(parents=True, exist_ok=True)
     observed(desk, base_id, "unknown")
-    with tempfile.TemporaryDirectory(prefix="publication-", dir=desk.root) as temp:
-        template = Path(temp) / "settings.vrd"
-        template.write_bytes(payload)
-        webinst(profile, "-publish" if desired else "-delete", entry, template, folder)
+    if desired:
+        with tempfile.TemporaryDirectory(prefix="publication-", dir=desk.root) as temp:
+            template = Path(temp) / "settings.vrd"
+            template.write_bytes(payload)
+            webinst(profile,"-publish",entry,template,folder)
+    else:
+        # webinst checks that the descriptor belongs to the published directory during deletion.
+        deployed=directory/"default.vrd"
+        if matching_descriptor(deployed,entry,base)!=current:
+            raise ValueError("Дескриптор публикации изменился перед отключением.")
+        webinst(profile,"-delete",entry,deployed,folder)
     active, published_vrd = inspect(profile, entry, base)
     if active != desired:
         raise ValueError("Веб-сервер не подтвердил ожидаемое состояние публикации. Проверьте его конфигурацию.")

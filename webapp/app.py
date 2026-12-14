@@ -26,6 +26,11 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
+import operations
+import scheduler
+import restore_targets
+from operations import (ACTIONS, LABELS, PATCH_ACTIONS, FILE_PACKAGE_ACTIONS, SCHEDULE_ACTIONS, REQUEUE_ACTIONS, RESTORE_NEW, BATCH_OPTIONS, BASE_ACTION_KINDS,
+                        RETENTION, UPDATE_ACTIONS, PACKAGE_CHECK_ACTIONS, CONFIG_RESET_ACTIONS, MUTATIONS, CONFIRMED_ACTIONS)
 import com_bridge
 import archive_storage
 import engine
@@ -34,7 +39,12 @@ import job_reports
 import mcp_access
 import mcp_designer
 import mcp_os
+import mcp_techlog
 import mcp_server
+import build_identity
+
+BUILD = build_identity.describe(mcp_server.tool_catalog())
+
 import mcp_tunnel
 import releases
 import release_update
@@ -64,69 +74,17 @@ class UpdateOperation:
     previous_pending: sqlite3.Row | None = None
     started: bool = False
 APP_DIR = Path(__file__).resolve().parent
-ACTIONS = [
-    ("update_latest", "Обновить"),
-    ("check", "Проверка настроек базы"), ("find", "Поиск локальных обновлений"),
-    ("backup", "Резервная копия базы"), ("backup_zip", "Архив базы в ZIP"),
-    ("send_archives", "Отправить архивы"),
-    ("export_cf", "Выгрузка конфигурации в CF"), ("update", "Обновление из CFU или CF"),
-    ("restore", "Восстановление из DT"),
-    ("inspect", "Версия конфигурации и расширения"),
-    ("sql_backup", "Резервная копия средствами СУБД"),
-    ("vss_backup", "Снимок файловой базы через VSS"),
-    ("auto_update", "Применить подходящий релиз из каталога"),
-    ("update_chain", "Обновить по цепочке доступных релизов"),
-    ("plan_update", "Показать маршрут обновления"),
-    ("download_updates", "Скачать обновления конфигурации из ИТС"),
-    ("download_test", "Зарегистрировать ознакомительные поставки"),
-    ("update_repository", "Обновить из хранилища конфигурации"),
-    ("update_rib", "Применить изменение конфигурации узла РИБ"),
-    ("load_cf", "Загрузить полный CF с заменой конфигурации"),
-    ("commit_config", "Применить подготовленную конфигурацию БД"),
-    ("verify_db", "Тестирование ИБ"),
-    ("reindex_db", "Реиндексация ИБ"),
-    ("repair_db", "Тестирование и исправление ИБ"),
-    ("maintain_patches", "Обслужить исправления EF"),
-    ("refresh_extensions", "Обновить расширения из карточки"),
-    ("apply_patch", "Установить исправление EF из CFE"),
-    ("revoke_patch", "Удалить выбранное исправление EF"),
-    ("import_backup", "Подключить внешнюю копию DT"),
-    ("legacy_zip","Архив файловой базы 7.7 в ZIP"),
-    *publications.ACTIONS,
-]
-LABELS = dict(ACTIONS)
-LABELS["launch"] = "Открытие базы в клиенте"
-PATCH_ACTIONS = ("apply_patch","revoke_patch")
-FILE_PACKAGE_ACTIONS = ("update","load_cf",*PATCH_ACTIONS)
-SCHEDULE_ACTIONS = {
-    "backup": "Резервное копирование",
-    "send_archives": "Отправка во внешнее хранилище",
-    "reindex_db": "Индексирование",
-    "repair_db": "Тестирование и исправление",
-    "update_latest": "Обновление",
-}
-REQUEUE_ACTIONS = (*SCHEDULE_ACTIONS,"check","inspect","find","backup_zip","export_cf","auto_update","update_chain",
-                   "plan_update","verify_db","download_updates","download_test","maintain_patches","refresh_extensions",
-                   "sql_backup","vss_backup","legacy_zip")
-RESTORE_NEW = ("restore_new","Восстановить из DT в новые файловые базы")
-BATCH_OPTIONS = {
-    "send_archives": {"storage_id","archive_mode"},
-    "update": {"package_id","prebackup_id"}, "load_cf": {"package_id"}, "apply_patch": {"package_id"},
-    "revoke_patch": {"package_id","extension"}, "commit_config": {"prebackup_id"},
-    "restore": {"artifact_id"}, "restore_new": {"artifact_id","name","connection"}, "import_backup": {"path"},
-}
-BASE_ACTION_KINDS = {"legacy_zip":("legacy",),"vss_backup":("file",),"sql_backup":("server",),
-                     "send_archives":("file","server","legacy")}
-RETENTION = ("retain_count","retain_weeks","retain_months","retain_quarters","retain_years")
-UPDATE_ACTIONS = ("update_latest","update","auto_update","update_chain","update_repository","update_rib","load_cf","commit_config")
-PACKAGE_CHECK_ACTIONS = (*UPDATE_ACTIONS,*PATCH_ACTIONS,"plan_update","maintain_patches","refresh_extensions")
-CONFIG_RESET_ACTIONS = ("update","load_cf","update_repository")
-MUTATIONS = ("restore",*UPDATE_ACTIONS,*PATCH_ACTIONS,"maintain_patches","refresh_extensions","reindex_db","repair_db")
-CONFIRMED_ACTIONS = (*MUTATIONS,*publications.CHANGES)
+
 RECOVERY_FILES = ("session-recovery.json", "maxdop-recovery.json", "extension-recovery.json", "publication-recovery.json")
 CONFIGURATION_REFRESH_INTERVAL = 3600
 CHECK_TIMEOUT = 120
 MAX_JOB_WORKERS = 16
+JOB_SUMMARY = """SELECT id,base_id,base_name,action,status,created,finished,message,
+    json_extract(args,'$.stop_requested') stop_requested,
+    json_extract(args,'$.schedule_step') schedule_step,
+    json_extract(args,'$.schedule_steps') schedule_steps,
+    json_extract(args,'$.retry_at') retry_at,
+    json_extract(args,'$.cancelled_by') cancelled_by FROM jobs"""
 
 
 def now():
@@ -218,6 +176,7 @@ class Desk:
         self.root.mkdir(parents=True, exist_ok=True)
         self.database = self.root / "desk.sqlite3"
         self.token = secrets.token_urlsafe(32)
+        self.archive_choices = secrets.token_bytes(32)
         self.platforms = engine.platforms()
         self.default = engine.default_platform(self.platforms)
         self.wake = threading.Event()
@@ -228,6 +187,7 @@ class Desk:
         self.report_lock = threading.Lock()
         self.stop_lock = threading.Lock()
         self.job_controls = {}
+        self.archive_progress = {}
         self.expiry_lock = threading.Lock()
         self.its_registry_lock = threading.Lock()
         self.archive_calendar_day = None
@@ -241,6 +201,12 @@ class Desk:
                 CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY,job_id TEXT,base_id TEXT,name TEXT,path TEXT,kind TEXT);
                 CREATE INDEX IF NOT EXISTS artifacts_by_job ON artifacts(job_id);
                 CREATE INDEX IF NOT EXISTS artifacts_by_base ON artifacts(base_id);
+                CREATE TABLE IF NOT EXISTS interrupted_checks (
+                    job_id TEXT PRIMARY KEY, original_message TEXT NOT NULL, preparation_failed INTEGER NOT NULL,
+                    assessment TEXT, reviewed_by TEXT, reviewed_at TEXT);
+                CREATE TABLE IF NOT EXISTS archived_bases (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, connection TEXT NOT NULL,
+                    archived_at TEXT NOT NULL, snapshot TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS target_generations(base_id TEXT PRIMARY KEY, generation TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS artifact_integrity(
                     artifact_id TEXT PRIMARY KEY, generation TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL);
@@ -269,6 +235,11 @@ class Desk:
                 CREATE INDEX IF NOT EXISTS job_schedule_order
                     ON jobs(json_extract(args,'$.schedule_run'),json_extract(args,'$.schedule_step'),status)
                     WHERE json_extract(args,'$.schedule_run') IS NOT NULL;
+                -- With status fixed, the next key is rowid, the FIFO order used by claim_job.
+                CREATE INDEX IF NOT EXISTS job_ready_order ON jobs(status) WHERE status='queued';
+                CREATE INDEX IF NOT EXISTS job_blocked_base ON jobs(base_id) WHERE status IN ('interrupted','running');
+                CREATE INDEX IF NOT EXISTS job_pending_retry ON jobs(base_id,status)
+                    WHERE status='queued' AND json_extract(args,'$.retry_at') IS NOT NULL;
             """)
             if "steps" not in {row[1] for row in db.execute("PRAGMA table_info(its_registry_releases)")}:
                 db.execute("ALTER TABLE its_registry_releases ADD COLUMN steps INTEGER")
@@ -278,6 +249,10 @@ class Desk:
             publications.prepare(db)
             mcp_access.prepare(db)
             mcp_tunnel.prepare(db)
+            db.execute("""UPDATE mcp_tokens SET tools=(SELECT json_group_array(name) FROM (
+                SELECT DISTINCT CASE value WHEN 'unregister_infobase' THEN 'preview_infobase_unregistration'
+                    ELSE value END name FROM json_each(mcp_tokens.tools)))
+                WHERE EXISTS(SELECT 1 FROM json_each(mcp_tokens.tools) WHERE value='unregister_infobase')""")
             db.execute("UPDATE mcp_journal SET finished=?,status='interrupted' WHERE status='running'",
                        (mcp_access.timestamp(),))
             mcp_designer.prepare(db)
@@ -323,8 +298,16 @@ class Desk:
                           WHERE status='running' AND action='send_archives' AND json_extract(args,'$.stop_requested')""",(now(),))
             db.execute("""UPDATE jobs SET status='queued',finished=NULL,message='Продолжение отправки после перезапуска.'
                           WHERE status='running' AND action='send_archives'""")
+            db.execute("""UPDATE jobs SET status='cancelled',finished=?,message='Скачивание остановлено по запросу.'
+                          WHERE status='running' AND action='download_archive' AND json_extract(args,'$.stop_requested')""",(now(),))
+            db.execute("""UPDATE jobs SET status='queued',finished=NULL,message='Повтор скачивания после перезапуска.'
+                          WHERE status='running' AND action='download_archive'""")
             db.execute("UPDATE jobs SET status='interrupted',finished=?,message=? WHERE status='running'",
-                       (now(), "Сервер остановился во время работы. Проверьте состояние базы и завершение процесса 1С."))
+                       (now(), "Сервер остановился во время работы. Операция прервана."))
+            restore_targets.prepare(db)
+            db.execute("UPDATE group_schedule_runs SET outcome='missed' WHERE outcome='blocked'")
+            cancelled=self.recover_schedule_runs(db)
+            self.restore_future_group_schedules(db,datetime.now())
             db.execute("UPDATE deliveries SET status='pending' WHERE status='sending'")
             if not db.execute("SELECT 1 FROM settings WHERE key='initial_catalog'").fetchone():
                 for package in engine.discover(Path(engine.template_root())):
@@ -332,9 +315,12 @@ class Desk:
                 db.execute("INSERT INTO settings VALUES ('initial_catalog','1')")
         self.designer=mcp_designer.DesignerTools(self)
         self.os_management=mcp_os.OSManager(self)
+        self.techlog=mcp_techlog.TechLog(self)
         self.mcp_tunnel=mcp_tunnel.Tunnel(self)
         self.finish_expiry()
-        for job_id in interrupted:
+        for job_id in interrupted+cancelled:
+            for staging in (self.root/"jobs"/job_id).glob("remote-input-*"):
+                shutil.rmtree(staging,ignore_errors=True)
             self.write_report(job_id)
 
     @contextmanager
@@ -348,20 +334,24 @@ class Desk:
             db.close()
 
     def operation_catalog(self):
-        return [dict(id=k,label=v,package=k in FILE_PACKAGE_ACTIONS,batch=True,
-                     kinds=BASE_ACTION_KINDS.get(k,("file","server")),
-                     mutation=k in CONFIRMED_ACTIONS or k=="restore_new", advanced=k in UPDATE_ACTIONS or k=="plan_update",
-                     schedulable=k in SCHEDULE_ACTIONS,group_schedulable=k in SCHEDULE_ACTIONS,
-                     schedule_label=SCHEDULE_ACTIONS.get(k))
-                for k,v in (*ACTIONS,RESTORE_NEW)]
+        return operations.catalog()
 
     def startup_settings(self):
         return dict(service_mode=self.service_mode, autostart=None if self.service_mode else startup.enabled())
 
     def state(self,*,live=False,include_backups=True):
+        current=datetime.now().astimezone()
         with self.db() as db:
+            delivery_problems=[row[0] for row in db.execute("""
+                SELECT job_id FROM deliveries
+                WHERE status='error' OR (status IN ('pending','sending') AND created<?)
+                UNION
+                SELECT t.job_id FROM archive_transfers t JOIN archive_storages s ON s.id=t.storage_id
+                    AND s.revision=t.revision WHERE t.status='error'
+                ORDER BY job_id""",(current.timestamp()-48*3600,))]
             status=dict(
-                token=self.token,version=VERSION,
+                token=self.token,version=VERSION,build=BUILD,server_now=current.isoformat(timespec="seconds"),
+                server_weekday=current.weekday(),
                 bases=allrows(db.execute("""SELECT b.id,b.name,kind,connection,b.platform,user,run_bsp,sql_database,sql_profile_id,backup_method,
                                   max_version,pause_until,after_update_backup,force_terminate_sessions,update_group,server_id,p.job_id pending_config,
                                   r.group_id registry_group,
@@ -385,26 +375,35 @@ class Desk:
                                     FROM jobs WHERE status IN ('queued','running') GROUP BY base_id
                                   ) activity ON activity.base_id=b.id
                                   LEFT JOIN jobs recent ON recent.id=(SELECT j.id FROM jobs j WHERE j.base_id=b.id
+                                    AND json_extract(j.args,'$.cancelled_by') IS NULL
                                     ORDER BY j.rowid DESC LIMIT 1)
                                   LEFT JOIN jobs copy ON copy.id=(SELECT j.id FROM jobs j WHERE j.base_id=b.id AND j.status='success'
                                     AND j.action IN ('backup','backup_zip','sql_backup','vss_backup','legacy_zip')
-                                    AND EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id=j.id) ORDER BY j.finished DESC LIMIT 1)
+                                    AND EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id=j.id)
+                                    ORDER BY julianday(j.finished) DESC,j.rowid DESC LIMIT 1)
                                   LEFT JOIN deliveries transfer ON transfer.job_id=copy.id
                                   ORDER BY g.position IS NULL,g.position,r.position,b.id""",(self.default,))),
                 registry_groups=registry.groups(db),
-                jobs=allrows(db.execute("""SELECT id,base_id,base_name,action,status,created,finished,message,
-                    json_extract(args,'$.stop_requested') stop_requested FROM jobs ORDER BY rowid DESC LIMIT 300""")),
+                archived_bases=allrows(db.execute(
+                    "SELECT id,name,connection,archived_at FROM archived_bases ORDER BY archived_at DESC,id")),
+                jobs=allrows(db.execute(JOB_SUMMARY+" ORDER BY rowid DESC LIMIT 300")),
                 jobs_total=db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],
                 schedules=allrows(db.execute("SELECT s.*,b.name base_name FROM schedules s JOIN bases b ON b.id=s.base_id ORDER BY time")),
-                group_schedules=[{**dict(row),**json.loads(row["plan"])} for row in db.execute("SELECT * FROM group_schedules ORDER BY name")],
+                group_schedules=[{**dict(row),**json.loads(row["plan"])} for row in db.execute("""
+                    SELECT s.*,s.last_day=? AND EXISTS(
+                        SELECT 1 FROM group_schedule_runs r WHERE r.schedule_id=s.id AND r.day=s.last_day AND r.outcome='scheduled'
+                    ) dispatched_today FROM group_schedules s ORDER BY s.name
+                    """,(current.date().isoformat(),))],
                 schedule_exceptions=allrows(db.execute("""SELECT r.schedule_id,r.base_id,r.day,r.outcome,b.name base_name
                     FROM group_schedule_runs r JOIN bases b ON b.id=r.base_id
-                    WHERE r.outcome IN ('blocked','missed') ORDER BY r.day DESC LIMIT 50""")),
-                cloud_problem=bool(db.execute("""SELECT 1 FROM deliveries WHERE status<>'delivered'
-                    AND (status='error' OR created<?) LIMIT 1""",(time.time()-48*3600,)).fetchone() or
-                    db.execute("""SELECT 1 FROM archive_transfers t JOIN archive_storages s ON s.id=t.storage_id
-                        AND s.revision=t.revision WHERE t.status='error' LIMIT 1""").fetchone()),
+                    WHERE r.outcome='missed' ORDER BY r.day DESC LIMIT 50""")),
+                cloud_problem=bool(delivery_problems),delivery_problems=delivery_problems,
             )
+            for schedule in status["group_schedules"]+status["schedules"]:
+                scheduler.describe(db,schedule,current)
+            status["creating_targets"]=dict(db.execute("SELECT base_id,job_id FROM restore_targets"))
+            status["duplicate_targets"]=server_profiles.aliases(db)
+            self.attach_archive_progress(status["jobs"])
             if live:
                 return status
             settings = dict(db.execute("SELECT key,value FROM settings WHERE key IN ('delivery','release_source','job_workers')"))
@@ -431,14 +430,19 @@ class Desk:
 
     @staticmethod
     def backup_page(db,base_id="",before=None):
-        rows=allrows(db.execute("""SELECT a.rowid cursor,a.id,a.base_id,a.kind,j.created || ' · ' || a.name AS name,
+        rows=allrows(db.execute("""SELECT a.rowid cursor,a.id,a.base_id,a.kind,j.created,a.name AS file_name,
                 i.sha256 IS NOT NULL verified,COALESCE(i.generation,'')=COALESCE(g.generation,'') current_target
             FROM artifacts a JOIN jobs j ON j.id=a.job_id
             LEFT JOIN artifact_integrity i ON i.artifact_id=a.id
             LEFT JOIN target_generations g ON g.base_id=a.base_id
-            WHERE a.kind IN ('dt','pgdump','bak') AND (?='' OR a.base_id=?) AND (? IS NULL OR a.rowid<?)
+            WHERE a.kind IN ('dt','pgdump','bak') AND j.action<>'download_archive'
+                  AND (?='' OR a.base_id=?) AND (? IS NULL OR a.rowid<?)
             ORDER BY a.rowid DESC LIMIT 101""",(base_id,base_id,before,before)))
-        return {"items":rows[:100],"next_before":rows[99]["cursor"] if len(rows)>100 else None}
+        items=rows[:100]
+        job_reports.server_times(items,"created")
+        for item in items:
+            item["name"]=f'{item["created"]} · {item["file_name"]}'
+        return {"items":items,"next_before":rows[99]["cursor"] if len(rows)>100 else None}
 
     def history(self,before=None, *, base_id=None, status="", db=None):
         if base_id is not None and not re.fullmatch(r"[a-f0-9]{32}",base_id):
@@ -468,13 +472,21 @@ class Desk:
                     raise ValueError("Исходная запись журнала не найдена.")
                 where+=(" AND " if where else " WHERE ")+"rowid<?"
                 params.append(row[0])
-            jobs=allrows(db.execute("""SELECT id,base_id,base_name,action,status,created,finished,message,
-                                    json_extract(args,'$.stop_requested') stop_requested FROM jobs"""
-                                    +where+" ORDER BY rowid DESC LIMIT 301",params))
-        result={"jobs":jobs[:300],"more":len(jobs)>300}
+            jobs=allrows(db.execute(JOB_SUMMARY+where+" ORDER BY rowid DESC LIMIT 301",params))
+        entries=jobs[:300]
+        job_reports.server_times(entries,"created","finished","retry_at")
+        self.attach_archive_progress(entries)
+        result={"jobs":entries,"more":len(jobs)>300}
         if total is not None:
             result["total"]=total
         return result
+
+    def attach_archive_progress(self,jobs):
+        for job in jobs:
+            if job["status"]=="running":
+                progress=self.archive_progress.get(job["id"])
+                if progress is not None:
+                    job["transfer_progress"]=progress.snapshot()
 
     def save_base(self, db, data, editing=False):
         name, kind, conn = [clean(data.get(key,"")) for key in ("name","kind","connection")]
@@ -498,7 +510,7 @@ class Desk:
         if not isinstance(password,str) or len(password)>512 or "\0" in password:
             raise ValueError("Некорректный пароль.")
         row_id = clean(data["id"],64) if editing else uid()
-        old = require(db,"bases",row_id) if editing else None
+        old = self.require_active_base(db,row_id) if editing else None
         server_id = clean(data.get("server_id",old["server_id"] if old else ""),64) if kind=="server" else ""
         if kind=="server":
             server_profiles.bind(db,conn,server_id)
@@ -511,6 +523,7 @@ class Desk:
                     raise ValueError("Сначала отключите публикацию и отвяжите её настройки от карточки базы.")
                 db.execute("DELETE FROM base_configurations WHERE base_id=?",(row_id,))
                 db.execute("DELETE FROM configuration_attempts WHERE base_id=?",(row_id,))
+                db.execute("DELETE FROM restore_targets WHERE base_id=?",(row_id,))
                 db.execute("INSERT OR REPLACE INTO target_generations VALUES (?,?)",(row_id,uid()))
                 mcp_access.remove_base_grants(db,row_id,mcp_server.DISPATCHER_GLOBAL_TOOLS)
                 db.execute("DELETE FROM patch_ids WHERE base_id=?",(row_id,))
@@ -518,6 +531,11 @@ class Desk:
                 db.execute("UPDATE base_configurations SET checked_at=0 WHERE base_id=?",(row_id,))
                 db.execute("DELETE FROM configuration_attempts WHERE base_id=?",(row_id,))
         existing = db.execute("SELECT id FROM bases WHERE connection=? AND id<>?",(conn,row_id)).fetchone()
+        if kind=="server" and (not old or changing_target):
+            key=server_profiles.target_key(conn)
+            for entry in db.execute("SELECT connection FROM bases WHERE kind='server' AND id<>?",(row_id,)):
+                if server_profiles.target_key(entry["connection"])==key:
+                    raise ValueError("Эта база уже есть в списке. Проверьте адрес и порт кластера.")
         if existing:
             raise ValueError("Эта база уже есть в списке.")
         same_login = old and user==old["user"] and conn.casefold()==old["connection"].casefold()
@@ -617,15 +635,84 @@ class Desk:
     def check_base_idle(db,base_id):
         if db.execute("SELECT 1 FROM designer_reservations WHERE base_id=?",(base_id,)).fetchone():
             raise ValueError("Для этой базы открыт агент или выполняется команда Конфигуратора.")
-        if db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status IN ('queued','running','interrupted')",(base_id,)).fetchone():
-            raise ValueError("Сначала завершите задания этой базы или проверьте прерванную операцию.")
+        if db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status IN ('queued','running')",(base_id,)).fetchone():
+            raise ValueError("Сначала завершите задания этой базы.")
 
-    def check_base_target_change(self,db,base_id):
-        self.check_base_idle(db,base_id)
+    @staticmethod
+    def require_active_base(db,base_id):
+        if db.execute("SELECT 1 FROM archived_bases WHERE id=?",(base_id,)).fetchone():
+            raise ValueError("Карточка находится в архиве реестра.")
+        return require(db,"bases",base_id)
+
+    def base_removal_preview(self,db,base_id):
+        base=self.require_active_base(db,base_id)
+        jobs=allrows(db.execute("""SELECT id,action,status,message FROM jobs
+            WHERE base_id=? AND status IN ('queued','running','interrupted') ORDER BY rowid DESC""",(base_id,)))
+        try:
+            self.check_base_schedule_links(db,base_id)
+            blocker=""
+        except ValueError as exc:
+            blocker=str(exc)
+        has_publication=db.execute("SELECT 1 FROM publications WHERE base_id=?",(base_id,)).fetchone() is not None
+        return dict(id=base_id,name=base["name"],connection=base["connection"],allowed=not blocker,
+                    blocker=blocker,jobs=jobs,has_publication=has_publication)
+
+    def archive_base(self,db,base):
+        identifier=base["id"]
+        snapshot={}
+        for table,key in (("bases","id"),("registry_bases","base_id"),("publications","base_id"),
+                          ("patch_ids","base_id")):
+            snapshot[table]=allrows(db.execute(f"SELECT * FROM {table} WHERE {key}=?",(identifier,)))
+        snapshot["update_policies"]=allrows(db.execute(
+            "SELECT * FROM update_policies WHERE scope='base' AND owner=?",(identifier,)))
+        def serialize(value):
+            if isinstance(value,bytes):
+                return {"blob":value.hex()}
+            raise TypeError("Unsupported database value")
+        db.execute("INSERT INTO archived_bases VALUES (?,?,?,?,?)",
+                   (identifier,base["name"],base["connection"],now(),json.dumps(snapshot,default=serialize)))
+
+    def restore_archived_base(self,db,identifier):
+        item=require(db,"archived_bases",identifier)
+        snapshot=json.loads(item["snapshot"])
+        base=snapshot["bases"][0]
+        retained=db.execute("SELECT 1 FROM bases WHERE id=?",(identifier,)).fetchone() is not None
+        if db.execute("SELECT 1 FROM bases WHERE id<>? AND connection=?",(identifier,item["connection"])).fetchone():
+            raise ValueError("Карточка для этого подключения уже существует.")
+        if not retained and base["kind"]=="server":
+            key=server_profiles.target_key(base["connection"])
+            if any(server_profiles.target_key(row[0])==key for row in
+                   db.execute("SELECT connection FROM bases WHERE kind='server'")):
+                raise ValueError("Карточка для этого подключения уже существует.")
+        registry_entry=snapshot["registry_bases"][0]
+        if registry_entry["group_id"] and not db.execute("SELECT 1 FROM registry_groups WHERE id=?",
+                                                        (registry_entry["group_id"],)).fetchone():
+            registry_entry["group_id"]=""
+        registry_entry["position"]=db.execute("SELECT COALESCE(MAX(position),0)+1 FROM registry_bases WHERE group_id=?",
+                                              (registry_entry["group_id"],)).fetchone()[0]
+        tables=["registry_bases"] if retained else ["bases","registry_bases","update_policies","patch_ids"]
+        # Older archives stored the whole card in the snapshot.
+        if not retained and not db.execute("SELECT 1 FROM publications WHERE base_id=?",(identifier,)).fetchone():
+            tables.append("publications")
+        for table in tables:
+            for row in snapshot[table]:
+                columns=",".join(row)
+                values=[bytes.fromhex(value["blob"]) if isinstance(value,dict) else value for value in row.values()]
+                bindings=",".join("?" for _ in values)
+                db.execute(f"INSERT INTO {table} ({columns}) VALUES ({bindings})",values)
+        if not retained:
+            db.execute("INSERT INTO target_generations VALUES (?,?)",(identifier,uid()))
+        db.execute("DELETE FROM archived_bases WHERE id=?",(identifier,))
+
+    def check_base_schedule_links(self,db,base_id):
         if db.execute("SELECT 1 FROM schedules WHERE base_id=?",(base_id,)).fetchone():
             raise ValueError("Сначала снимите расписание этой базы.")
         if any(base_id in json.loads(row[0])["base_ids"] for row in db.execute("SELECT plan FROM group_schedules")):
             raise ValueError("Сначала исключите базу из группового расписания.")
+
+    def check_base_target_change(self,db,base_id):
+        self.check_base_idle(db,base_id)
+        self.check_base_schedule_links(db,base_id)
         if db.execute("SELECT 1 FROM pending_config WHERE base_id=?",(base_id,)).fetchone():
             raise ValueError("Сначала примените подготовленную конфигурацию БД или восстановите резервную копию.")
 
@@ -753,10 +840,13 @@ class Desk:
             raise ValueError("Архив не совпадает с контрольной суммой или размером при сохранении.")
         return actual
 
-    def verify_delivery_source(self,job_id,path):
+    def saved_delivery_integrity(self,job_id,path):
         with self.db() as db:
-            saved=db.execute("""SELECT i.sha256,i.size FROM artifacts a JOIN artifact_integrity i
+            return db.execute("""SELECT i.sha256,i.size FROM artifacts a JOIN artifact_integrity i
                 ON i.artifact_id=a.id WHERE a.job_id=? AND a.path=?""",(job_id,str(path))).fetchone()
+
+    def verify_delivery_source(self,job_id,path):
+        saved=self.saved_delivery_integrity(job_id,path)
         if saved and self.file_integrity(path)!=(saved["sha256"],saved["size"]):
             raise ValueError("Архив изменился после сохранения.")
         return saved["sha256"] if saved else None
@@ -765,7 +855,7 @@ class Desk:
         action = clean(data.get("action",""),32)
         if action not in dict(ACTIONS):
             raise ValueError("Неизвестная операция.")
-        base = require(db,"bases",data.get("base_id",""))
+        base = self.require_active_base(db,data.get("base_id",""))
         if base["kind"] not in BASE_ACTION_KINDS.get(action,("file","server")):
             raise ValueError("Эта операция недоступна для данного типа базы.")
         if action in ("backup","sql_backup"):
@@ -832,8 +922,6 @@ class Desk:
         return base,action,args
 
     def enqueue(self,db,base,action,args,*,skip_duplicate=False,ordered=False):
-        if db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status='interrupted'",(base["id"],)).fetchone():
-            raise ValueError("Сначала проверьте прерванное задание этой базы.")
         row_id=uid()
         # A chain step belongs to its running parent, so it is not a separate queue entry.
         changed=db.execute("""INSERT INTO jobs SELECT ?,?,?,?,?,?,?,?,? WHERE ? OR NOT EXISTS (
@@ -860,14 +948,72 @@ class Desk:
                 require(db,table,args[field])
 
     def enqueue_restore_new(self,db,base,args,data,trigger):
+        target=self.new_restore_target(db,data,platform=base["platform"],user=base["user"],secret=base["secret"])
+        return self.enqueue(db,target,"restore",dict(args,new_target=True,source_base_id=base["id"],trigger=trigger))
+
+    def new_restore_target(self,db,data,*,platform="",user="",secret=b""):
         target=Path(clean(data.get("connection","")))
         if not target.is_absolute() or target.exists() or not target.parent.is_dir():
-            raise ValueError(f"Для «{base['name']}» укажите новую папку внутри существующего каталога.")
+            raise ValueError("Укажите новую папку внутри существующего каталога.")
         new_base=self.save_base(db,dict(name=data.get("name",""),kind="file",connection=str(target),
-                                       platform=base["platform"],user=base["user"]))
-        db.execute("UPDATE bases SET secret=? WHERE id=?",(base["secret"],new_base))
-        return self.enqueue(db,require(db,"bases",new_base),"restore",
-                            dict(args,new_target=True,source_base_id=base["id"],trigger=trigger))
+                                       platform=platform,user=user))
+        if secret:
+            db.execute("UPDATE bases SET secret=? WHERE id=?",(secret,new_base))
+        return require(db,"bases",new_base)
+
+    def remote_archive_catalog(self,data,*,guard=None):
+        storage_id=clean(data.get("storage_id",""),64)
+        source=clean(data.get("source",""),8)
+        offset=data.get("offset",0)
+        if (source and not re.fullmatch(r"[a-f0-9]{8}",source)) or type(offset) is not int or offset<0:
+            raise ValueError("Некорректный фильтр списка внешних копий.")
+        with self.db() as db:
+            if guard:
+                guard(db,data)
+            profile=archive_storage.find(db,storage_id)
+        objects=archive_storage.Transport(profile).objects()
+        with self.db() as db:
+            archive_storage.send_profile(db,dict(storage_id=storage_id,storage_revision=profile["revision"]))
+            return archive_storage.remote_catalog(db,profile,objects,self.archive_choices,source=source,offset=offset)
+
+    def enqueue_remote_archive(self,db,data):
+        item=archive_storage.selected_object(self.archive_choices,data.get("selection"))
+        profile=archive_storage.send_profile(db,item)
+        if db.execute("""SELECT 1 FROM archive_transfers WHERE object_key=?
+                         AND status IN ('sending','removing')""",(item["key"],)).fetchone():
+            raise ValueError("Хранилище сейчас передаёт или удаляет эту копию. Обновите список.")
+        mode=data.get("mode")
+        args=dict(remote_archive=item,trigger="manual")
+        if mode=="download":
+            if db.execute("""SELECT 1 FROM jobs WHERE action='download_archive' AND status IN ('queued','running')
+                             AND json_extract(args,'$.remote_archive.storage_id')=?
+                             AND json_extract(args,'$.remote_archive.key')=?""",(profile["id"],item["key"])).fetchone():
+                raise ValueError("Эта копия уже поставлена на скачивание.")
+            return self.enqueue(db,dict(id="",name=item["source"]),"download_archive",args,ordered=True)
+        if mode not in archive_storage.restore_modes(item["kind"],item["purpose"]):
+            raise ValueError("Для выбранного формата этот способ восстановления недоступен.")
+        if data.get("confirm") is not True:
+            raise ValueError("Подтвердите восстановление выбранной копии.")
+        if mode=="new":
+            platform=clean(data.get("platform",""))
+            target=Path(clean(data.get("connection","")))
+            base=restore_targets.empty_target(db,target.resolve()) if target.is_absolute() else None
+            if base is None:
+                base=self.new_restore_target(db,data,platform=platform)
+            elif base["name"]!=clean(data.get("name","")) or platform!=base["platform"]:
+                raise ValueError("Папка зарезервирована для другой карточки. Повторите из её отчёта.")
+            args["new_target"]=True
+        else:
+            base=require(db,"bases",clean(data.get("base_id",""),64))
+            if base["kind"] not in ("file","server"):
+                raise ValueError("Выберите файловую или серверную базу 1С 8.")
+            if base["kind"]=="file" and not (Path(base["connection"])/"1Cv8.1CD").is_file():
+                raise ValueError("Файл существующей базы 1Cv8.1CD отсутствует. Выберите новое назначение.")
+        args["target_generation"]=self.target_generation(db,base["id"])
+        job_id=self.enqueue(db,base,"restore",args)
+        if mode=="new":
+            restore_targets.track(db,base,job_id)
+        return job_id
 
     def enqueue_batch(self,data,*,guard=None):
         ids=data.get("base_ids")
@@ -917,6 +1063,12 @@ class Desk:
         return {"ids":jobs,"message":f"Заданий поставлено в очередь: {len(jobs)}."}
 
     def post(self, url, data, *, guard=None):
+        if guard is None and url=="/api/base-admin":
+            return mcp_server.panel_call(self, data)
+        if guard is None and url=="/api/mcp/access":
+            return mcp_server.token_details(self, clean(data.get("id",""),32))
+        if url=="/api/remote-archives/catalog":
+            return self.remote_archive_catalog(data,guard=guard)
         tunnel_actions={
             "/api/mcp/tunnel": self.mcp_tunnel.save,
             "/api/mcp/tunnel/key": lambda _: self.mcp_tunnel.make_key(),
@@ -1041,35 +1193,11 @@ class Desk:
                 raise ValueError("Подтвердите запуск установщика 1С.")
             platform_ops.open_installer(self.root/"platform",clean(data.get("id",""),32))
             return {"ok":True}
-        if url=="/api/jobs/review":
+        if url=="/api/jobs/restore-maintenance" and guard is None:
+            return self.restore_job_maintenance(data.get("id",""))
+        if url=="/api/bases/remove-preview":
             with self.db() as db:
-                if guard:
-                    db.execute("BEGIN")
-                    guard(db,data)
-                row=require(db,"jobs",data.get("id",""))
-                if row["status"]!="interrupted":
-                    raise ValueError("Задание не ожидает проверки.")
-                base=dict(require(db,"bases",row["base_id"]))
-            folder=self.root/"jobs"/row["id"]
-            maxdop=folder/"maxdop-recovery.json"
-            ras=folder/"session-recovery.json"
-            if maxdop.is_file():
-                with self.db() as db:
-                    base=sql_profiles.apply(base,sql_profiles.effective(db,base)[1])
-                maintenance.restore_maxdop(base,maxdop)
-            if ras.is_file():
-                with self.db() as db:
-                    access=server_profiles.access(db,base) if base["kind"]=="server" else None
-                maintenance.restore_sessions(base,base["platform"] or self.default,access,ras)
-            publication_marker=folder/"publication-recovery.json"
-            if publication_marker.is_file():
-                maintenance.resume_publication(base,folder,publication_marker)
-            extensions=folder/"extension-recovery.json"
-            if extensions.is_file():
-                maintenance.restore_extensions(base,base["platform"] or self.default,extensions)
-            folder.mkdir(parents=True,exist_ok=True)
-            if row["action"] not in publications.ACTION_IDS:
-                self.read_job_configuration(row,folder)
+                return self.base_removal_preview(db,data.get("id",""))
         if url=="/api/packages/check":
             return self.check_packages()
         if url in ("/api/discover","/api/packages/download","/api/packages"):
@@ -1125,6 +1253,16 @@ class Desk:
             db.execute("BEGIN IMMEDIATE")
             if guard:
                 guard(db,data)
+            if url=="/api/remote-archives/retry":
+                if data.get("confirm") is not True:
+                    raise ValueError("Подтвердите повторное создание базы.")
+                job_id=restore_targets.retry(self,db,require(db,"jobs",data.get("id","")))
+                self.wake.set()
+                return {"id":job_id}
+            if url=="/api/remote-archives/jobs":
+                job_id=self.enqueue_remote_archive(db,data)
+                self.wake.set()
+                return {"id":job_id}
             if url=="/api/backups/restore-new":
                 self.validate_selected_inputs(db,base,args)
                 job_id=self.enqueue_restore_new(db,base,args,data,"manual")
@@ -1151,10 +1289,10 @@ class Desk:
                     if len(set(ids))!=len(ids):
                         raise ValueError("Укажите каждую базу один раз.")
                     for item,base_id in zip(items,ids):
-                        base=require(db,"bases",base_id)
+                        base=self.require_active_base(db,base_id)
                         publications.save_binding(db,base,{**data,**item},check_retarget=self.check_base_idle)
                     return {"message":f"Сохранено настроек публикаций: {len(items)}."}
-                base=require(db,"bases",data.get("base_id",""))
+                base=self.require_active_base(db,data.get("base_id",""))
                 if url.endswith("/remove"):
                     self.check_base_idle(db,base["id"])
                     publications.remove_binding(db,base["id"])
@@ -1211,7 +1349,7 @@ class Desk:
                     old=db.execute("SELECT * FROM group_schedules WHERE id=?",(identifier,)).fetchone()
                     if old is None:
                         legacy=require(db,"schedules",identifier)
-                return {"id":self.save_group_schedule(db,data,old,legacy=legacy)}
+                return scheduler.saved(db,self.save_group_schedule(db,data,old,legacy=legacy))
             if url in ("/api/group-schedules/toggle","/api/schedules/toggle"):
                 table="group_schedules" if url.startswith("/api/group-") else "schedules"
                 row=require(db,table,data.get("id",""))
@@ -1222,13 +1360,14 @@ class Desk:
                     return {"ok":True}
                 if table=="group_schedules":
                     plan=json.loads(row["plan"])
+                    if enabled and scheduler.storage_changed(db,plan):
+                        raise ValueError("Подтвердите новое назначение в редакторе расписания.")
                     if plan.get("windows"):
                         startup.windows_schedule(row["id"],plan,enabled)
-                    clock=plan["time"]
+                    last=self.group_schedule_day(db,row,plan["time"],datetime.now())
                 else:
-                    clock=row["time"]
-                current=datetime.now()
-                last=max(row["last_day"] or "",current.date().isoformat()) if clock<=current.strftime("%H:%M") else row["last_day"]
+                    current=datetime.now()
+                    last=max(row["last_day"] or "",current.date().isoformat()) if row["time"]<=current.strftime("%H:%M") else row["last_day"]
                 db.execute(f"UPDATE {table} SET enabled=?,last_day=? WHERE id=?",(int(enabled),last,row["id"]))
                 return {"ok":True}
             if url=="/api/group-schedules/remove":
@@ -1240,13 +1379,16 @@ class Desk:
                 return {"ok":True}
             if url=="/api/jobs/requeue":
                 item=require(db,"jobs",data.get("id",""))
-                if item["status"] not in ("error","warning") or item["action"] not in REQUEUE_ACTIONS:
+                if item["status"] not in ("error","warning","interrupted","reviewed") or item["action"] not in REQUEUE_ACTIONS:
                     raise ValueError("Для этого задания задайте параметры повторного запуска вручную.")
                 args=json.loads(item["args"])
                 if item["action"]=="send_archives":
                     archive_storage.send_profile(db,args)
                 previous=args if item["action"]=="send_archives" else {}
                 base,action,_=self.selection(db,{**previous,**data,"action":item["action"],"base_id":item["base_id"]})
+                # An operator's retry is a new operation, not a step in the old schedule run.
+                for key in ("schedule_run","schedule_step","schedule_steps","group_schedule","schedule_name","retry_at","retries"):
+                    args.pop(key,None)
                 return {"id":self.enqueue(db,base,action,dict(args,trigger="retry",retry_of=item["id"]))}
             if url=="/api/bases/import-json":
                 items=data.get("items")
@@ -1257,16 +1399,27 @@ class Desk:
                         raise ValueError("Некорректная запись в файле импорта.")
                     self.save_base(db,item)
                 return {"count":len(items)}
-            if url=="/api/bases/remove":
-                base=require(db,"bases",data.get("id",""))
-                self.check_base_target_change(db,base["id"])
-                publications.remove_binding(db,base["id"])
-                db.execute("DELETE FROM base_configurations WHERE base_id=?",(base["id"],))
+            if url in ("/api/bases/remove","/api/bases/restore-card"):
+                if guard is not None or data.get("confirm") is not True:
+                    raise ValueError("Подтвердите действие с карточкой в веб-интерфейсе.")
+                action="registry_archive" if url.endswith("/remove") else "registry_restore"
+                table="bases" if action=="registry_archive" else "archived_bases"
+                identifier=data.get("id","")
+                base=self.require_active_base(db,identifier) if table=="bases" else require(db,table,identifier)
+                if base["connection"]!=data.get("connection"):
+                    raise ValueError("Подключение карточки изменилось. Откройте её заново.")
+                journal=mcp_access.start_event(db,dict(id="web",owner="Веб-интерфейс"),action,base["id"])
+                if action=="registry_restore":
+                    self.restore_archived_base(db,base["id"])
+                    mcp_access.finish_event(db,journal,"success")
+                    return {"ok":True,"message":"Карточка восстановлена. Права токенов выдаются заново."}
+                self.check_base_schedule_links(db,base["id"])
+                self.archive_base(db,base)
+                # Existing jobs still use the base and its settings after the card leaves the registry.
                 db.execute("DELETE FROM registry_bases WHERE base_id=?",(base["id"],))
-                db.execute("DELETE FROM configuration_attempts WHERE base_id=?",(base["id"],))
-                db.execute("DELETE FROM target_generations WHERE base_id=?",(base["id"],))
                 mcp_access.remove_base_grants(db,base["id"],mcp_server.DISPATCHER_GLOBAL_TOOLS)
-                db.execute("DELETE FROM bases WHERE id=?",(base["id"],))
+                mcp_access.finish_event(db,journal,"success")
+                return {"ok":True,"message":"Карточка перемещена в архив реестра."}
             elif url=="/api/bases/import":
                 n=0
                 for name,kind,conn in engine.start_list():
@@ -1337,21 +1490,17 @@ class Desk:
                 message="Операция отменена до запуска."
                 db.execute("UPDATE jobs SET status='cancelled',finished=?,message=? WHERE id=?",
                            (now(),message,item["id"]))
-            elif url=="/api/jobs/review":
-                item=require(db,"jobs",data.get("id",""))
-                if item["status"]!="interrupted":
-                    raise ValueError("Задание не ожидает проверки.")
-                db.execute("UPDATE jobs SET status='reviewed',message=? WHERE id=?",
-                           ("Состояние базы проверено пользователем. Автоматического повтора не было.",item["id"]))
+                cancelled=self.cancel_following_steps(db,item,"cancelled")
             else:
                 raise ValueError("Неизвестная операция.")
-        if url=="/api/jobs/review":
-            self.write_report(item["id"])
         if url=="/api/jobs/cancel":
             folder=self.root/"jobs"/item["id"]
             folder.mkdir(parents=True,exist_ok=True)
             self.log(folder,message)
             self.write_report(item["id"])
+            for job_id in cancelled:
+                self.write_report(job_id)
+            self.wake.set()
             return {"ok":True,"message":message}
         return {"ok":True}
 
@@ -1407,6 +1556,45 @@ class Desk:
         finally:
             self.its_registry_lock.release()
 
+    def restore_job_maintenance(self,job_id):
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=require(db,"jobs",job_id)
+            base=dict(require(db,"bases",row["base_id"]))
+            base_id=base["id"]
+            folder=self.root/"jobs"/job_id
+            pending=[name for name in RECOVERY_FILES if (folder/name).is_file()]
+            if not pending or row["status"] in ("running","queued"):
+                raise ValueError("Для этого задания нет доступных действий восстановления.")
+            busy=db.execute("""SELECT 1 FROM jobs WHERE base_id=? AND status='running'
+                UNION ALL SELECT 1 FROM designer_reservations WHERE base_id=?""",(base_id,base_id)).fetchone()
+            if busy or base_id in server_profiles.blocked_aliases(db):
+                raise ValueError("Дождитесь завершения активной операции по этой базе.")
+            backend=server_profiles.access(db,base) if ("session-recovery.json" in pending
+                                                       and base["kind"]=="server") else None
+            if "maxdop-recovery.json" in pending:
+                base=sql_profiles.apply(base,sql_profiles.effective(db,base)[1])
+            if "publication-recovery.json" in pending:
+                context=job_reports.progress(folder,dict(row))["context"]
+                if context.get("location")!=base["connection"]:
+                    raise ValueError("Подключение для возобновления публикации не совпадает с заданием.")
+            db.execute("INSERT INTO designer_reservations VALUES (?)",(base_id,))
+        platform=base["platform"] or self.default
+        restore={
+            "session-recovery.json":lambda path: maintenance.restore_sessions(base,platform,backend,path),
+            "maxdop-recovery.json":lambda path: maintenance.restore_maxdop(base,path),
+            "extension-recovery.json":lambda path: maintenance.restore_extensions(base,platform,path),
+            "publication-recovery.json":lambda path: maintenance.resume_publication(base,folder,path),
+        }
+        try:
+            for name in pending:
+                with job_reports.step(folder,"Восстановление параметров обслуживания",code=name):
+                    restore[name](folder/name)
+            return {"ok":True,"message":"Параметры обслуживания восстановлены."}
+        finally:
+            self.designer.release(base_id)
+            self.write_report(job_id)
+
     def read_job_configuration(self,job,folder,*,since=None,verify=False,timeout=15,session=None,base=None):
         with self.db() as db:
             base=dict(require(db,"bases",job["base_id"]) if base is None else base)
@@ -1443,13 +1631,17 @@ class Desk:
             base=db.execute("""SELECT b.* FROM bases b LEFT JOIN base_configurations c ON c.base_id=b.id
                                LEFT JOIN configuration_attempts a ON a.base_id=b.id
                                WHERE b.kind IN ('file','server')
+                                 AND NOT EXISTS (SELECT 1 FROM archived_bases ar WHERE ar.id=b.id)
                                  AND (b.platform<>'' OR ?<>'')
+                                 AND b.id NOT IN (SELECT value FROM json_each(?))
                                  AND COALESCE(c.checked_at,0)<?
-                                 AND COALESCE(a.attempted,0)<?
-                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.base_id=b.id AND j.status IN ('interrupted','running'))
+                                 AND COALESCE(a.attempted,0)<CASE WHEN b.kind='server' THEN ? ELSE ? END
+                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.base_id=b.id AND j.status IN ('queued','running'))
                                  AND NOT EXISTS (SELECT 1 FROM designer_reservations d WHERE d.base_id=b.id)
                                ORDER BY COALESCE(c.checked_at,0),b.rowid LIMIT 1""",
-                            (self.default or "",checked_at-CONFIGURATION_REFRESH_INTERVAL,checked_at-300)).fetchone()
+                            (self.default or "",json.dumps(server_profiles.blocked_aliases(db,queued=True)),
+                             checked_at-CONFIGURATION_REFRESH_INTERVAL,
+                             checked_at-CONFIGURATION_REFRESH_INTERVAL,checked_at-300)).fetchone()
             if base is None:
                 return False
             db.execute("INSERT INTO designer_reservations VALUES (?)",(base["id"],))
@@ -1469,8 +1661,9 @@ class Desk:
             self.designer.release(base["id"])
         return True
 
-    def record(self,job,path,kind,*,name=None):
-        integrity=self.file_integrity(path) if kind in ("dt","zip","bak","pgdump") else None
+    def record(self,job,path,kind,*,name=None,integrity=None):
+        if integrity is None and kind in ("dt","zip","bak","pgdump"):
+            integrity=self.file_integrity(path)
         artifact_id=uid()
         with self.db() as db:
             db.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?)",
@@ -1584,7 +1777,54 @@ class Desk:
             return self.rollback_update(operation,base,base["platform"] or self.default,folder,message)
         return status,message
 
-    def latest_route(self,folder,rows,meta,platform,policy,maximum):
+    def update_transition_filter(self,base,folder,meta,platform):
+        failures=("Невозможно выполнение обновления конфигурации в командном режиме", "Ошибка формата потока")
+        with self.db() as db:
+            jobs=allrows(db.execute("""SELECT * FROM jobs
+                WHERE base_id=? AND action='update' AND status='error'
+                  AND (instr(message,?)>0 OR instr(message,?)>0)
+                  AND rowid>COALESCE((SELECT MAX(rowid) FROM jobs
+                      WHERE base_id=? AND action='restore' AND status='success'),0)
+                ORDER BY rowid DESC LIMIT 100""",(base["id"],*failures,base["id"])))
+        failed={}
+        for job in jobs:
+            report=job_reports.progress(self.root/"jobs"/job["id"],job)
+            context,facts=report["context"],report["facts"]
+            if (context.get("location")!=base["connection"] or Path(context.get("platform") or "")!=Path(platform)
+                    or facts.get("configuration")!=meta["Name"] or facts.get("supplier")!=meta["Vendor"]):
+                continue
+            source,target,digest=(facts.get(key,"") for key in ("source_version","target_version","input_sha256"))
+            if (not source or not target or not re.fullmatch(r"[a-f0-9]{64}",digest)
+                    or source!=facts.get("applied_version") or facts.get("package_kind") not in ("CFU","CF")):
+                continue
+            if any(step["code"]=="update" and step["status"]=="error"
+                   and (step.get("exit_code") or re.fullmatch(r"-?[1-9]\d*",str(step.get("platform_result",""))))
+                   and any(error in (step.get("output") or "") for error in failures) for step in report["steps"]):
+                failed.setdefault((source,target),{}).setdefault(digest,job["id"])
+
+        digests={}
+        rejected=set()
+
+        def transition_allowed(source,package):
+            edge=(source,package["version"])
+            if edge not in failed:
+                return True
+            path=package["path"]
+            if path not in digests:
+                digests[path]=engine.sha(Path(path))
+            job_id=failed[edge].get(digests[path])
+            if job_id is None:
+                return True
+            if edge not in rejected:
+                rejected.add(edge)
+                self.log(folder,f"Пропущен ранее отклонённый Конфигуратором переход {source} → {package['version']} · задание {job_id}")
+                job_reports.event(folder,"facts",skipped_update_transitions=", ".join(f"{a} → {b}" for a,b in sorted(rejected)))
+            return False
+
+        return transition_allowed,rejected
+
+    def latest_route(self,folder,rows,meta,platform,policy,maximum,base):
+        transition_allowed,rejected=self.update_transition_filter(base,folder,meta,platform)
         target=""
         reason=""
         lookup_failed=False
@@ -1607,11 +1847,11 @@ class Desk:
         if target:
             job_reports.event(folder,"facts",its_target=target)
             if engine.within_limit(target,current):
-                return [],target,"",False
+                return [],target,"",False,False
             if not limit or engine.within_limit(target,limit):
                 limit=target
         options=dict(sequential=policy["route"]=="sequential",cf_route=policy["cf_route"],enforce_platform=False,
-                     package_priority=policy["package_priority"])
+                     package_priority=policy["package_priority"],transition_allowed=transition_allowed)
         steps=policy["max_steps"] or None
         downloaded=[]
         if target:
@@ -1637,7 +1877,8 @@ class Desk:
                 previous=meta
                 for row in catalog:
                     if row is None or row["path"] not in paths or not engine.compatible(
-                            [row],previous,platform,cf_route=policy["cf_route"],enforce_platform=False):
+                            [row],previous,platform,cf_route=policy["cf_route"],enforce_platform=False,
+                            transition_allowed=transition_allowed):
                         break
                     route.append(row)
                     previous={**previous,"Version":row["version"]}
@@ -1645,11 +1886,16 @@ class Desk:
                     description=" → ".join([current,*(row["version"] for row in route)])
                     self.log(folder,"Маршрут 1С:ИТС · "+description)
                     job_reports.event(folder,"facts",its_route=description)
-                    return route[:steps],target,"",lookup_failed
+                    return route[:steps],target,"",lookup_failed,False
                 reason="Маршрут ИТС недоступен целиком. Используется резервный маршрут по доступным пакетам."
         allowed=self.eligible_releases([*rows,*downloaded],meta,platform,folder,policy,limit)
         route=engine.release_chain(allowed,meta,platform,new_paths={row["path"] for row in downloaded},**options)
-        return route[:steps],target,reason,lookup_failed
+        if rejected:
+            if route and engine.pending_changes(base,platform,folder,"check-alternative-route"):
+                raise ValueError("В базе есть неприменённые изменения. Проверьте конфигурацию перед обновлением по обходному маршруту.")
+            reason=("Построен обходной маршрут после ошибки Конфигуратора." if route
+                    else "Обходного маршрута для ранее отклонённого перехода нет.")
+        return route[:steps],target,reason,lookup_failed or bool(rejected and not route),bool(rejected and route)
 
     def finish_latest(self,job,base,folder,route,meta,policy,override,target,reason,lookup_failed):
         current=meta["Version"]
@@ -1673,7 +1919,7 @@ class Desk:
         return status," ".join(part for part in (result.strip(),message,reason) if part)
 
     def run_latest(self,job,base,platform,folder,rows,meta,policy,override,maximum):
-        route,target,reason,lookup_failed=self.latest_route(folder,rows,meta,platform,policy,maximum)
+        route,target,reason,lookup_failed,_=self.latest_route(folder,rows,meta,platform,policy,maximum,base)
         return self.finish_latest(job,base,folder,route,meta,policy,override,target,reason,lookup_failed)
 
     @staticmethod
@@ -1684,37 +1930,44 @@ class Desk:
             settings["server_1c"]={key:value for key,value in policy["server_1c"].items() if key!="password"}
         if policy.get("force_terminate_sessions"):
             settings["force_terminate_sessions"]=True
+        backup_method=base.get("effective_backup_method","dt")
+        backup_target=tuple(base.get(key) for key in ("sql_profile_id","sql_kind","sql_host","sql_database","sql_user"))
         context=(base["kind"],base["connection"],base["user"],base["run_bsp"],
-                 platform,meta,maximum,settings)
+                 platform,meta,maximum,settings,backup_method,
+                 backup_target if backup_method=="sql" and policy["backup_before"] else ())
         return hashlib.sha256(json.dumps(context,sort_keys=True).encode()).hexdigest()
 
     def prepare_latest(self,folder,rows,base,platform,meta,policy,maximum):
-        route,target,reason,lookup_failed=self.latest_route(folder,rows,meta,platform,policy,maximum)
+        route,target,reason,lookup_failed,alternative=self.latest_route(folder,rows,meta,platform,policy,maximum,base)
         steps=[dict(version=row["version"],path=row["path"],approved_sha=engine.sha(Path(row["path"])),
                     platform=maintenance.required_platform(row,policy)) for row in route]
         summary=dict(current=meta["Version"],target=target,route=[step["version"] for step in steps],
                      source=reason or "Маршрут по данным 1С:ИТС.",
                      platform=Path(platform).parent.parent.name,
                      requirements=list(dict.fromkeys(step["platform"] for step in steps if step["platform"])),
-                     bsp=policy["bsp_mode"]!="none")
-        plan=dict(format=2,context=self.plan_context(base,platform,meta,policy,maximum),steps=steps,target=target,
-                  reason=reason,lookup_failed=lookup_failed)
+                     bsp=policy["bsp_mode"]!="none",
+                     backup=dict(before=policy["backup_before"],rollback=policy["rollback"],
+                                 method=base.get("effective_backup_method","dt"),sql_kind=base.get("sql_kind")))
+        plan=dict(format=3,context=self.plan_context(base,platform,meta,policy,maximum),steps=steps,target=target,
+                  reason=reason,lookup_failed=lookup_failed,alternative_route=alternative)
         (folder/"update-plan.json").write_text(json.dumps(plan,ensure_ascii=False),encoding="utf-8")
         job_reports.event(folder,"facts",update_preview=summary)
         if steps:
             return "success","План готов. Изменения в базу не вносились."
         status="warning" if lookup_failed or target and not engine.within_limit(target,meta["Version"]) else "success"
-        return status,"Нет доступных переходов для текущей версии."
+        return status," ".join(part for part in ("Нет доступных переходов для текущей версии.",reason) if part)
 
     def apply_prepared(self,job,base,folder,platform,meta,policy,override,maximum,preview_id):
         try:
             plan=json.loads((self.root/"jobs"/preview_id/"update-plan.json").read_text(encoding="utf-8"))
         except (OSError,ValueError) as exc:
             raise ValueError("План недоступен. Подготовьте новый план обновления.") from exc
-        if plan.get("format")!=2:
+        if plan.get("format")!=3:
             raise ValueError("План подготовлен прежней версией диспетчера. Подготовьте новый план обновления.")
         if plan["context"]!=self.plan_context(base,platform,meta,policy,maximum):
             raise ValueError("Версия базы или настройки изменились. Подготовьте новый план обновления.")
+        transition_allowed,_=self.update_transition_filter(base,folder,meta,platform)
+        source=meta["Version"]
         for step in plan["steps"]:
             path=Path(step["path"])
             if not path.is_file() or engine.sha(path)!=step["approved_sha"]:
@@ -1722,8 +1975,13 @@ class Desk:
             package=engine.package_info(path)
             if package["version"]!=step["version"] or maintenance.required_platform(package,policy)!=step["platform"]:
                 raise ValueError("Сведения о поставке изменились. Подготовьте новый план.")
+            if not transition_allowed(source,package):
+                raise ValueError("Конфигуратор отклонил переход из подтверждённого плана. Подготовьте новый план обновления.")
+            source=step["version"]
         if not plan["steps"]:
             raise ValueError("В подтверждённом плане нет переходов.")
+        if plan.get("alternative_route") and engine.pending_changes(base,platform,folder,"check-alternative-route"):
+            raise ValueError("В базе есть неприменённые изменения. Проверьте конфигурацию перед обновлением по обходному маршруту.")
         return self.finish_latest(job,base,folder,plan["steps"],meta,policy,override,plan["target"],
                                   plan["reason"],plan["lookup_failed"])
 
@@ -1752,7 +2010,12 @@ class Desk:
         folder=self.root/"jobs"/job["id"]
         folder.mkdir(parents=True,exist_ok=True)
         if job["action"]=="send_archives":
-            return self.send_archives(job,folder)
+            try:
+                return self.send_archives(job,folder)
+            finally:
+                self.archive_progress.pop(job["id"],None)
+        if job["action"]=="download_archive":
+            return self.download_archive(job,folder)
         if job["action"] in publications.ACTION_IDS:
             with self.db() as db:
                 base=dict(require(db,"bases",job["base_id"]))
@@ -1769,12 +2032,14 @@ class Desk:
                 policy=update_policy.effective(db,base,override,secrets=True)
                 backup_method,sql_profile=sql_profiles.effective(db,base)
                 base=sql_profiles.apply(base,sql_profile)
+                base["effective_backup_method"]=backup_method
             else:
                 base=update_operation.base.copy()
                 policy=update_operation.policy
                 backup_method,sql_profile="dt",None
             platform=(base["platform"] or self.default) if base["kind"] in ("file","server") else ""
-            self.report_start(folder,base,platform,args)
+            if "remote_archive" not in args:
+                self.report_start(folder,base,platform,args)
             settings=dict(db.execute("SELECT key,value FROM settings"))
             native_backup=(session or {}).get("native_backup",
                 job["action"]=="sql_backup" or (job["action"]=="backup" and backup_method=="sql"))
@@ -1821,12 +2086,11 @@ class Desk:
         if native_backup or action=="vss_backup":
             if native_backup and sql_profile is None:
                 raise ValueError("Выберите подключение к СУБД в карточке базы.")
-            if backup_access is not None:
-                with job_reports.step(folder,"Определение имени базы в СУБД"):
-                    base["sql_database"]=maintenance.registered_database(base,platform,backup_access)
-            method={"mssql":"Microsoft SQL Server","postgres":"PostgreSQL"}.get(base["sql_kind"],"СУБД") if native_backup else "VSS"
-            with job_reports.step(folder,"Создание и проверка резервной копии",method=method):
-                dump=(native_backups.database_backup if native_backup else native_backups.shadow_backup)(base,folder)
+            if native_backup:
+                dump=self.make_database_backup(base,platform,folder,backup_access)
+            else:
+                with job_reports.step(folder,"Создание и проверка резервной копии",method="VSS"):
+                    dump=native_backups.shadow_backup(base,folder)
             dump=self.record_backup(job,dump,"backup" if native_backup else "vss")
             if settings["delivery"]:
                 self.queue_delivery(job,dump,settings["delivery"])
@@ -1941,7 +2205,7 @@ class Desk:
                 return "interrupted",f"Результат исправления не подтверждён. Предоперационная DT сохранена. {exc}"
             return "success","Тестирование и исправление ИБ завершено. Выполнена контрольная проверка."
         tag="before-change" if action in MUTATIONS else "backup"
-        if action in MUTATIONS and "path" in args:
+        if action in MUTATIONS and "path" in args and "remote_archive" not in args:
             with job_reports.step(folder,"Проверка контрольной суммы входного файла",method="SHA-256"):
                 if engine.sha(Path(args["path"]))!=args["fingerprint"]:
                     raise ValueError("Содержимое выбранного файла изменилось. Создайте новое задание.")
@@ -1956,8 +2220,14 @@ class Desk:
         if action=="restore" and args.get("new_target") and Path(base["connection"]).exists():
             raise ValueError("Папка для новой базы уже существует. Выберите другой путь.")
         if action=="restore" and base["kind"]=="file" and not Path(base["connection"]).exists():
-            with engine.staged_input(Path(args["path"]),args["fingerprint"],folder) as source:
+            if "remote_archive" in args and not args.get("new_target"):
+                raise ValueError("Папка существующей базы исчезла. Укажите назначение заново.")
+            with self.restore_input(args,folder) as source:
                 self.forget_configuration(base["id"])
+                if source.suffix==".1CD":
+                    with job_reports.step(folder,"Развёртывание файлового снимка",method="1Cv8.1CD"):
+                        archive_storage.install_snapshot(source,args["fingerprint"],base["connection"])
+                    return "success","Файл 1Cv8.1CD восстановлен в новой папке."
                 engine.restore_new(base,platform,source,folder)
             return "success","Новая файловая база создана и восстановлена из DT."
         if args.get("approved_context"):
@@ -1996,9 +2266,12 @@ class Desk:
             summary="Настроенные действия выполнены."
         elif action=="restore":
             self.log(folder,"Восстановление из выбранной выгрузки")
-            with engine.staged_input(Path(args["path"]),args["fingerprint"],folder) as source:
+            with self.restore_input(args,folder) as source:
                 self.forget_configuration(base["id"])
-                engine.designer(base,platform,["/RestoreIB",source],folder,"restore")
+                try:
+                    engine.designer(base,platform,["/RestoreIB",source],folder,"restore")
+                except (ValueError,OSError,TimeoutExpired) as exc:
+                    return "interrupted",f"Результат восстановления не подтверждён. Предоперационная DT сохранена. {exc}"
             with self.db() as db:
                 db.execute("DELETE FROM pending_config WHERE base_id=?",(base["id"],))
             summary="База восстановлена из DT."
@@ -2089,6 +2362,26 @@ class Desk:
     def scheduled_action(action,base):
         return "legacy_zip" if action=="backup" and base["kind"]=="legacy" else action
 
+    @staticmethod
+    def restore_future_group_schedules(db,current):
+        """Recover schedules moved to a future time before same-day rescheduling was fixed."""
+        db.execute("""UPDATE group_schedules AS s SET last_day=''
+            WHERE s.last_day=? AND json_extract(s.plan,'$.time')>?
+              AND NOT EXISTS(SELECT 1 FROM group_schedule_runs r
+                  WHERE r.schedule_id=s.id AND r.day=s.last_day AND r.outcome='scheduled')
+            """,(current.date().isoformat(),current.strftime("%H:%M")))
+
+    @staticmethod
+    def group_schedule_day(db,row,clock,current):
+        today=current.date().isoformat()
+        last=(row["last_day"] or "") if row is not None else ""
+        if clock<=current.strftime("%H:%M"):
+            return max(last,today)
+        if last==today and not db.execute("""SELECT 1 FROM group_schedule_runs
+                WHERE schedule_id=? AND day=? AND outcome='scheduled' LIMIT 1""",(row["id"],today)).fetchone():
+            return ""
+        return last
+
     def save_group_schedule(self,db,data,old=None,*,legacy=None):
         name=clean(data.get("name",""),150)
         clock=clean(data.get("time",""),5)
@@ -2136,7 +2429,11 @@ class Desk:
         if any(steps):
             plan["packages"]=steps
         if "send_archives" in actions:
+            if scheduler.storage_changed(db,previous) and data.get("confirm_destination") is not True:
+                raise ValueError("Назначение хранилища изменилось. Подтвердите новое назначение.")
             plan.update(archive_storage.send_options(db,data))
+            if "storage_revision" in data and data["storage_revision"] != plan["storage_revision"]:
+                raise ValueError("Назначение изменилось при редактировании. Обновите список расписаний.")
         existing=old if old is not None else legacy
         item=existing["id"] if existing is not None else uid()
         enabled=bool(existing["enabled"]) if existing is not None else True
@@ -2153,9 +2450,14 @@ class Desk:
         elif enabled and previous.get("windows"):
             startup.windows_schedule(item,{},False)
         current=datetime.now()
-        last=current.date().isoformat() if clock<=current.strftime("%H:%M") else ""
-        if existing is not None:
-            last=max(last,existing["last_day"] or "")
+        last=self.group_schedule_day(db,old,clock,current)
+        if legacy is not None:
+            # Legacy schedules had no per-base run records. Preserve their daily guard on conversion.
+            legacy_day=legacy["last_day"] or ""
+            last=max(last,legacy_day)
+            if legacy_day==current.date().isoformat():
+                db.execute("INSERT OR IGNORE INTO group_schedule_runs VALUES (?,?,?,'scheduled')",
+                           (item,legacy["base_id"],legacy_day))
         if old is not None:
             db.execute("""DELETE FROM group_schedule_runs WHERE schedule_id=? AND outcome='blocked'
                 AND base_id NOT IN (SELECT value FROM json_each(?))""",(item,json.dumps(plan["base_ids"])))
@@ -2174,18 +2476,16 @@ class Desk:
         for row in list(db.execute("SELECT * FROM group_schedules WHERE enabled")):
             plan=json.loads(row["plan"])
             clock=plan["time"]
+            if scheduler.storage_changed(db,plan):
+                continue
             if current.weekday() not in plan["days"] or row["last_day"]==today or current.strftime("%H:%M")<clock:
                 continue
             for base_id in plan["base_ids"]:
                 previous=db.execute("""SELECT outcome FROM group_schedule_runs
                     WHERE schedule_id=? AND base_id=? AND day=?""",(row["id"],base_id,today)).fetchone()
-                if previous and previous[0]=="scheduled":
+                if previous and previous[0] in ("scheduled","missed"):
                     continue
                 base=require(db,"bases",base_id)
-                if db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status='interrupted'",(base_id,)).fetchone():
-                    db.execute("INSERT OR IGNORE INTO group_schedule_runs VALUES (?,?,?,'blocked')",
-                               (row["id"],base_id,today))
-                    continue
                 ordered=len(plan["actions"])>1
                 sequence=uid() if ordered else None
                 for index,action in enumerate(plan["actions"]):
@@ -2196,17 +2496,49 @@ class Desk:
                     elif action=="update":
                         package=plan["packages"][index]
                         args=self.scheduled_package_args(db,package["package_id"],package["fingerprint"])
-                    safe_retries=plan["retries"] if action in ("send_archives","find","plan_update","inspect","check","verify_db","download_updates","download_test","backup","backup_zip","export_cf") else 0
-                    order_args=dict(schedule_run=sequence,schedule_step=index) if ordered else {}
+                    safe_retries=plan["retries"] if action in operations.RETRYABLE else 0
+                    order_args=dict(schedule_run=sequence,schedule_step=index,schedule_steps=len(plan["actions"])) if ordered else {}
                     self.enqueue(db,base,action,dict(group_schedule=row["id"],retries=safe_retries,
                                                      trigger="group_schedule",schedule_name=row["name"],**args,**order_args),
-                                 skip_duplicate=True,ordered=ordered)
+                                 skip_duplicate=True,ordered=ordered or action=="send_archives")
                 db.execute("INSERT OR REPLACE INTO group_schedule_runs VALUES (?,?,?,'scheduled')",
                            (row["id"],base_id,today))
-            outstanding=db.execute("""SELECT 1 FROM group_schedule_runs
-                WHERE schedule_id=? AND day=? AND outcome='blocked' LIMIT 1""",(row["id"],today)).fetchone()
-            if not outstanding:
-                db.execute("UPDATE group_schedules SET last_day=? WHERE id=?",(today,row["id"]))
+            db.execute("UPDATE group_schedules SET last_day=? WHERE id=?",(today,row["id"]))
+
+    @staticmethod
+    def cancel_following_steps(db,job,status):
+        """Close the suffix in the same transaction that finishes the failed step."""
+        args=json.loads(job["args"])
+        if not args.get("schedule_run"):
+            return []
+        step=args["schedule_step"]
+        reason={"error":"завершился ошибкой","cancelled":"отменён",
+                "interrupted":"прерван","reviewed":"был прерван"}[status]
+        message=f"Операция отменена. Шаг {step+1} «{LABELS.get(job['action'],job['action'])}» {reason}."
+        return [row[0] for row in db.execute("""UPDATE jobs
+            SET status='cancelled',finished=?,message=?,args=json_set(args,'$.cancelled_by',?)
+            WHERE base_id=? AND status='queued'
+              AND json_extract(args,'$.schedule_run')=?
+              AND json_extract(args,'$.schedule_step')>? RETURNING id""",
+            (now(),message,job["id"],job["base_id"],args["schedule_run"],step))]
+
+    def recover_schedule_runs(self,db):
+        # Also reconcile queues saved by versions that continued after an error.
+        # A failed attempt superseded by a pending or successful retry is not final.
+        failed=db.execute("""SELECT j.* FROM jobs j
+            WHERE json_extract(j.args,'$.schedule_run') IS NOT NULL
+              AND json_extract(j.args,'$.schedule_run') IN (
+                  SELECT json_extract(args,'$.schedule_run') FROM jobs WHERE status='queued')
+              AND j.status IN ('error','cancelled','interrupted','reviewed')
+              AND NOT EXISTS (SELECT 1 FROM jobs newer
+                  WHERE json_extract(newer.args,'$.schedule_run')=json_extract(j.args,'$.schedule_run')
+                    AND json_extract(newer.args,'$.schedule_step')=json_extract(j.args,'$.schedule_step')
+                    AND newer.rowid>j.rowid)
+            ORDER BY json_extract(j.args,'$.schedule_step')""").fetchall()
+        cancelled=[]
+        for job in failed:
+            cancelled.extend(self.cancel_following_steps(db,job,job["status"]))
+        return cancelled
 
     def refresh_extensions(self,base,platform,folder,policy):
         for index,line in enumerate(policy["extension_files"],1):
@@ -2259,12 +2591,23 @@ class Desk:
             engine.designer(base,platform,["/LoadCfg",cf,*maintenance.update_db_options(policy)],folder,f"repository-apply-{index}")
             self.log(folder,"Применена ревизия "+("последняя" if rev==-1 else str(rev)))
 
+    def make_database_backup(self,base,platform,folder,access=None):
+        if not base.get("sql_database"):
+            if access is None:
+                raise ValueError("Укажите имя базы в СУБД в карточке базы.")
+            with job_reports.step(folder,"Определение имени базы в СУБД"):
+                base=dict(base,sql_database=maintenance.registered_database(base,platform,access))
+        method={"mssql":"Microsoft SQL Server","postgres":"PostgreSQL"}.get(base["sql_kind"],"СУБД")
+        with job_reports.step(folder,"Создание и проверка резервной копии",method=method):
+            return native_backups.database_backup(base,folder)
+
     def backup_before_update(self,operation,base,platform,folder,args,delivery,reset_main,forced_sessions):
         policy=operation.policy
         if not (policy["backup_before"] or policy["rollback"] or args.get("prebackup_id")):
             return
         backup_folder=self.root/"jobs"/operation.job["id"]
         log=lambda message:self.log(folder,message)
+        use_sql=False
         if args.get("prebackup_id") and not (reset_main or forced_sessions):
             if not policy["dynamic"]:
                 raise ValueError("Ранее созданная копия применяется только для динамического режима.")
@@ -2279,13 +2622,24 @@ class Desk:
                 raise ValueError("Не совпала контрольная сумма копии перед обновлением.")
             log("Использована ранее выбранная DT. Откат вернёт данные на момент создания этой копии.")
         else:
-            if reset_main and args.get("prebackup_id"):
-                log("Перед возвратом к конфигурации БД создаётся новая DT с текущим состоянием базы.")
-            elif forced_sessions and args.get("prebackup_id"):
-                log("После завершения сеансов создаётся новая DT для проверки монопольного доступа.")
+            if args.get("prebackup_id"):
+                log("Создаётся новая предоперационная копия с текущим состоянием базы.")
+            use_sql=(base["kind"]=="server" and base.get("effective_backup_method")=="sql"
+                     and (policy["backup_before"] or args.get("prebackup_id")))
+            if use_sql:
+                if not base.get("sql_profile_id"):
+                    raise ValueError("Для копии перед обновлением выберите подключение к СУБД в карточке базы.")
+                log("Перед обновлением создаётся копия средствами СУБД.")
+                native=self.make_database_backup(base,platform,backup_folder,policy.get("server_1c"))
+                operation.dump=self.record_backup(operation.job,native,"before-change")
+                if delivery:
+                    self.queue_delivery(operation.job,operation.dump,delivery)
+                if not policy["rollback"]:
+                    return
+                log("Для включённого автоматического отката дополнительно создаётся DT.")
             dump=engine.make_dump(base,platform,backup_folder,"before-change")
         dump=self.record_backup(operation.job,dump,"before-change")
-        if delivery:
+        if delivery and not use_sql:
             self.queue_delivery(operation.job,dump,delivery)
         operation.dump=dump
         if policy["rollback"]:
@@ -2381,7 +2735,7 @@ class Desk:
                                 "-ReportFile",comparison],folder,"review-config")
                             if comparison.is_file():
                                 self.record(job,comparison,"txt")
-                            return "interrupted","Основная конфигурация изменена. Проверьте конфликты и подтвердите проверку, затем примените конфигурацию БД отдельным заданием."
+                            return "interrupted","Основная конфигурация изменена. Сравнение сохранено в отчёте. Применение конфигурации БД выполняется отдельной операцией."
                 mode=policy["bsp_mode"]
                 if can_bsp and mode!="none":
                     if mode in ("client_nowait","client_min") and (active.get("permission_code")
@@ -2474,7 +2828,7 @@ class Desk:
                     continue
                 retained+=1
                 by_period=False
-                for i,period in enumerate(periods(datetime.fromisoformat(job["created"]).date())):
+                for i,period in enumerate(periods(datetime.fromisoformat(job["created"]).astimezone().date())):
                     key=RETENTION[i+1]
                     if 0<=today[i]-period<int(limits[key]) and (key,period) not in kept_periods:
                         by_period=True
@@ -2570,10 +2924,19 @@ class Desk:
         if not files:
             return "warning","У базы нет готовых файлов архивов для отправки."
         sent=skipped=failed=0
+        pending_files=[]
         for row in files:
             if row["transfer_status"] in ("expired","delivered"):
                 skipped+=1
                 continue
+            try:
+                size=Path(row["path"]).stat().st_size
+            except OSError:
+                size=0
+            pending_files.append((row,size))
+        for index,(row,size) in enumerate(pending_files,1):
+            report_progress=archive_storage.TransferProgress(Path(row["path"]).name,size,index,len(pending_files))
+            self.archive_progress[job["id"]]=report_progress
             while True:
                 job_control.check()
                 with self.db() as db:
@@ -2588,10 +2951,17 @@ class Desk:
             with job_reports.step(folder,"Отправка "+row["name"],method=archive_storage.PROTOCOLS[profile["kind"]],
                                   code="delivery",attempt=item["attempts"]+1) as step:
                 error=""
+                sent_digest=None
                 try:
                     source=Path(item["path"])
-                    digest=self.verify_delivery_source(item["job_id"],source)
-                    archive_storage.Transport(profile).upload(source,item["object_key"],expected=digest)
+                    saved=self.saved_delivery_integrity(item["job_id"],source)
+                    if saved and saved["size"]!=source.stat().st_size:
+                        raise ValueError("Размер архивного файла изменился после сохранения.")
+                    # Transport hashes the source once and compares it before copyto.
+                    digest=saved["sha256"] if saved else None
+                    result=archive_storage.Transport(profile).upload(source,item["object_key"],expected=digest,
+                                                                     on_progress=report_progress)
+                    sent_digest=result if isinstance(result,str) else digest
                     step["output"]=profile["name"]+" · SHA-256 подтверждена · "+item["object_key"]
                     sent+=1
                 except Exception as exc:
@@ -2601,12 +2971,94 @@ class Desk:
                     if isinstance(exc,job_control.Interrupted):
                         raise
                 finally:
+                    self.archive_progress.pop(job["id"],None)
                     with self.db() as db:
                         db.execute("BEGIN IMMEDIATE")
-                        archive_storage.finish(db,item,profile,error,datetime.now())
+                        archive_storage.finish(db,item,profile,error,datetime.now(),sha256=sent_digest)
             self.write_report(item["job_id"])
         return "error" if failed else "success",(
             f"{profile['name']} · отправлено и проверено: {sent}, ранее обработано: {skipped}, ошибок: {failed}.")
+
+    @staticmethod
+    def restore_input(args,folder):
+        source=Path(args["path"])
+        if "remote_archive" in args:
+            return nullcontext(source)
+        return engine.staged_input(source,args["fingerprint"],folder)
+
+    def fetch_remote_archive(self,job,folder,item,target):
+        with self.db() as db:
+            profile=archive_storage.send_profile(db,item)
+        job_reports.event(folder,"facts",archive_storage=profile["name"],archive_source=item["source"],
+                          archive_file=item["filename"],archive_size=item["size"])
+        self.log(folder,f"Внешняя копия · {profile['name']} · {item['source']} · {item['filename']}")
+
+        progress=archive_storage.TransferProgress(item["filename"],item["size"])
+        self.archive_progress[job["id"]]=progress
+        try:
+            with job_reports.step(folder,"Скачивание и проверка размера и SHA-256",
+                                  method=archive_storage.PROTOCOLS[profile["kind"]]):
+                digest=archive_storage.Transport(profile).download(item,target,progress)
+        finally:
+            self.archive_progress.pop(job["id"],None)
+        verification="Исходная SHA-256 подтверждена" if item["sha256"] else "SHA-256 совпала с текущим файлом в хранилище"
+        job_reports.event(folder,"facts",archive_sha256=digest,archive_verification=verification)
+        self.log(folder,f"{verification} · {digest}")
+        return digest
+
+    def download_archive(self,job,folder):
+        item=json.loads(job["args"])["remote_archive"]
+        destination=folder/"download"/item["filename"]
+        destination.parent.mkdir(exist_ok=True)
+        with self.db() as db:
+            recorded=db.execute("SELECT id FROM artifacts WHERE job_id=? AND path=?",(job["id"],str(destination))).fetchone()
+        if recorded:
+            with self.db() as db:
+                self.backup_fingerprint(db,dict(id=recorded["id"],base_id="",path=str(destination)),
+                                        engine.sha,same_target=False)
+        else:
+            job_reports.event(folder,"start",trigger="manual")
+            destination.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(prefix="remote-input-",dir=folder) as directory:
+                staging=Path(directory)/item["filename"]
+                digest=self.fetch_remote_archive(job,folder,item,staging)
+                job_control.check()
+                staging.rename(destination)
+            try:
+                self.record(job,destination,item["kind"],integrity=(digest,item["size"]))
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
+        return "success","Копия скачана и проверена. Файл доступен в отчёте."
+
+    @contextmanager
+    def prepare_remote_restore(self,job,folder,args):
+        with self.db() as db:
+            base=dict(require(db,"bases",job["base_id"]))
+            if self.target_generation(db,base["id"])!=args["target_generation"]:
+                raise ValueError("Подключение базы изменилось. Подтвердите восстановление заново.")
+        if args.get("new_target"):
+            location=Path(base["connection"])
+            if location.exists() or not location.parent.is_dir():
+                raise ValueError("Для новой базы укажите свободную папку внутри существующего каталога.")
+        elif base["kind"]=="file" and not (Path(base["connection"])/"1Cv8.1CD").is_file():
+            raise ValueError("Файл существующей базы 1Cv8.1CD отсутствует.")
+        folder.mkdir(parents=True,exist_ok=True)
+        item=args["remote_archive"]
+        self.report_start(folder,base,base["platform"] or self.default,args)
+        with tempfile.TemporaryDirectory(prefix="remote-input-",dir=folder) as directory:
+            staging=Path(directory)
+            archive=staging/item["filename"]
+            digest=self.fetch_remote_archive(job,folder,item,archive)
+            with job_reports.step(folder,"Проверка формата входного файла",method=item["kind"].upper()):
+                try:
+                    source,digest=archive_storage.restore_file(archive,digest,staging,new_target=args.get("new_target"))
+                except engine.zipfile.BadZipFile as exc:
+                    raise ValueError(f"ZIP повреждён. {exc}") from exc
+                if source.suffix!=".1CD" and not (base["platform"] or self.default):
+                    raise ValueError("Для восстановления DT нужна установленная платформа 1С.")
+            job_reports.event(folder,"facts",input_file=source.name,input_sha256=digest)
+            yield dict(job,args=json.dumps(dict(args,path=str(source),fingerprint=digest)))
 
     def deliver_archive_one(self):
         with self.db() as db:
@@ -2643,14 +3095,16 @@ class Desk:
         paused=""
         session={}
         action=job["action"]
+        if action=="download_archive" or (action=="restore" and json.loads(job["args"]).get("new_target")):
+            yield session
+            return
         with self.db() as db:
             base=dict(require(db,"bases",job["base_id"]))
             if action in ("backup","sql_backup"):
                 # Resolve the backup method before acquiring a 1C session lock and keep it for this run.
                 session["native_backup"]=action=="sql_backup" or sql_profiles.effective(db,base)[0]=="sql"
-            read_only=("find","inspect","plan_update","download_updates","download_test")
             if (session.get("native_backup") or base["kind"] not in ("file","server")
-                    or action in ("launch","import_backup","send_archives",*read_only)):
+                    or operations.session_policy(action)=="none"):
                 policy=None
                 if job["action"]=="plan_update":
                     options=json.loads(job["args"])
@@ -2727,6 +3181,9 @@ class Desk:
         started=time.time()
         folder=self.root/"jobs"/job["id"]
         metadata=None
+        args=json.loads(job["args"])
+        remote_restore=job["action"]=="restore" and "remote_archive" in args
+        remote_ready=False
         with self.operation_control(job) as (request,child):
             try:
                 job_control.check()
@@ -2743,13 +3200,18 @@ class Desk:
                             raise ValueError("Пакет обновления удалён из списка. Выберите пакет заново.")
                         if not package_file_present(Path(path)):
                             raise ValueError(f"Файл пакета не найден: {path}")
-                guard=self.job_sessions(job,folder) if session is None else nullcontext(session)
-                with guard as active:
+                prepared=self.prepare_remote_restore(job,folder,args) if remote_restore else nullcontext(job)
+                with prepared as active_job:
                     job_control.check()
-                    if active.get("skip_reason"):
-                        status,message="warning",active["skip_reason"]
-                    else:
-                        status,message,metadata=self.execute_and_verify(job,folder,started,target_version,active,update_operation)
+                    remote_ready=True
+                    guard=self.job_sessions(active_job,folder) if session is None else nullcontext(session)
+                    with guard as active:
+                        job_control.check()
+                        if active.get("skip_reason"):
+                            status,message="warning",active["skip_reason"]
+                        else:
+                            status,message,metadata=self.execute_and_verify(active_job,folder,started,target_version,active,
+                                                                            update_operation)
             except (com_bridge.OutcomeUnknown,job_control.Interrupted) as exc:
                 status,message="interrupted",str(exc)
             except Exception as exc:
@@ -2760,13 +3222,15 @@ class Desk:
                     if status=="error":
                         self.log(folder,message)
                     status="cancelled" if child and not pending_recovery else "interrupted"
-                    message="Операция принудительно остановлена. Проверьте состояние базы перед повтором."
+                    message="Операция принудительно остановлена."
                     if job["action"]=="send_archives":
                         status,message="cancelled","Отправка остановлена. Уже проверенные архивы учтены."
+                    if job["action"]=="download_archive" or (remote_restore and not remote_ready):
+                        status,message="cancelled","Получение копии остановлено."
                 if pending_recovery:
                     status="interrupted"
                     if (folder/"session-recovery.json").is_file():
-                        message+=" Снятие блокировки сеансов не подтверждено. Откройте «Проверить состояние»."
+                        message+=" Снятие блокировки сеансов не подтверждено. Откройте отчёт о прерванном задании."
                     else:
                         message+=" Требуется восстановить состояние обслуживания базы."
                 self.finish_job(job,status,message)
@@ -2787,7 +3251,7 @@ class Desk:
         if any((folder/name).is_file() for name in RECOVERY_FILES if name!="session-recovery.json"):
             return "interrupted",message,metadata
         if (status!="interrupted" and folder.is_dir() and not session.get("native_backup")
-                and job["action"] not in ("sql_backup","import_backup","send_archives",*publications.ACTION_IDS)):
+                and job["action"] not in ("sql_backup","import_backup","send_archives","download_archive",*publications.ACTION_IDS)):
             verify=bool(target_version and status=="success")
             action=job["action"]
             check=action=="check" and status=="success"
@@ -2826,15 +3290,11 @@ class Desk:
             db.execute("BEGIN IMMEDIATE")
             if self.stopping.is_set():
                 return None
-            db.execute("UPDATE group_schedule_runs SET outcome='missed' WHERE day<? AND outcome='blocked'",(day,))
             db.execute("DELETE FROM group_schedule_runs WHERE day<date(?,'-30 days')",(day,))
             self.queue_group_schedules(db,current)
             for sched in list(db.execute("SELECT * FROM schedules WHERE enabled AND last_day<>? AND time<=?",
                                          (day,current.strftime("%H:%M")))):
                 base=require(db,"bases",sched["base_id"])
-                blocked=db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status='interrupted'",(base["id"],)).fetchone()
-                if blocked:
-                    continue
                 args={}
                 if sched["package_id"]:
                     args=self.scheduled_package_args(db,sched["package_id"],sched["fingerprint"])
@@ -2846,18 +3306,26 @@ class Desk:
                                   AND json_extract(args,'$.parent_id') IS NULL""").fetchone()[0]
             if max(running,len(active_bases))>=workers:
                 return None
+            reserved=set(active_bases)
+            busy=reserved.union(server_profiles.blocked_aliases(db,extra=reserved))
+            # A pending retry keeps its position without occupying a worker.
             row=db.execute("""SELECT * FROM jobs j WHERE status='queued'
-                    AND COALESCE(json_extract(args,'$.retry_at'),'')<=? AND NOT EXISTS
-                    (SELECT 1 FROM jobs b WHERE b.base_id=j.base_id AND b.status IN ('interrupted','running'))
+                    AND COALESCE(json_extract(args,'$.retry_at'),'')<=:current AND NOT EXISTS
+                    (SELECT 1 FROM jobs b WHERE b.base_id=j.base_id AND b.status='running')
                     AND NOT EXISTS (SELECT 1 FROM designer_reservations d WHERE d.base_id=j.base_id)
-                    AND j.base_id NOT IN (SELECT value FROM json_each(?))
+                    AND j.base_id NOT IN (SELECT value FROM json_each(:busy))
+                    AND j.rowid=COALESCE((
+                        SELECT r.rowid FROM jobs r WHERE r.base_id=j.base_id
+                          AND r.status='queued' AND json_extract(r.args,'$.retry_at') IS NOT NULL
+                        ORDER BY r.rowid LIMIT 1),j.rowid)
                     AND NOT EXISTS (
                         SELECT 1 FROM jobs previous
                         WHERE json_extract(previous.args,'$.schedule_run') IS NOT NULL
                           AND json_extract(previous.args,'$.schedule_run')=json_extract(j.args,'$.schedule_run')
                           AND json_extract(previous.args,'$.schedule_step')<json_extract(j.args,'$.schedule_step')
-                          AND previous.status IN ('queued','running','interrupted'))
-                    ORDER BY rowid LIMIT 1""",(current.isoformat(timespec="seconds"),json.dumps(list(active_bases)))).fetchone()
+                          AND previous.status IN ('queued','running'))
+                    ORDER BY rowid LIMIT 1""",dict(current=current.isoformat(timespec="seconds"),
+                                                  busy=json.dumps(sorted(busy)))).fetchone()
             if not row:
                 return None
             job=dict(row)
@@ -2882,29 +3350,42 @@ class Desk:
             job_reports.event(folder,"finish")
         retry=None
         retry_at=""
+        cancelled=[]
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE jobs SET status=?,message=?,finished=? WHERE id=?",(status,msg,now(),job["id"]))
             params=json.loads(job["args"])
+            if status=="success":
+                db.execute("DELETE FROM restore_targets WHERE job_id=?",(job["id"],))
             if status=="error" and params.get("retries",0):
                 base=require(db,"bases",job["base_id"])
                 retry_at=datetime.fromtimestamp(time.time()+300).isoformat(timespec="seconds")
                 retry=self.enqueue(db,base,job["action"],
                                    dict(params,retries=params["retries"]-1,trigger="retry",retry_of=job["id"],retry_at=retry_at),
-                                   skip_duplicate=True,ordered=bool(params.get("schedule_run")))
+                                   ordered=True)
+            elif status in ("error","interrupted","cancelled"):
+                cancelled=self.cancel_following_steps(db,job,status)
         if retry and folder.is_dir():
             self.log(folder,f"Повтор назначен на {retry_at}: {retry}")
         if folder.is_dir():
             level={"success":"ГОТОВО","warning":"ВНИМАНИЕ","error":"ОШИБКА","interrupted":"ПРЕРВАНО"}
             job_reports.log(folder,msg,level=level.get(status,"ИНФО"))
         self.write_report(job["id"])
+        for job_id in cancelled:
+            self.write_report(job_id)
 
     def worker(self):
         active={}
-        with ThreadPoolExecutor(max_workers=MAX_JOB_WORKERS,thread_name_prefix="dispatcher-job") as pool:
+        refresh=None
+        # A slow background login reserves only its own base. Keep admitting
+        # queued work for other bases while that one refresh finishes.
+        with ThreadPoolExecutor(max_workers=MAX_JOB_WORKERS+1,thread_name_prefix="dispatcher-job") as pool:
             while not self.stopping.is_set():
                 self.wake.clear()
                 try:
+                    if refresh is not None and refresh.done():
+                        finished,refresh=refresh,None
+                        finished.result()
                     for future in [future for future in active if future.done()]:
                         del active[future]
                         error=future.exception()
@@ -2918,8 +3399,8 @@ class Desk:
                         active[future]=job["base_id"]
                         future.add_done_callback(lambda _: self.wake.set())
                         continue
-                    if not active and not self.stopping.is_set() and self.refresh_configuration():
-                        continue
+                    if not active and refresh is None and not self.stopping.is_set():
+                        refresh=pool.submit(self.refresh_configuration)
                 except Exception as exc:
                     print("Ошибка очереди:",exc,flush=True)
                 self.wake.wait(2)
@@ -2928,9 +3409,20 @@ class Desk:
         with (self.db() if db is None else nullcontext(db)) as db:
             job=dict(require(db,"jobs",job_id))
             job["label"]=LABELS.get(job["action"],job["action"])
+            check=db.execute("SELECT * FROM interrupted_checks WHERE job_id=?",(job_id,)).fetchone()
+            if check:
+                job["interruption"]={key:check[key] for key in ("original_message","reviewed_by","reviewed_at")}
+                job["interruption"]["assessment"]=json.loads(check["assessment"] or "null")
             params=json.loads(job.pop("args"))
             job.update({k:params[k] for k in ("package_id","artifact_id","extension","parent_id","prebackup_id",
-                       "group_schedule","schedule_step","retry_of","source_base_id","stop_requested") if k in params})
+                       "group_schedule","schedule_run","schedule_step","schedule_steps","retry_of","retry_at",
+                       "cancelled_by","source_base_id","stop_requested") if k in params})
+            if "remote_archive" in params:
+                item=params["remote_archive"]
+                job["remote_archive"]={key:item[key] for key in ("storage_id","source","filename")}
+                target=db.execute("SELECT connection FROM restore_targets WHERE job_id=?",(job["id"],)).fetchone()
+                if target and restore_targets.empty_target(db,target[0]):
+                    job["empty_target"]=target[0]
             artifact_rows=allrows(db.execute("SELECT id,name,kind,path FROM artifacts WHERE job_id=? ORDER BY rowid",(job_id,)))
             delivery_rows=allrows(db.execute("SELECT status,message,attempts,path,destination,created,due FROM deliveries WHERE job_id=?",(job_id,)))
             delivery_rows.extend(allrows(archive_storage.report_rows(db,job_id)))
@@ -2959,6 +3451,8 @@ class Desk:
         for child in children:
             child["label"]=LABELS.get(child["action"],child["action"])
         folder=self.root/"jobs"/job_id
+        job["maintenance_recovery"]=job["status"] not in ("queued","running") and any(
+            (folder/name).is_file() for name in RECOVERY_FILES)
         delivery_attempt=next((item["attempts"] for item in deliveries if item["status"]=="sending"),None)
         progress=job_reports.progress(folder,job,delivery_attempt)
         trigger=params.get("trigger")
@@ -2973,6 +3467,11 @@ class Desk:
                 trigger="import"
         progress["context"].setdefault("trigger",trigger)
         progress["context"].setdefault("schedule",params.get("schedule_name"))
+        job_reports.server_times((job,),"created","finished","retry_at")
+        self.attach_archive_progress((job,))
+        job_reports.server_times(children,"created","finished")
+        job_reports.server_times(progress["steps"],"started","finished")
+        job_reports.server_times((progress["timing"],),"started","finished")
         if "path" in params:
             progress["facts"].setdefault("input_file",Path(params["path"]).name)
             progress["facts"].setdefault("input_sha256",params.get("fingerprint"))
@@ -3064,9 +3563,14 @@ class Handler(BaseHTTPRequestHandler):
         desk=self.server.desk
         try:
             if url=="/api/health":
-                return self.answer({"application":"dispatcher-1c","version":VERSION})
+                return self.answer({"application":"dispatcher-1c","version":VERSION,"build":BUILD})
             if url=="/api/state":
-                return self.answer(desk.state(live=address.query=="view=live",include_backups=False))
+                state=desk.state(live=address.query=="view=live",include_backups=False)
+                job_reports.server_times(state["jobs"],"created","finished","retry_at")
+                job_reports.server_times(state["bases"],"last_backup","its_release_checked_at")
+                if "publications" in state:
+                    job_reports.server_times(state["publications"]["bases"].values(),"checked")
+                return self.answer(state)
             if url=="/api/backups":
                 query=parse_qs(address.query,keep_blank_values=True)
                 base_id=query.get("base_id",[""])[0]
@@ -3075,12 +3579,15 @@ class Handler(BaseHTTPRequestHandler):
                         before and (not re.fullmatch(r"[1-9][0-9]{0,18}",before) or int(before)>2**63-1)):
                     raise ValueError("Некорректная позиция списка копий.")
                 with desk.db() as db:
-                    return self.answer(desk.backup_page(db,base_id,int(before) if before else None))
+                    backups=desk.backup_page(db,base_id,int(before) if before else None)
+                return self.answer(backups)
             if url=="/api/platform/thin-client/catalog":
                 return self.answer(platform_ops.thin_catalog())
             if url=="/api/platform/thin-client":
                 root=platform_ops.thin_client_root(desk.root)
-                return self.answer(dict(directory=str(root),clients=platform_ops.thin_clients(root)))
+                clients=platform_ops.thin_clients(root)
+                job_reports.server_times(clients,"saved")
+                return self.answer(dict(directory=str(root),clients=clients))
             if url in ("/api/mcp","/api/mcp/tunnel"):
                 if not hmac.compare_digest(self.headers.get("X-CSRF","").encode("utf-8"),desk.token.encode("ascii")):
                     return self.answer({"error":"Обновите страницу для подтверждения запроса."},403)
@@ -3089,13 +3596,16 @@ class Handler(BaseHTTPRequestHandler):
                 before=parse_qs(address.query,keep_blank_values=True).get("before",[None])[0]
                 with desk.db() as db:
                     snapshot=mcp_access.snapshot(db,before)
-                return self.answer(dict(**snapshot, tool_catalog=mcp_server.tool_catalog(),
+                job_reports.server_times(snapshot["events"],"started","finished")
+                job_reports.server_times(snapshot["tokens"],"created")
+                return self.answer(dict(**snapshot, tool_catalog=mcp_server.tool_catalog(include_super_only=False),
                                         os_profiles=mcp_os.profile_tools(desk.root)))
             history=re.fullmatch(r"/api/history(?:/before/([a-f0-9]{32}))?",url)
             if history:
                 query=parse_qs(address.query,keep_blank_values=True)
-                return self.answer(desk.history(history[1],base_id=query.get("base_id",[None])[0],
-                                                status=query.get("status",[""])[0]))
+                result=desk.history(history[1],base_id=query.get("base_id",[None])[0],
+                                    status=query.get("status",[""])[0])
+                return self.answer(result)
             stream=re.fullmatch(r"/api/jobs/([a-f0-9]{32})/log",url)
             if stream:
                 return self.live_log(desk,stream[1])
@@ -3138,6 +3648,7 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.copyfileobj(stream,self.wfile)
                 return
             files={"/":("index.html","text/html"),"/static/app.js":("app.js","text/javascript"),"/static/style.css":("style.css","text/css")}
+            files["/admin.js"]=("admin.js","text/javascript")
             files.update({"/app.js":files["/static/app.js"],"/style.css":files["/static/style.css"]})
             files.update({"/update-settings.js":("update-settings.js","text/javascript"),
                           "/update-settings.css":("update-settings.css","text/css")})

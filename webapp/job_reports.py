@@ -19,6 +19,19 @@ def timestamp():
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+def server_times(rows, *fields):
+    """Localize timestamps at the offset that applied on the server at each event."""
+    for row in rows:
+        for field in fields:
+            value = row.get(field)
+            if value:
+                try:
+                    row[field] = datetime.fromisoformat(value).astimezone().isoformat()
+                except (ValueError, OverflowError, OSError):
+                    # Preserve unreadable historical values.
+                    continue
+
+
 def log(folder, text, *, source="Диспетчер", level="ИНФО"):
     now = timestamp()
     lines = "".join(f"{now}  [{level}] [{source}] {line}\n" for line in str(text).splitlines() if line.strip())
@@ -175,11 +188,15 @@ FACTS = {
     "verified_version": "Подтверждённая версия БД после перехода",
     "package": "Пакет обновления", "package_kind": "Формат пакета", "supplier": "Поставщик",
     "input_file": "Входной файл", "input_sha256": "SHA-256 входного файла",
+    "archive_storage": "Внешнее хранилище", "archive_source": "База-источник",
+    "archive_file": "Файл копии", "archive_size": "Размер архива, байт",
+    "archive_sha256": "SHA-256 архива", "archive_verification": "Проверка архива",
     "prebackup_sha256": "SHA-256 выбранной копии перед обновлением",
     "max_version": "Предел версии", "extension": "Расширение или исправление",
     "catalog_count": "Пакетов в области поиска", "product_count": "Пакетов для конфигурации",
     "eligible_count": "Пакетов после отбора", "compatible_count": "Допустимых переходов",
-    "route": "Маршрут обновления", "registered_count": "Зарегистрировано поставок",
+    "route": "Маршрут обновления", "skipped_update_transitions": "Ранее отклонённые переходы",
+    "registered_count": "Зарегистрировано поставок",
     "extensions_count": "Расширений в базе", "rollback": "Автоматический откат",
     "update_mode": "Применение конфигурации БД", "session_policy": "Работа с сеансами",
     "integrity_before": "Проверка базы до обновления", "integrity_after": "Проверка базы после обновления",
@@ -195,7 +212,7 @@ def badge(status):
 def formatted_time(value):
     if not value:
         return ""
-    parsed = datetime.fromisoformat(value)
+    parsed = datetime.fromisoformat(value).astimezone()
     offset = parsed.strftime("%z")
     return parsed.strftime("%d.%m.%Y %H:%M:%S") + (f" UTC{offset[:3]}:{offset[3:]}" if offset else "")
 
@@ -223,11 +240,18 @@ def content(report, *, journal=False):
     job, timing, context = (report[key] for key in ("job", "timing", "context"))
     operation = f'<div class="row-meta">{badge(job["status"])}<strong>{escape(job["label"])}</strong></div>'
     summary = f'<p class="report-result">{escape(job["message"])}</p>' if job["message"] else ""
+    step = ""
+    if "schedule_step" in job:
+        step = str(job["schedule_step"] + 1)
+        if job.get("schedule_steps"):
+            step += f' из {job["schedule_steps"]}'
     metrics = fields((
         ("База", job["base_name"]), ("Тип базы", BASE_KINDS.get(context.get("base_kind"))),
         ("Расположение", context.get("location")), ("Платформа", context.get("platform")),
         ("Способ запуска", TRIGGERS.get(context.get("trigger"))),
-        ("Расписание", context.get("schedule")), ("Задание создано", formatted_time(job["created"])),
+        ("Расписание", context.get("schedule")), ("Шаг расписания", step),
+        ("Задание создано", formatted_time(job["created"])),
+        ("Повтор назначен на", formatted_time(job.get("retry_at"))),
         ("Начало выполнения", formatted_time(timing["started"])),
         ("Завершение", formatted_time(timing["finished"])),
         ("Ожидание в очереди", duration(timing["queue_seconds"])),
@@ -242,7 +266,8 @@ def content(report, *, journal=False):
         return f'<a href="/api/jobs/{job_id}/report.html"{action}>{escape(label)}</a>'
 
     related = []
-    for key, label in (("parent_id", "Цепочка обновлений"), ("retry_of", "Предыдущая попытка")):
+    for key, label in (("parent_id", "Цепочка обновлений"), ("retry_of", "Предыдущая попытка"),
+                       ("cancelled_by", "Шаг, остановивший выполнение")):
         if job.get(key):
             related.append(f"<li>{job_link(job[key], label)}</li>")
     for child in report["children"]:

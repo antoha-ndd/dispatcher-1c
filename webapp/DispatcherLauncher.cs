@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -7,6 +8,7 @@ using System.Security.Principal;
 using System.ServiceProcess;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal sealed class DispatcherService : ServiceBase
 {
@@ -66,6 +68,8 @@ internal sealed class DispatcherService : ServiceBase
 internal static class Launcher
 {
     internal static readonly string Folder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+    internal static readonly string ServiceProgram = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Dispatcher1C-Service");
     internal static string Quote(string value) { return "\"" + value.Replace("\"", "\\\"") + "\""; }
 
     internal static Process Start(string executable, string arguments, string directory)
@@ -75,7 +79,7 @@ internal static class Launcher
         });
     }
 
-    private static void RunSc(string arguments)
+    internal static void RunSc(string arguments)
     {
         ProcessStartInfo info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe"), arguments) {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -131,35 +135,80 @@ internal static class Launcher
                 CopyTree(dir, Path.Combine(destination, Path.GetFileName(dir)));
     }
 
-    private static ServiceController Installed()
+    internal static ServiceController Installed()
     {
         var service = new ServiceController(DispatcherService.Name);
         try { var status = service.Status; return service; }
-        catch (InvalidOperationException) { service.Dispose(); return null; }
+        catch (InvalidOperationException error)
+        {
+            service.Dispose();
+            var native = error.InnerException as Win32Exception;
+            if (native != null && native.NativeErrorCode == 1060) return null;
+            throw;
+        }
     }
 
     private static void Install()
+    {
+        RunServiceInstallation(InstallFromPortable);
+    }
+
+    internal static void RunServiceInstallation(Action install)
+    {
+        using (var mutex = new Mutex(false, @"Global\Dispatcher1C.ServiceInstaller"))
+        {
+            try
+            {
+                if (!mutex.WaitOne(0)) throw new InvalidOperationException("Установка службы уже выполняется.");
+            }
+            catch (AbandonedMutexException) { }
+            try { install(); }
+            finally { mutex.ReleaseMutex(); }
+        }
+    }
+
+    private static void InstallFromPortable()
     {
         using (var existing = Installed())
             if (existing != null) throw new InvalidOperationException("Служба уже установлена.");
         if (!File.Exists(Path.Combine(Folder, "runtime", "pythonw.exe")))
             throw new InvalidOperationException("Для установки службы используйте полный выпуск Windows x64.");
-        string program = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Dispatcher1C-Service");
-        if (!Folder.Equals(program, StringComparison.OrdinalIgnoreCase)) CopyProgram(Folder, program);
+        if (!Folder.Equals(ServiceProgram, StringComparison.OrdinalIgnoreCase)) CopyProgram(Folder, ServiceProgram);
+        PrepareServiceData();
+        RegisterService();
+        using (var service = new ServiceController(DispatcherService.Name)) service.Start();
+    }
+
+    internal static void PrepareServiceData()
+    {
         if (Directory.Exists(DispatcherService.Data) &&
             (File.GetAttributes(DispatcherService.Data) & FileAttributes.ReparsePoint) != 0)
             throw new InvalidOperationException("Каталог данных службы не может быть ссылкой.");
-        Directory.CreateDirectory(DispatcherService.Data);
         var rules = new DirectorySecurity();
         rules.SetAccessRuleProtection(true, false);
         foreach (string sid in new[] { "S-1-5-18", "S-1-5-19", "S-1-5-32-544" })
             rules.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        Directory.CreateDirectory(DispatcherService.Data, rules);
         Directory.SetAccessControl(DispatcherService.Data, rules);
-        string command = Quote(Path.Combine(program, "Dispatcher1C.exe")) + " --service";
+    }
+
+    internal static void RegisterService()
+    {
+        string command = Quote(Path.Combine(ServiceProgram, "Dispatcher1C.exe")) + " --service";
         RunSc("create " + DispatcherService.Name + " binPath= " + Quote(command) +
               " start= auto obj= \"NT AUTHORITY\\LocalService\" DisplayName= \"Dispatcher 1C\"");
-        using (var service = new ServiceController(DispatcherService.Name)) service.Start();
+    }
+
+    internal static bool UsesDefaultServiceRegistration()
+    {
+        using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Dispatcher1C"))
+        {
+            string command = Quote(Path.Combine(ServiceProgram, "Dispatcher1C.exe")) + " --service";
+            return key != null && string.Equals(key.GetValue("ImagePath") as string, command, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(key.GetValue("ObjectName") as string, @"NT AUTHORITY\LocalService", StringComparison.OrdinalIgnoreCase) &&
+                Equals(key.GetValue("Start"), 2) && Equals(key.GetValue("Type"), 16);
+        }
     }
 
     private static void Remove()

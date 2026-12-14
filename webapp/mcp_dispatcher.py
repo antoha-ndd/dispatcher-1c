@@ -1,7 +1,9 @@
 """MCP tools for the Dispatcher registry, queue, schedules and settings."""
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import json
+import scheduler
 import os
 import re
 import stat
@@ -47,7 +49,7 @@ OPERATION = fields(strings="action extension path", flags="prepare",
                    ids="package_id prebackup_id artifact_id preview_id storage_id", objects="override")
 OPERATION["archive_mode"] = choice("latest", "all")
 SCHEDULE = dict(
-    **fields(strings="name time", flags="windows confirm_windows",
+    **fields(strings="name time", flags="windows confirm_windows confirm_destination",
              ids="id storage_id", numbers="retries", objects="package_ids"),
     base_ids=BASE_IDS, actions=dict(type="array", minItems=1, maxItems=20, items=dict(type="string")),
     days=dict(type="array", minItems=1, maxItems=7, items=dict(type="integer", minimum=0, maximum=6)),
@@ -94,8 +96,9 @@ TOOLS = {
     "edit_registered_infobase": Tool("registry", "Переименовать, переместить или изменить адрес карточки. "
                                     "При смене адреса права выданных токенов на карточку отзываются.",
                                     dict(base_id=ID, **CARD), ("base_id",), (access.SETTINGS_WRITE,), True),
-    "unregister_infobase": Tool("registry", "Снять базу с регистрации в Диспетчере.",
-                                dict(base_id=ID), ("base_id",), (access.SETTINGS_WRITE,), True),
+    "preview_infobase_unregistration": Tool("registry", "Показать карточку и препятствия для снятия с регистрации. "
+                                               "Подтверждение удаления доступно в веб-интерфейсе.",
+                                               dict(base_id=ID), ("base_id",), (access.SETTINGS_WRITE,)),
     "list_registry_groups": Tool("registry", "Показать группы реестра баз 1С.", {}),
     "manage_registry_groups": Tool("registry", "Создать, переименовать или удалить группу, назначить базы группе, "
                                    "переместить элемент или сортировать реестр. Для assign пустой group_id снимает назначение.",
@@ -128,8 +131,8 @@ TOOLS = {
     "get_operation_status": Tool("operations", "Показать состояние, этапы, результат и дочерние шаги задания по job_id.",
                                  dict(job_id=ID), ("job_id",), (access.JOB_READ,)),
     "control_infobase_operation": Tool("operations", "Отменить ожидающее задание, остановить выполняющееся, "
-                                       "повторить задание, проверить прерванное или повторить доставку.",
-                                       dict(job_id=ID, command=choice("cancel", "stop", "retry", "review", "retry_delivery")),
+                                       "повторить задание или доставку. Причина прерывания видна в get_operation_status.",
+                                       dict(job_id=ID, command=choice("cancel", "stop", "retry", "retry_delivery")),
                                        ("job_id", "command"), (access.JOB_RUN,), True),
     "list_dispatcher_schedules": Tool("schedules", "Показать расписания. Групповое расписание доступно "
                                      "при наличии права просмотра на каждую входящую в него базу.",
@@ -274,8 +277,9 @@ def read_schedules(db, token, rights):
             if not all(permits_base(token, base_id, rights) for base_id in item["base_ids"]):
                 continue
             item["enabled"] = bool(item["enabled"])
-            items.append(item)
-    return {"schedules": sorted(items, key=lambda item: (item["time"], item.get("name", ""), item["id"]))}
+            items.append(scheduler.describe(db,item))
+    return {"server_now": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "schedules": sorted(items, key=lambda item: (item["time"], item.get("name", ""), item["id"]))}
 
 
 def base_settings(db, base_id):
@@ -376,8 +380,11 @@ def read(desk, token, name, spec, args):
         if "base_id" in args:
             require_bases(active, [args["base_id"]], spec.rights)
         if name == "list_managed_infobases":
-            rows = db.execute("SELECT id,name,kind FROM bases ORDER BY name COLLATE NOCASE,id")
+            rows = db.execute("""SELECT b.id,b.name,b.kind FROM bases b JOIN registry_bases r ON r.base_id=b.id
+                                 ORDER BY b.name COLLATE NOCASE,b.id""")
             return {"infobases": [dict(row) for row in rows if permits_base(active, row["id"], spec.rights)]}
+        if name == "preview_infobase_unregistration":
+            return desk.base_removal_preview(db,args["base_id"])
         if name == "list_registry_groups":
             return {"groups": registry.groups(db)}
         if name == "list_operation_types":
@@ -448,6 +455,8 @@ def write(desk, token, name, spec, args):
         ids.extend(args.get("base_ids", ()))
         if spec.rights:
             require_bases(active, ids, spec.rights)
+        for base_id in ids:
+            desk.require_active_base(db,base_id)
         if name in ("queue_infobase_operation", "queue_infobase_batch"):
             extra_tool = {"restore_new": "register_infobase", "import_backup": "import_infobase_backup"}.get(args["action"])
             if extra_tool:
@@ -478,7 +487,7 @@ def write(desk, token, name, spec, args):
         return registry_change(desk, dict(args), guard)
     if name == "manage_dispatcher_profile":
         return profile_change(desk, args, guard)
-    if name in ("edit_registered_infobase", "unregister_infobase", "set_infobase_settings"):
+    if name in ("edit_registered_infobase", "set_infobase_settings"):
         data["id"] = data.pop("base_id")
     if name == "queue_infobase_operation":
         url = "/api/backups/restore-new" if args["action"] == "restore_new" else "/api/jobs"
@@ -489,7 +498,7 @@ def write(desk, token, name, spec, args):
         return desk.post("/api/jobs", data | {"action": "import_backup"}, guard=guard)
     if name == "control_infobase_operation":
         url = {"cancel": "/api/jobs/cancel", "stop": "/api/jobs/stop", "retry": "/api/jobs/requeue",
-               "review": "/api/jobs/review", "retry_delivery": "/api/delivery/retry"}[args["command"]]
+               "retry_delivery": "/api/delivery/retry"}[args["command"]]
         return desk.post(url, {"id": args["job_id"], "confirm": True}, guard=guard)
     if name == "change_dispatcher_schedule":
         with desk.db() as db:
@@ -504,7 +513,6 @@ def write(desk, token, name, spec, args):
     url = {
         "register_infobase": "/api/bases",
         "edit_registered_infobase": "/api/bases/edit",
-        "unregister_infobase": "/api/bases/remove",
         "save_dispatcher_schedule": "/api/group-schedules/edit" if "id" in args else "/api/group-schedules",
         "save_archive_storage": "/api/archive-storages/edit" if "id" in args else "/api/archive-storages",
         "remove_archive_storage": "/api/archive-storages/remove",

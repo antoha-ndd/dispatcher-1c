@@ -1,6 +1,10 @@
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -129,6 +133,33 @@ class ComPriorityTests(unittest.TestCase):
         wait.assert_called_once()
         self.assertFalse((self.root/"session-recovery.json").exists())
 
+    def test_com_replaces_existing_session_lock_and_preserves_separate_job_restriction(self):
+        access=dict(agent="server:1540",ras="",port=1541,user="",password="")
+        policy=dict(server_1c=access,session_mode="platform",session_message="Обслуживание")
+        state=dict(ConnectDenied=True,SessionsDenied=True,ScheduledJobsDenied=True,DeniedMessage="Исходная")
+        with patch.object(com_bridge,"call",side_effect=[dict(state=state,identity="demo"),True,True]) as call:
+            with maintenance.session_guard(self.base,self.platform,policy,self.root,lambda _:None,block_only=True) as base:
+                self.assertTrue(base["permission_code"])
+                self.assertEqual(call.call_args.kwargs["previous"],state)
+        restored=call.call_args.kwargs["previous"]
+        self.assertFalse(restored["ConnectDenied"])
+        self.assertFalse(restored["SessionsDenied"])
+        self.assertTrue(restored["ScheduledJobsDenied"])
+
+    def test_ras_replaces_existing_session_lock(self):
+        access=dict(agent="server:1540",ras="server:1545",port=1541,user="",password="")
+        policy=dict(server_1c=access,session_mode="terminate",session_message="Обслуживание")
+        original={"sessions-deny":"on","scheduled-jobs-deny":"off","denied-message":"Исходная"}
+        locked={"sessions-deny":"on","scheduled-jobs-deny":"on",
+                "denied-message":f"Обслуживание [Диспетчер {self.root.name}]"}
+        restored={**original,"sessions-deny":"off"}
+        with (patch.object(maintenance,"cluster_target",return_value=("--cluster=1","--infobase=2")),
+              patch.object(maintenance,"rac",side_effect=[[original],[original],[],[locked],[locked],[],[restored]]) as rac):
+            with maintenance.session_guard(self.base,self.platform,policy,self.root,lambda _:None,block_only=True) as base:
+                self.assertTrue(base["permission_code"])
+        self.assertIn("--sessions-deny=off",rac.call_args_list[-2].args)
+        self.assertIn("--scheduled-jobs-deny=off",rac.call_args_list[-2].args)
+
     def test_force_stop_during_cluster_lock_restores_sessions_before_returning(self):
         access=dict(agent="server:1540",ras="",port=1541,user="",password="")
         policy=dict(server_1c=access,session_mode="platform",session_message="Обслуживание")
@@ -222,6 +253,123 @@ class ComPriorityTests(unittest.TestCase):
         self.assertEqual(result, self.metadata)
         difference.assert_called_once()
         metadata.assert_called_once()
+
+    def test_slow_server_login_gets_time_to_close_for_background_and_job_reads(self):
+        desk = app.Desk(self.root / "profile")
+        desk.default = self.platform
+        ident = desk.post("/api/bases", self.base)["id"]
+
+        def slow_login(platform, operation, *, timeout, **fields):
+            self.assertEqual(operation, "metadata")
+            if timeout < 78:
+                raise com_bridge.Unavailable("Процесс остановлен во время входа")
+            return self.metadata
+
+        with (patch.object(com_bridge, "call", side_effect=slow_login) as com,
+              patch.object(engine, "designer") as designer):
+            self.assertTrue(desk.refresh_configuration())
+            self.assertFalse(desk.refresh_configuration())
+            self.assertEqual(desk.read_job_configuration({"base_id": ident}, self.root), self.metadata)
+            self.assertEqual(com.call_count, 2)
+            designer.assert_not_called()
+        self.assertEqual(engine.infobase_com_timeout(self.base, 600), 600)
+        self.assertEqual(engine.infobase_com_timeout({"kind":"file"}, 15), 15)
+
+    @unittest.skipUnless(os.name == "nt", "Windows COM")
+    def test_worker_releases_nested_objects_before_process_exit_even_on_error(self):
+        # Use Windows' built-in COM server so this runs without an installed 1C.
+        # Keep references alive after the worker finishes, ruling out GC as the cause.
+        worker = com_bridge.WORKER.read_text(encoding="utf-8")
+        worker = worker.replace("[DispatcherConnector]::Open([string]$request.dll)",
+                                "New-Object -ComObject Scripting.FileSystemObject")
+        worker = worker.replace("Run-Infobase $connector", "Invoke-Probe $connector")
+        probe = r"""
+function Invoke-Probe($connector) {
+    $script:folder = Method $connector 'GetSpecialFolder' @(2)
+    $script:drive = Property $folder 'Drive'
+    $script:entry = New-Object -ComObject Scripting.Dictionary
+    $array = [object[]]::new(2)
+    $array[0] = $entry.PSObject.BaseObject
+    $array[1] = $entry.PSObject.BaseObject
+    [DispatcherConnector]::Track($array)
+    if ($request.error) { throw 'probe error' }
+    return $true
+}
+"""
+        verify = r"""
+foreach ($item in @($drive, $folder, $entry, $connector)) {
+    try {
+        $pointer = [Runtime.InteropServices.Marshal]::GetIUnknownForObject($item)
+        [void][Runtime.InteropServices.Marshal]::Release($pointer)
+        throw 'COM reference is still alive'
+    } catch {
+        if ($_.Exception.GetBaseException() -isnot [Runtime.InteropServices.InvalidComObjectException]) { throw }
+    }
+}
+"""
+        path = self.root / "probe.ps1"
+        path.write_text(probe + worker + verify, encoding="utf-8-sig")
+        for error in (False, True):
+            with self.subTest(error=error):
+                result = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                     "& ([ScriptBlock]::Create([IO.File]::ReadAllText('" + str(path).replace("'", "''") + "')))"],
+                    input=json.dumps(dict(operation="probe", error=error)).encode("ascii"),
+                    capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reply = json.loads(result.stdout)
+                self.assertEqual(reply.get("error") if error else reply.get("value"), "probe error" if error else True)
+
+    def test_failed_background_refresh_retains_designer_limit_and_avoids_login_loop(self):
+        desk = app.Desk(self.root / "profile")
+        desk.default = self.platform
+        ident = desk.post("/api/bases", self.base)["id"]
+        with (patch.object(com_bridge, "call", side_effect=com_bridge.Unavailable("timeout")) as com,
+              patch.object(engine, "configuration_difference", side_effect=ValueError("busy")) as native):
+            self.assertTrue(desk.refresh_configuration())
+            self.assertEqual(native.call_args.kwargs["timeout"], 15)
+            with desk.db() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM designer_reservations").fetchone())
+                db.execute("UPDATE configuration_attempts SET attempted=? WHERE base_id=?", (time.time()-301, ident))
+            self.assertFalse(desk.refresh_configuration())
+            com.assert_called_once()
+            with desk.db() as db:
+                db.execute("UPDATE configuration_attempts SET attempted=0 WHERE base_id=?", (ident,))
+            self.assertTrue(desk.refresh_configuration())
+
+    def test_slow_refresh_reserves_one_base_without_blocking_another(self):
+        desk = app.Desk(self.root / "profile")
+        desk.default = self.platform
+        first = desk.post("/api/bases", self.base)["id"]
+        other = desk.post("/api/bases", dict(self.base, name="Other", connection=r"server\Other"))["id"]
+        entered, release, started = threading.Event(), threading.Event(), threading.Event()
+        seen = []
+
+        def slow_login(*args, **fields):
+            entered.set()
+            release.wait(10)
+            return self.metadata
+
+        def run(job, current):
+            seen.append(job["base_id"])
+            started.set()
+
+        with (patch.object(com_bridge, "call", side_effect=slow_login),
+              patch.object(desk, "run_queued_job", side_effect=run)):
+            worker = threading.Thread(target=desk.worker)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                for ident in (first, other):
+                    desk.post("/api/jobs", dict(base_id=ident, action="check"))
+                self.assertTrue(started.wait(5))
+                self.assertEqual(seen, [other])
+            finally:
+                desk.stopping.set()
+                desk.wake.set()
+                release.set()
+                worker.join(10)
+        self.assertFalse(worker.is_alive())
 
     def test_positive_com_pending_flag_skips_designer(self):
         with (patch.object(com_bridge, "call", return_value=True),

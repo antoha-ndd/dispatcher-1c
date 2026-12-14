@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from app import Desk, package_file_present
 from engine import compatible, designer, package_info, sha
 import job_control
+import job_reports
 import releases
 import update_policy
 from job_reports import read_log
@@ -30,6 +31,22 @@ class DispatcherTests(unittest.TestCase):
             self.desk = Desk(self.root)
         self.base = self.desk.post("/api/bases", {
             "name": "Учебная база", "kind": "file", "connection": str(self.root / "demo")})["id"]
+
+    def test_delivery_notice_tracks_failed_and_delayed_jobs(self):
+        old=time.time()-49*3600
+        with self.desk.db() as db:
+            db.executemany("""INSERT INTO deliveries(job_id,path,destination,status,attempts,created,due,message)
+                VALUES (?, '', '', ?, 0, ?, ?, '')""",
+                [(name,status,created,time.time()+3600) for name,status,created in (
+                    ("cancelled","cancelled",old),
+                    ("done","delivered",old),
+                    ("delayed","pending",old),
+                    ("failed","error",time.time()),
+                    ("new","pending",time.time()))])
+        for live in (False,True):
+            state=self.desk.state(live=live)
+            self.assertTrue(state["cloud_problem"])
+            self.assertEqual(state["delivery_problems"],["delayed","failed"])
 
     def test_journal_filters_the_whole_history_before_pagination(self):
         other = self.desk.post("/api/bases", dict(name="Вторая база", kind="file",
@@ -74,7 +91,7 @@ class DispatcherTests(unittest.TestCase):
             guard.assert_not_called()
             drain=Mock()
             guard.return_value=nullcontext({"drain_sessions":drain,"permission_code":"fixture"})
-            for action in ("update_latest","check","backup","publication_publish"):
+            for action in ("update_latest","verify_db","backup","publication_publish"):
                 queued=dict(id=action,base_id=base_id,action=action,args="{}")
                 with self.desk.job_sessions(queued,self.root/action) as active:
                     self.assertTrue(active["sessions_prepared"])
@@ -98,7 +115,7 @@ class DispatcherTests(unittest.TestCase):
         base_id=self.desk.post("/api/bases",card)["id"]
         with self.desk.db() as db:
             db.execute("INSERT INTO jobs(id,base_id,action,status,args) VALUES ('job',?,'check','queued','{}')",(base_id,))
-        for status in ("queued","running","interrupted"):
+        for status in ("queued","running"):
             with self.subTest(status=status):
                 with self.desk.db() as db:
                     db.execute("UPDATE jobs SET status=? WHERE id='job'",(status,))
@@ -106,10 +123,21 @@ class DispatcherTests(unittest.TestCase):
                 self.desk.post("/api/update/policy",dict(scope="base",owner=base_id,values=dict(check_before="logical")))
                 with self.assertRaisesRegex(ValueError,"завершите задания"):
                     self.desk.post("/api/bases/edit",dict(card,id=base_id,connection=r"server\other"))
-                with self.assertRaisesRegex(ValueError,"завершите задания"):
-                    self.desk.post("/api/bases/remove",dict(id=base_id))
+                preview=self.desk.post("/api/bases/remove-preview",dict(id=base_id))
+                self.assertTrue(preview["allowed"])
+                self.assertEqual(preview["jobs"][0]["id"],"job")
+                archive=dict(id=base_id,confirm=True,connection=card["connection"])
+                self.desk.post("/api/bases/remove",archive)
+                self.assertNotIn(base_id,[row["id"] for row in self.desk.state()["bases"]])
                 with self.desk.db() as db:
                     self.assertEqual(db.execute("SELECT status FROM jobs WHERE id='job'").fetchone()[0],status)
+                restarted=Desk(self.root) if status!="running" else self.desk
+                self.assertNotIn(base_id,[row["id"] for row in restarted.state()["bases"]])
+                if status=="queued":
+                    self.assertEqual(restarted.claim_job()[0]["id"],"job")
+                with self.assertRaisesRegex(ValueError,"в архиве"):
+                    self.desk.post("/api/jobs",dict(base_id=base_id,action="inspect"))
+                self.desk.post("/api/bases/restore-card",archive)
         with self.desk.db() as db:
             db.execute("INSERT INTO designer_reservations VALUES (?)",(base_id,))
         self.desk.post("/api/bases/edit",dict(card,id=base_id,name="Новое имя",force_terminate_sessions=False))
@@ -304,7 +332,7 @@ class DispatcherTests(unittest.TestCase):
         report=self.desk.detail(job)
         self.assertEqual(report["job"]["status"],"interrupted")
         self.assertIn("принудительно остановлена",report["job"]["message"])
-        self.assertIn("Начало сеансов разблокировано",report["log"])
+        self.assertIn("Исходное состояние блокировки сеансов подтверждено",report["log"])
         self.assertFalse(lock.exists())
         self.assertFalse((self.root/"jobs"/job/"session-recovery.json").exists())
         self.assertFalse(report["artifacts"])
@@ -380,19 +408,31 @@ class DispatcherTests(unittest.TestCase):
         self.assertFalse(supervisor.is_alive())
         self.assertEqual(self.desk.state()["job_workers"],2)
 
-    def test_interrupted_operation_needs_review_before_retry(self):
-        job = self.desk.post("/api/jobs", {"base_id": self.base, "action": "check"})["id"]
+    def test_interrupted_operation_does_not_block_retry_after_restart(self):
+        job=self.desk.post("/api/jobs",dict(base_id=self.base,action="check"))["id"]
+        self.assertEqual(self.desk.claim_job()[0]["id"],job)
+        restarted=Desk(self.root)
+        retry=restarted.post("/api/jobs/requeue",dict(id=job))["id"]
+        self.assertEqual(restarted.claim_job()[0]["id"],retry)
+        self.assertEqual(restarted.detail(job)["job"]["status"],"interrupted")
+        self.assertIsNone(restarted.detail(job)["job"].get("interruption"))
+        with self.assertRaisesRegex(ValueError,"Неизвестная операция"):
+            restarted.post("/api/jobs/review",dict(id=job,confirm=True))
+
+    def test_interrupted_update_does_not_block_batch_maintenance(self):
+        other=self.desk.post("/api/bases",dict(name="Другая база",kind="file",
+                                             connection=str(self.root/"other")))["id"]
+        failed="a"*32
         with self.desk.db() as db:
-            db.execute("UPDATE jobs SET status='running' WHERE id=?", (job,))
-        restarted = Desk(self.root)
-        report_path=self.root/"jobs"/job/"report.json"
-        self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["job"]["status"],"interrupted")
-        with self.assertRaises(ValueError):
-            restarted.post("/api/jobs", {"base_id": self.base, "action": "check"})
-        restarted.post("/api/jobs/review", {"id": job})
-        restarted.post("/api/jobs", {"base_id": self.base, "action": "check"})
-        self.assertEqual(restarted.detail(job)["job"]["status"], "reviewed")
-        self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["job"]["status"],"reviewed")
+            db.execute("INSERT INTO jobs VALUES (?,?,?,'update_latest','interrupted',NULL,NULL,'Тайм-аут','{}')",
+                       (failed,self.base,"Учебная база"))
+        ids=self.desk.post("/api/jobs/batch",dict(base_ids=[self.base,other],action="verify_db"))["ids"]
+        for identifier in ids:
+            job=self.desk.claim_job()[0]
+            self.assertEqual(job["id"],identifier)
+            self.desk.finish_job(job,"success","Готово")
+        self.assertEqual(self.desk.detail(failed)["job"]["status"],"interrupted")
+        self.assertIsNone(self.desk.claim_job())
 
     def test_restore_cannot_select_another_base(self):
         with self.desk.db() as db:
@@ -413,22 +453,8 @@ class DispatcherTests(unittest.TestCase):
         job=self.desk.post("/api/jobs",dict(base_id=self.base,action="check"))["id"]
         current=dict(Name="УчебнаяКонфигурация",Version="1.1",Vendor="Test")
 
-        state=dict(ConnectDenied=False,SessionsDenied=False,ScheduledJobsDenied=True)
-        permission_code=""
         def delayed_com(platform, operation, *, timeout=60, **credentials):
-            nonlocal permission_code
-            if operation=="cluster_probe":
-                return dict(state=state,identity="demo")
-            if operation=="cluster_lock":
-                permission_code=credentials["permission_code"]
-                return True
-            if operation=="cluster_sessions":
-                return []
-            if operation=="cluster_restore":
-                self.assertEqual(credentials["previous"]["ScheduledJobsDenied"],True)
-                return True
-            self.assertTrue(permission_code)
-            self.assertEqual(credentials["permission_code"],permission_code)
+            self.assertFalse(credentials.get("permission_code"))
             if timeout < 78:
                 raise TimeoutExpired("COM 1С", timeout)
             return True if operation=="ping" else current
@@ -436,13 +462,12 @@ class DispatcherTests(unittest.TestCase):
         with patch("com_bridge.call",side_effect=delayed_com) as connector:
             self.desk.tick()
         self.assertEqual([call.args[1] for call in connector.call_args_list],
-                         ["cluster_probe","cluster_lock","cluster_sessions","ping","metadata","cluster_restore"])
+                         ["ping","metadata"])
         base=next(base for base in self.desk.state()["bases"] if base["id"]==self.base)
         self.assertEqual((base["config_name"],base["config_version"]),(current["Name"],current["Version"]))
         detail=self.desk.detail(job)
         self.assertEqual(detail["job"]["status"],"success")
         self.assertEqual(detail["facts"]["applied_version"],current["Version"])
-        self.assertNotIn(permission_code,str(detail))
 
     def test_metadata_read_failure_warns_and_keeps_last_known_version(self):
         self.desk.default=str(Path(__file__).resolve())
@@ -461,7 +486,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.desk.state()["bases"][0]["config_version"],"1.1")
         self.assertFalse((folder/"1Cv8.cdn").exists())
 
-    def test_backup_error_removes_owned_file_lock_and_preserves_a_manual_lock(self):
+    def test_backup_replaces_existing_file_lock_and_releases_it_on_error(self):
         self.desk.default=str(Path(__file__).resolve())
         location=self.root/"demo"
         location.mkdir()
@@ -482,10 +507,11 @@ class DispatcherTests(unittest.TestCase):
 
         lock.write_bytes(b"manual lock")
         job=self.desk.post("/api/jobs",dict(base_id=self.base,action="backup"))["id"]
-        with patch("engine.make_dump") as dump:
+        with patch("engine.make_dump",side_effect=fail_dump) as dump, patch.object(self.desk,"read_job_configuration"):
             self.desk.tick()
-        dump.assert_not_called()
-        self.assertEqual(lock.read_bytes(),b"manual lock")
+        dump.assert_called_once()
+        self.assertFalse(lock.exists())
+        self.assertIn("Исходная блокировка сеансов заменена",self.desk.detail(job)["log"])
         self.assertEqual(self.desk.detail(job)["job"]["status"],"error")
 
     def test_interrupted_file_job_can_restore_its_session_lock(self):
@@ -494,18 +520,21 @@ class DispatcherTests(unittest.TestCase):
         location.mkdir()
         (location/"1Cv8.1CD").touch()
         lock=location/"1Cv8.cdn"
-        job=self.desk.post("/api/jobs",dict(base_id=self.base,action="check"))["id"]
-        with (patch("engine.try_com",return_value=True),patch.object(self.desk,"read_job_configuration"),
+        job=self.desk.post("/api/jobs",dict(base_id=self.base,action="verify_db"))["id"]
+        with (patch("engine.designer",return_value=""),patch.object(self.desk,"read_job_configuration"),
               patch("maintenance.restore_sessions",side_effect=OSError("Файл временно недоступен")) as restore,
               patch("maintenance.time.sleep")):
             self.desk.tick()
         self.assertEqual(restore.call_count,3)
         self.assertEqual(self.desk.detail(job)["job"]["status"],"interrupted")
         self.assertTrue(lock.is_file())
-        with patch.object(self.desk,"read_job_configuration"):
-            self.desk.post("/api/jobs/review",{"id":job})
+        self.assertTrue(self.desk.detail(job)["job"]["maintenance_recovery"])
+        with patch.object(self.desk,"read_job_configuration") as check:
+            self.desk.post("/api/jobs/restore-maintenance",{"id":job})
+        check.assert_not_called()
         self.assertFalse(lock.exists())
-        self.assertEqual(self.desk.detail(job)["job"]["status"],"reviewed")
+        self.assertFalse(self.desk.detail(job)["job"]["maintenance_recovery"])
+        self.assertEqual(self.desk.detail(job)["job"]["status"],"interrupted")
 
     def test_package_check_deletes_missing_rows_and_keeps_unverified_files(self):
         present,missing,unverified=(self.root/name for name in ("present.cf","missing.cfu","EF_hidden.cfe"))
@@ -649,6 +678,74 @@ class DispatcherTests(unittest.TestCase):
         route=chain.call_args.args[3] if chain.called else []
         return self.desk.detail(job)["job"],route
 
+    def test_batch_update_uses_inherited_sql_backup_once_per_chain(self):
+        import archive_storage
+        initial, first, final="1.0.0.0","1.0.1.0","1.0.2.0"
+        self.release(first,initial)
+        self.release(final,first)
+        platform=self.root/"8.3.27.2074"/"bin"/"1cv8.exe"
+        platform.parent.mkdir(parents=True)
+        platform.touch()
+        self.desk.default=str(platform)
+        profile=self.desk.post("/api/sql-profiles",dict(name="Тест",kind="postgres",host="db"))["id"]
+        server=self.desk.post("/api/bases",dict(name="Серверная",kind="server",connection=r"cluster\demo",
+                                               sql_profile_id=profile,run_bsp=False,force_terminate_sessions=False))["id"]
+        self.desk.post("/api/backup-policy",dict(backup_method="sql"))
+        file_base=self.root/"demo"
+        file_base.mkdir()
+        (file_base/"1Cv8.1CD").touch()
+        self.desk.post("/api/bases/edit",dict(id=self.base,name="Учебная база",kind="file",
+                                             connection=str(file_base),run_bsp=False))
+        with self.desk.db() as db:
+            db.execute("UPDATE settings SET value=? WHERE key='delivery'",(str(self.root/"delivery"),))
+        for rollback in (False,True):
+            with self.subTest(rollback=rollback):
+                versions={server:initial,self.base:initial}
+                phases=[]
+                def metadata(base,*args,**kwargs):
+                    return dict(Name="Demo",Version=versions[base["id"]],Vendor="Publisher")
+                def native(base,folder):
+                    self.assertEqual((base["sql_kind"],base["sql_database"]),("postgres","verified_db"))
+                    phases.append((base["id"],"sql",versions[base["id"]]))
+                    target=folder/"database.pgdump"
+                    target.write_bytes(b"fixture")
+                    return target
+                def dump(base,platform,folder,tag,kind="dt"):
+                    phases.append((base["id"],"dt",versions[base["id"]]))
+                    target=folder/(tag+"."+kind)
+                    target.write_bytes(b"fixture")
+                    return target
+                def designer(base,platform,options,folder,step):
+                    self.assertEqual(step,"update")
+                    version=Path(options[1]).read_text()
+                    versions[base["id"]]=version
+                    phases.append((base["id"],"update",version))
+                ids=self.desk.post("/api/jobs/batch",dict(base_ids=[server,self.base],action="update_chain",
+                    confirm=True,override=dict(backup_before=True,rollback=rollback)))["ids"]
+                with (patch("engine.applied_configuration",side_effect=metadata),
+                      patch("maintenance.registered_database",return_value="verified_db") as registered,
+                      patch("native_backups.database_backup",side_effect=native),
+                      patch("engine.pending_changes",return_value=False),
+                      patch("engine.make_dump",side_effect=dump),
+                      patch("engine.designer",side_effect=designer)):
+                    for identifier in ids:
+                        job,_=self.desk.claim_job()
+                        self.assertEqual(job["id"],identifier)
+                        status,message,_=self.desk.run_job(job,session={"sessions_prepared":True})
+                        self.assertEqual(status,"success",message)
+                registered.assert_called_once()
+                self.assertEqual(phases,[(server,"sql",initial)]+
+                    ([(server,"dt",initial)] if rollback else [])+
+                    [(server,"update",first),(server,"update",final),(self.base,"dt",initial),
+                     (self.base,"update",first),(self.base,"update",final)])
+                summary=self.desk.detail(ids[0])
+                self.assertEqual([row["kind"] for row in summary["artifacts"]],
+                                 ["pgdump","dt"] if rollback else ["pgdump"])
+                self.assertTrue(summary["deliveries"][0]["file"].endswith(".pgdump"))
+                with self.desk.db() as db:
+                    rows=archive_storage.archives(db,[server],job_id=ids[0],latest=True).fetchall()
+                self.assertEqual([row["kind"] for row in rows],["pgdump"])
+
     def test_update_chain_archives_once_and_rolls_back_to_its_initial_version(self):
         initial, first, final = "1.0.0.0", "1.0.1.0", "1.0.2.0"
         self.release(first,initial)
@@ -739,6 +836,76 @@ class DispatcherTests(unittest.TestCase):
         download.assert_not_called()
         self.assertEqual(job["status"],"success")
         self.assertEqual(route,[earlier,target])
+
+    def rejected_update(self,package,*,applied="1.0.0.0",platform=None):
+        error="Ошибка формата потока\nНевозможно выполнение обновления конфигурации в командном режиме"
+        with self.desk.db() as db:
+            base=dict(db.execute("SELECT * FROM bases WHERE id=?",(self.base,)).fetchone())
+            job_id=self.desk.enqueue(db,base,"update",{})
+            db.execute("UPDATE jobs SET status='error', message=? WHERE id=?",(error,job_id))
+        folder=self.root/"jobs"/job_id
+        folder.mkdir(parents=True)
+        job_reports.event(folder,"start",location=base["connection"],
+                          platform=str(platform or self.root/"8.3.27.2074"/"bin"/"1cv8.exe"))
+        with job_reports.step(folder,"Загрузка обновления",method="Конфигуратор",code="update") as step:
+            step.update(status="error",exit_code=0,platform_result="1",output=error)
+        job_reports.event(folder,"facts",configuration="Demo",supplier="Publisher",package_kind="CFU",
+                          applied_version=applied,source_version="1.0.0.0",target_version=package["version"],
+                          input_sha256=sha(Path(package["path"])))
+        return job_id
+
+    def test_latest_bypasses_rejected_cfu_only_for_the_failing_source_release(self):
+        interim=self.release("1.0.1.0","1.0.0.0")
+        target=self.release("1.0.2.0","1.0.0.0;1.0.1.0")
+        self.rejected_update(target)
+        self.enable_its()
+        offered=dict(configurationVersion=target["version"],programVersionUin="target",upgradeSequence=["direct"])
+        with (patch("releases.latest",return_value=offered),
+              patch("releases.request",return_value=dict(configurationUpdateDataList=[self.its_item(target)])),
+              patch("engine.pending_changes",return_value=False)):
+            job,route=self.execute_latest()
+        self.assertEqual(job["status"],"success")
+        self.assertEqual(route,[interim,target])
+        self.assertIn("обходной маршрут",job["message"])
+        self.assertEqual(self.desk.detail(job["id"])["facts"]["skipped_update_transitions"],"1.0.0.0 → 1.0.2.0")
+
+    def test_latest_without_a_bypass_warns_and_does_not_repeat_the_same_cfu(self):
+        target=self.release("1.0.2.0","1.0.0.0")
+        self.rejected_update(target)
+        copy=Path(target["path"]).parent.with_name("fresh")
+        copy.mkdir()
+        for path in Path(target["path"]).parent.iterdir():
+            (copy/path.name).write_bytes(path.read_bytes())
+        self.desk.post("/api/packages",dict(path=str(copy/"1cv8.cfu")))
+        with patch("releases.latest",return_value={}):
+            job,route=self.execute_latest()
+        self.assertEqual(job["status"],"warning")
+        self.assertEqual(route,[])
+        self.assertIn("Обходного маршрута",job["message"])
+        Path(target["path"]).write_bytes(b"Replacement with a different checksum")
+        with patch("releases.latest",return_value={}), patch("engine.pending_changes",return_value=False):
+            job,route=self.execute_latest()
+        self.assertEqual(job["status"],"success")
+        self.assertEqual(route,[target])
+
+    def test_latest_does_not_use_failure_history_from_a_different_applied_state(self):
+        target=self.release("1.0.2.0","1.0.0.0")
+        self.rejected_update(target,applied="")
+        self.rejected_update(target,platform=self.root/"other-platform"/"1cv8.exe")
+        with patch("releases.latest",return_value={}):
+            job,route=self.execute_latest()
+        self.assertEqual(job["status"],"success")
+        self.assertEqual(route,[target])
+
+    def test_latest_does_not_start_a_bypass_when_the_base_has_pending_changes(self):
+        self.release("1.0.1.0","1.0.0.0")
+        target=self.release("1.0.2.0","1.0.0.0;1.0.1.0")
+        self.rejected_update(target)
+        with patch("releases.latest",return_value={}), patch("engine.pending_changes",return_value=True):
+            job,route=self.execute_latest()
+        self.assertEqual(job["status"],"error")
+        self.assertEqual(route,[])
+        self.assertIn("неприменённые изменения",job["message"])
 
     def test_its_route_wins_over_a_complete_shorter_local_chain(self):
         self.release("1.0.1.0","1.0.0.0")

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import tempfile
 import threading
@@ -463,14 +464,15 @@ def restore_sessions(base, platform, access, recovery):
 def cleanup_sessions(base, platform, access, recovery, log):
     for attempt in range(3):
         try:
-            with job_control.cleanup():
+            with job_control.cleanup(), job_reports.step(recovery.parent,"Восстановление исходной блокировки сеансов",
+                                                         code="restore_sessions",attempt=attempt+1):
                 restore_sessions(base,platform,access,recovery)
             break
         except (OSError,ValueError) as exc:
             if attempt==2:
                 raise ValueError(f"Не удалось подтвердить снятие блокировки сеансов. {exc}") from exc
             time.sleep(1)
-    log("Начало сеансов разблокировано.")
+    log("Исходное состояние блокировки сеансов подтверждено.")
 
 
 @contextmanager
@@ -488,12 +490,21 @@ def file_session_lock(base, folder, log, message):
         staged.write_bytes(payload)
         recovery.write_text(json.dumps(saved,ensure_ascii=False),encoding="utf-8")
         try:
-            # Windows rename is atomic and refuses to replace an existing session lock.
-            staged.rename(path)
-        except OSError as exc:
+            try:
+                existing=path.lstat()
+            except FileNotFoundError:
+                # A new lock that appears here must not be overwritten.
+                staged.rename(path)
+            else:
+                if not stat.S_ISREG(existing.st_mode) or getattr(existing,"st_file_attributes",0) & 0x400:
+                    raise ValueError("Файл блокировки сеансов перенаправлен или имеет неподдерживаемый тип.")
+                job_control.check()
+                if path.lstat() != existing:
+                    raise ValueError("Блокировка сеансов изменилась во время подготовки.")
+                staged.replace(path)
+                log("Исходная блокировка сеансов заменена блокировкой задания.")
+        except (OSError,ValueError,job_control.Interrupted):
             recovery.unlink()
-            if isinstance(exc,FileExistsError):
-                raise ValueError("В файловой базе уже установлена блокировка сеансов.") from exc
             raise
         try:
             log("Начало сеансов файловой базы заблокировано.")
@@ -575,12 +586,11 @@ def _ras_lock_state(base,platform,access,target):
 @contextmanager
 def _com_session_lock(base, platform, policy, folder, log, params, probe, *, block_only):
     previous = probe["state"]
-    if previous["ConnectDenied"] or previous["SessionsDenied"]:
-        raise ValueError("В базе уже установлена блокировка сеансов.")
+    had_session_lock=previous["ConnectDenied"] or previous["SessionsDenied"]
     recovery = folder / "session-recovery.json"
     message = f"{policy['session_message']} [Диспетчер {folder.name}]"
     token = secrets.token_hex(16)
-    saved_previous = dict(previous)
+    saved_previous = dict(previous,ConnectDenied=False,SessionsDenied=False)
     old_code = saved_previous.pop("PermissionCode", "")
     if old_code:
         saved_previous["PermissionCodeProtected"] = base64.b64encode(engine.protect(old_code.encode())).decode()
@@ -600,7 +610,8 @@ def _com_session_lock(base, platform, policy, folder, log, params, probe, *, blo
     try:
         try:
             # Wait for the lock write to settle before attempting to restore it.
-            with job_control.cleanup():
+            with job_control.cleanup(), job_reports.step(folder,"Установка блокировки сеансов",method="COM",
+                                                         code="cluster_lock"):
                 com_bridge.call(platform,"cluster_lock",**params,message=message,permission_code=token,
                                 previous=previous,identity=probe["identity"])
         except com_bridge.Unavailable as exc:
@@ -608,11 +619,13 @@ def _com_session_lock(base, platform, policy, folder, log, params, probe, *, blo
             log(f"Блокировка через COM недоступна. {exc}")
             yield None
             return
-        except com_bridge.OutcomeUnknown:
-            raise
+        except com_bridge.OutcomeUnknown as exc:
+            raise com_bridge.OutcomeUnknown(f"Блокировка сеансов через COM: {exc}") from exc
         except com_bridge.OperationError:
             recovery.unlink()
             raise
+        if had_session_lock:
+            log("Исходная блокировка сеансов заменена блокировкой задания через COM.")
         log("Новые сеансы и регламентные задания ограничены через COM.")
         job_control.check()
         if not block_only:
@@ -653,8 +666,9 @@ def session_guard(base,platform,policy,folder,log,*,block_only=False):
     if mode=="terminate":
         ras_access=session_ras_access(base,access)
         try:
-            target=cluster_target(base,platform,ras_access)
-            previous=_ras_lock_state(base,platform,ras_access,target)
+            with job_reports.step(folder,"Чтение исходных настроек сеансов",method="RAS",code="session_state"):
+                target=cluster_target(base,platform,ras_access)
+                previous=_ras_lock_state(base,platform,ras_access,target)
         except (OSError,ValueError) as exc:
             log(f"RAS недоступен для начала обслуживания. Проверяется COM. {exc}")
         else:
@@ -664,7 +678,8 @@ def session_guard(base,platform,policy,folder,log,*,block_only=False):
             return
     try:
         params = _cluster_parameters(base, access)
-        initial = com_bridge.call(platform, "cluster_sessions" if mode_read_only else "cluster_probe", **params)
+        with job_reports.step(folder,"Проверка состояния сеансов",method="COM",code="session_probe"):
+            initial = com_bridge.call(platform, "cluster_sessions" if mode_read_only else "cluster_probe", **params)
         if mode_read_only:
             deadline=time.monotonic()+policy["session_wait"]*60
             current = _wait_sessions(lambda: com_bridge.call(platform, "cluster_sessions", **params),
@@ -720,8 +735,11 @@ def prepare_file_sessions(base,policy,log):
 @contextmanager
 def _ras_session_lock(base,platform,access,policy,folder,log,target,previous,*,block_only):
     cluster,infobase=target
-    if previous["sessions-deny"]=="on":
-        raise ValueError("В базе уже установлена блокировка сеансов.")
+    had_session_lock=previous["sessions-deny"]=="on"
+    if had_session_lock:
+        current=_ras_lock_state(base,platform,access,target)
+        if current!=previous:
+            raise ValueError("Блокировка сеансов изменилась во время подготовки.")
     token=secrets.token_hex(16)
     recovery=folder/"session-recovery.json"
     message=f"{policy['session_message']} [Диспетчер {folder.name}]"
@@ -755,6 +773,8 @@ def _ras_session_lock(base,platform,access,policy,folder,log,target,previous,*,b
         locked=_ras_lock_state(base,platform,access,target)
         if (locked["sessions-deny"]!="on" or locked["scheduled-jobs-deny"]!="on" or locked.get("denied-message")!=message):
             raise ValueError("RAS не подтвердил блокировку новых сеансов и регламентных заданий.")
+        if had_session_lock:
+            log("Исходная блокировка сеансов заменена блокировкой задания через RAS.")
         log("Ограничены новые сеансы и регламентные задания через RAS.")
         if not block_only:
             drain(policy,log)

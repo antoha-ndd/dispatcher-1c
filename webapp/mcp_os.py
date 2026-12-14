@@ -579,7 +579,7 @@ def system_events(channel, limit=25, minutes=60, level=0):
     return dict(events=rows)
 
 
-def manage_service(policy, name, action="status", confirm=False):
+def manage_service(policy, name, action="status", confirm=False, *, wait_for_state=False):
     services=policy["services"]
     allowed=services.get(name,())
     if "*" in services:
@@ -603,12 +603,18 @@ def manage_service(policy, name, action="status", confirm=False):
             time.sleep(.25)
         raise ValueError("Служба не достигла ожидаемого состояния за 15 секунд.")
 
+    if wait_for_state and action!="status":
+        pending=state()
+        if pending in (2,3):
+            wait(4 if pending==2 else 1)
     if action in ("stop","restart") and state()!=1:
         execute("sc.exe","stop",name)
-        if action=="restart":
+        if wait_for_state or action=="restart":
             wait(1)
     if action in ("start","restart") and state()!=4:
         execute("sc.exe","start",name)
+        if wait_for_state:
+            wait(4)
     return dict(name=name,state=state())
 
 

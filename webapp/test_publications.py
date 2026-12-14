@@ -38,6 +38,32 @@ class PublicationTests(unittest.TestCase):
     def bind(self, base_id, alias, **settings):
         return self.desk.post("/api/publications", dict(base_id=base_id, alias=alias, server_id=self.server, **settings))
 
+    def test_archiving_published_card_preserves_live_publication_and_reserves_alias(self):
+        self.bind(self.alpha,"alpha",odata=True)
+        deployed=self.dest/"alpha"/"default.vrd"
+        deployed.parent.mkdir(parents=True)
+        deployed.write_bytes(b"live web descriptor")
+        with self.desk.db() as db:
+            db.execute("UPDATE publications SET status='published',saved_vrd=? WHERE base_id=?",
+                       (b"saved descriptor",self.alpha))
+            before=tuple(db.execute("SELECT * FROM publications WHERE base_id=?",(self.alpha,)).fetchone())
+        data=dict(id=self.alpha,connection=r"host\alpha",confirm=True)
+        preview=self.desk.post("/api/bases/remove-preview",{"id":self.alpha})
+        self.assertTrue(preview["allowed"])
+        self.assertTrue(preview["has_publication"])
+        with self.assertRaisesRegex(ValueError,"отключите публикацию"):
+            self.desk.post("/api/publications/remove",{"base_id":self.alpha})
+        self.desk.post("/api/bases/remove",data)
+        self.assertNotIn(self.alpha,self.desk.state()["publications"]["bases"])
+        self.assertEqual(deployed.read_bytes(),b"live web descriptor")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"),"# Apache test configuration\n")
+        with self.assertRaisesRegex(ValueError,"пересекается"):
+            self.bind(self.beta,"alpha")
+        self.desk.post("/api/bases/restore-card",data)
+        self.assertEqual(self.desk.state()["publications"]["bases"][self.alpha]["status"],"published")
+        with self.desk.db() as db:
+            self.assertEqual(tuple(db.execute("SELECT * FROM publications WHERE base_id=?",(self.alpha,)).fetchone()),before)
+
     def test_publication_name_defaults_to_cluster_name(self):
         card=self.desk.post("/api/bases",dict(name="Бухгалтерия транспорта",kind="server",
                                             connection=r"host\ZrkTransport"))["id"]
@@ -76,6 +102,8 @@ class PublicationTests(unittest.TestCase):
     def fake_webinst(self, profile, action, entry, template, folder):
         destination = publications.destination(profile, entry["alias"])
         vrd = destination / "default.vrd"
+        if action=="-delete":
+            self.assertEqual(template,vrd)
         raw = template.read_bytes()
         point = publications.descriptor(raw)
         self.assertEqual(point.get("base"), "/" + entry["alias"])

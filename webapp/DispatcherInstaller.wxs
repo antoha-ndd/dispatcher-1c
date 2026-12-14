@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Product Id="$(var.ProductCode)" Name="Диспетчер 1С" Language="1049" Codepage="1251"
+           Version="$(var.Version)" Manufacturer="Диспетчер 1С"
+           UpgradeCode="$(var.UpgradeCode)">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             SummaryCodepage="1251" />
+    <MediaTemplate EmbedCab="yes" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="Уже установлена более новая версия Диспетчера 1С." />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="PREVIOUSINSTALLFOLDER">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKLM" Key="Software\Dispatcher1C\Installer"
+                      Name="InstallLocation" Type="raw" Win64="yes" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Action="DefaultToPreviousFolder" Value="[PREVIOUSINSTALLFOLDER]"
+                 Before="CostFinalize">PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER</SetProperty>
+    <Property Id="LEGACYDISPATCHERSERVICE" Secure="yes">
+      <RegistrySearch Id="ExistingService" Root="HKLM" Win64="yes" Type="raw"
+                      Key="SYSTEM\CurrentControlSet\Services\Dispatcher1C" Name="ImagePath" />
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Action="DefaultToLegacyFolder" Value="[ProgramFiles64Folder]Dispatcher1C-Service"
+                 Before="DefaultToPreviousFolder">LEGACYDISPATCHERSERVICE AND NOT PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER</SetProperty>
+    <Binary Id="InstallChecks" SourceFile="$(var.Checks)" />
+    <CustomAction Id="CheckDestination" BinaryKey="InstallChecks"
+                  ExeCommand='destination "[INSTALLFOLDER]." "[UILevel]"' Return="check" />
+    <CustomAction Id="CheckPort" BinaryKey="InstallChecks"
+                  ExeCommand='port "[UILevel]"' Return="check" />
+    <CustomAction Id="CheckServiceHealth" BinaryKey="InstallChecks"
+                  ExeCommand='health "$(var.Version)"' Execute="deferred" Impersonate="no"
+                  Return="check" />
+    <CustomAction Id="RestoreLegacyService" BinaryKey="InstallChecks" ExeCommand="restore"
+                  Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="MigrateLegacyService" BinaryKey="InstallChecks" ExeCommand="migrate"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="FinishLegacyMigration" BinaryKey="InstallChecks" ExeCommand="commit"
+                  Execute="commit" Impersonate="no" Return="ignore" />
+    <SetProperty Id="ARPINSTALLLOCATION" Action="SetDispatcherInstallLocation" Value="[INSTALLFOLDER]"
+                 After="CostFinalize" Sequence="execute" />
+    <InstallExecuteSequence>
+      <Custom Action="CheckDestination" After="SetDispatcherInstallLocation">NOT Installed</Custom>
+      <Custom Action="CheckPort" After="CheckDestination">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT LEGACYDISPATCHERSERVICE</Custom>
+      <Custom Action="RestoreLegacyService" Before="MigrateLegacyService">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND LEGACYDISPATCHERSERVICE</Custom>
+      <Custom Action="MigrateLegacyService" Before="StopServices">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND LEGACYDISPATCHERSERVICE</Custom>
+      <Custom Action="FinishLegacyMigration" Before="InstallFinalize">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND LEGACYDISPATCHERSERVICE</Custom>
+      <Custom Action="CheckServiceHealth" After="StartServices">NOT (REMOVE~="ALL") AND (NOT Installed OR REINSTALL)</Custom>
+    </InstallExecuteSequence>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Dispatcher1C">
+          <Component Id="DispatcherService" Guid="13A14DDB-EA15-4AC1-93AB-E77B4BB38A79" Win64="yes">
+            <File Id="DispatcherExe" Source="$(var.Payload)\Dispatcher1C.exe" KeyPath="yes" />
+            <ServiceInstall Id="InstallDispatcher" Name="Dispatcher1C" DisplayName="Диспетчер 1С"
+                            Description="Выполняет обслуживание баз 1С по расписанию."
+                            Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes"
+                            Account="NT AUTHORITY\LocalService" Arguments="--service" />
+            <ServiceControl Id="ControlDispatcher" Name="Dispatcher1C"
+                            Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          </Component>
+          <Component Id="InstallerLocation" Guid="2A7EABCF-5437-4590-A173-07A92476E041" Win64="yes">
+            <CreateFolder>
+              <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FRFX;;;LS)(A;OICI;FRFX;;;BU)" />
+            </CreateFolder>
+            <RegistryValue Root="HKLM" Key="Software\Dispatcher1C\Installer" Name="InstallLocation"
+                           Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+            <util:InternetShortcut Id="DispatcherPanel" Name="Диспетчер 1С" Directory="ProgramMenuFolder"
+                                   Type="url" Target="http://127.0.0.1:8792/" IconFile="[#DispatcherExe]" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="CommonAppDataFolder">
+        <Directory Id="DispatcherProfile" Name="Dispatcher1C-Service">
+          <Component Id="ServiceProfile" Guid="E4B31B6F-437B-4A66-89D5-F2A4F2610914"
+                     Win64="yes" Permanent="yes">
+            <CreateFolder>
+              <PermissionEx Sddl="D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;LS)" />
+            </CreateFolder>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Feature Id="Dispatcher" Title="Диспетчер 1С" Level="1" AllowAdvertise="no">
+      <ComponentRef Id="DispatcherService" />
+      <ComponentRef Id="InstallerLocation" />
+      <ComponentRef Id="ServiceProfile" />
+      <ComponentGroupRef Id="DispatcherFiles" />
+    </Feature>
+
+    <UI>
+      <UIRef Id="WixUI_InstallDir" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog"
+               Value="InstallDirDlg" Order="3">NOT Installed</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog"
+               Value="WelcomeDlg" Order="3">1</Publish>
+    </UI>
+  </Product>
+</Wix>

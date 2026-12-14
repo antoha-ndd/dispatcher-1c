@@ -14,11 +14,14 @@ from zipfile import BadZipFile
 import com_bridge
 import engine
 import mcp_access
+import mcp_cluster
 import mcp_designer
 import mcp_dispatcher
 import mcp_files
+import mcp_jobs
 import mcp_os
 import mcp_scripts
+import mcp_techlog
 from version import VERSION
 
 
@@ -78,6 +81,26 @@ TOOLS = {
 
 
 TOOLS["write_catalog_item"]["annotations"].update(readOnlyHint=False, destructiveHint=True)
+for name, (description, properties, required) in mcp_jobs.SPECS.items():
+    properties = dict(base_id=BASE_ID, **properties)
+    if name in mcp_jobs.WRITES:
+        properties["confirm"] = mcp_dispatcher.CONFIRM
+        required = (*required, "confirm")
+    TOOLS[name] = tool(name, description, properties, ("base_id", *required))
+    if name in mcp_jobs.WRITES:
+        TOOLS[name]["annotations"].update(readOnlyHint=False, destructiveHint=True, openWorldHint=name == mcp_jobs.RUN)
+for name, (description, properties, required) in mcp_techlog.SPECS.items():
+    TOOLS[name] = tool(name, description, properties, required)
+    if name in mcp_techlog.WRITES:
+        TOOLS[name]["annotations"].update(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+for name, (description, properties, required) in mcp_cluster.SPECS.items():
+    if name in mcp_cluster.WRITES:
+        properties = properties | {"confirm": mcp_cluster.CONFIRM}
+        required = (*required, "confirm")
+    TOOLS[name] = tool(name, description, properties, required)
+    TOOLS[name]["annotations"]["openWorldHint"] = True
+    if name in mcp_cluster.WRITES or name == mcp_cluster.AGENT:
+        TOOLS[name]["annotations"].update(readOnlyHint=False, destructiveHint=True)
 DISPATCHER_GLOBAL_TOOLS = mcp_dispatcher.GLOBAL_TOOLS
 for name, spec in mcp_dispatcher.TOOLS.items():
     properties = spec.properties
@@ -95,20 +118,46 @@ BASIC_RIGHTS = {
     "describe_infobase": mcp_access.CONFIG_READ,
     "query_infobase": mcp_access.DATA_READ,
     "write_catalog_item": mcp_access.DATA_WRITE,
+    **mcp_jobs.RIGHTS,
 }
 
 
-def tool_catalog():
+def base_kinds(name):
+    if name in mcp_cluster.RIGHTS or name == mcp_jobs.RUN:
+        return ("server",)
+    if name in mcp_designer.TOOLS or name in BASIC_RIGHTS:
+        return ("server","file")
+    return ()
+
+
+def tool_catalog(*, include_super_only=True):
+    entries = _catalog(include_super_only=include_super_only)
+    for entry in entries:
+        entry["kinds"] = list(base_kinds(entry["name"]))
+    return entries
+
+
+def _catalog(*, include_super_only):
+    base_groups = dict.fromkeys(mcp_jobs.SPECS, "infobase_jobs")
+    base_groups[mcp_jobs.EVENT_LOG] = "event_log"
     return [
         *[dict(name=name, group="registry", description=TOOLS[name]["description"],
                base_rights=[[]] if name == "list_infobases" else None)
           for name in ("list_infobases", mcp_access.REGISTRY_TOOL)],
-        *[dict(name=name, group="data", description=TOOLS[name]["description"], base_rights=[[right]])
+        *[dict(name=name, group=base_groups.get(name, "data"),
+               description=TOOLS[name]["description"], base_rights=[[right]])
           for name, right in BASIC_RIGHTS.items()],
         *[dict(name=name, group=spec.group, description=spec.description,
                base_rights=[[right] for right in spec.rights] if spec.rights else None)
           for name, spec in mcp_dispatcher.TOOLS.items()],
-        *[dict(name=name, group="designer", description=spec.description,
+        *[dict(name=name, group="techlog", description=TOOLS[name]["description"], super_only=True)
+          for name in mcp_techlog.SPECS if include_super_only],
+        *[dict(name=name, group="cluster", description=TOOLS[name]["description"], base_rights=[[right]])
+          for name, right in mcp_cluster.RIGHTS.items()],
+        *[dict(name=name, group="cluster", description=TOOLS[name]["description"], super_only=True)
+          for name in mcp_cluster.SPECS if name in mcp_cluster.SUPER_ONLY and include_super_only],
+        *[dict(name=name, group="extensions" if name in mcp_designer.EXTENSION_TOOLS else "designer",
+               description=spec.description,
                base_rights=[sorted(rights) for rights in mcp_designer.base_requirements(name)])
           for name, spec in mcp_designer.TOOLS.items()],
         *[dict(name=name, group="powershell" if name in mcp_scripts.SPECS else "os", description=description)
@@ -116,10 +165,21 @@ def tool_catalog():
     ]
 
 
+def explicit_tool(name):
+    return (name in mcp_dispatcher.TOOLS or name in mcp_scripts.SPECS or name in mcp_jobs.SPECS
+            or name in mcp_techlog.SPECS or name in mcp_cluster.SPECS)
+
+
 def available_tool(access, name, policy):
     dispatcher = mcp_dispatcher.TOOLS.get(name)
-    if not mcp_access.tool_enabled(access, name, explicit=dispatcher is not None or name in mcp_scripts.SPECS):
+    if not mcp_access.tool_enabled(access, name, explicit=explicit_tool(name)):
         return False
+    kinds = base_kinds(name)
+    if kinds and "base_kinds" in access and not access.get("super_access"):
+        access = dict(access, grants={k:v for k,v in access["grants"].items()
+                                      if access["base_kinds"].get(k) in kinds})
+    if name in mcp_techlog.SPECS or name in mcp_cluster.SUPER_ONLY:
+        return bool(access.get("super_access"))
     if dispatcher:
         return (not dispatcher.rights or access.get("super_access")
                 or any(mcp_dispatcher.permits_base(access, base_id, dispatcher.rights) for base_id in access["grants"]))
@@ -127,8 +187,9 @@ def available_tool(access, name, policy):
         return policy is not None and mcp_os.permits(policy, mcp_os.SPECS[name][0])
     if name in mcp_designer.TOOLS:
         return mcp_designer.permits(access, name)
-    if name in BASIC_RIGHTS:
-        return access.get("super_access") or any(BASIC_RIGHTS[name] in rights for rights in access["grants"].values())
+    right = BASIC_RIGHTS.get(name) or mcp_cluster.RIGHTS.get(name)
+    if right:
+        return access.get("super_access") or any(right in rights for rights in access["grants"].values())
     return name != "list_infobases" or access.get("super_access") or access.get("tools") is None or bool(access["grants"])
 
 
@@ -156,7 +217,8 @@ def issue_token(desk, db, data):
                 or any(not isinstance(name, str) or name not in known for name in selected)
                 or len(set(selected)) != len(selected)):
             raise ValueError("Выберите инструменты MCP из списка.")
-        access = dict(grants=grants, legacy=None, tools=selected)
+        access = dict(grants=grants, legacy=None, tools=selected,
+                      base_kinds=dict(db.execute("SELECT id,kind FROM bases")))
         if any(not available_tool(access, name, policy) for name in selected):
             raise ValueError("Для выбранных инструментов назначьте права по базам или выберите профиль ОС.")
     elif policy or any(right not in mcp_access.COM_PERMISSIONS for rights in grants.values() for right in rights):
@@ -249,17 +311,23 @@ def catalog_options(arguments):
 
 
 def call_tool(desk, access, name, arguments):
+    if name in mcp_techlog.SPECS:
+        if not access.get("super_access"):
+            raise mcp_access.Denied("Для технологического журнала требуется супер-токен.")
+        return desk.techlog.call(name, arguments)
     if name in mcp_dispatcher.TOOLS:
         return mcp_dispatcher.call(desk, access, name, arguments)
     schema = TOOLS[name]["inputSchema"]
     if (not isinstance(arguments, dict) or not arguments.keys() <= schema["properties"].keys()
             or not set(schema["required"]) <= arguments.keys()):
         raise ValueError("Проверьте аргументы инструмента.")
+    if name in mcp_cluster.SPECS:
+        return mcp_cluster.call(desk, access, name, arguments)
     if name in ("list_infobases", mcp_access.REGISTRY_TOOL):
         with desk.db() as db:
-            rows = db.execute("""SELECT id,name,kind FROM bases WHERE ? OR (
-                kind IN ('file','server') AND (? OR id IN (SELECT value FROM json_each(?))))
-                ORDER BY name COLLATE NOCASE,id""",
+            rows = db.execute("""SELECT b.id,b.name,b.kind FROM bases b JOIN registry_bases r ON r.base_id=b.id WHERE ? OR (
+                b.kind IN ('file','server') AND (? OR b.id IN (SELECT value FROM json_each(?))))
+                ORDER BY b.name COLLATE NOCASE,b.id""",
                               (name == mcp_access.REGISTRY_TOOL, access.get("super_access", False),
                                json.dumps(list(access["grants"]))))
             return {"infobases": [dict(row) for row in rows]}
@@ -267,6 +335,8 @@ def call_tool(desk, access, name, arguments):
     if not isinstance(base_id, str) or not (access.get("super_access")
                                            or BASIC_RIGHTS[name] in access["grants"].get(base_id, ())):
         raise mcp_access.Denied("Токену не предоставлено право на эту операцию в выбранной базе.")
+    if name in mcp_jobs.SPECS:
+        return mcp_jobs.call(desk, access, name, arguments, COM_SLOTS)
     if name == "query_infobase":
         limit = arguments.get("limit", 100)
         if type(limit) is not int or not 1 <= limit <= 500:
@@ -300,7 +370,8 @@ def call_tool(desk, access, name, arguments):
             credentials = engine.com_credentials(base)
             if credentials is None:
                 raise ValueError("Файл информационной базы 1С не найден.")
-            return com_bridge.call(base["platform"] or desk.default, operation, timeout=45, **credentials, **options)
+            return com_bridge.call(base["platform"] or desk.default, operation,
+                                   timeout=engine.infobase_com_timeout(base, 45), **credentials, **options)
     finally:
         COM_SLOTS.release()
 
@@ -321,6 +392,75 @@ def header_name(header):
     return header
 
 
+def extension_target(name, args, result=None):
+    if not isinstance(args,dict) or not isinstance(name,str) or name not in mcp_designer.EXTENSION_TOOLS:
+        return ""
+    def label(value):
+        return re.sub(r"[\x00-\x1f\x7f]", " ", str(value)[:160])
+    names = args.get("names", [args.get("name","")])
+    target = "Все расширения" if args.get("all_extensions") else ", ".join(
+        label(v) for v in names[:100] if isinstance(v,str)) if isinstance(names,list) else ""
+    if type(args.get("active")) is bool:
+        target = ("Включить · " if args["active"] else "Отключить · ") + target
+    if result and result.get("outcomes"):
+        states = dict(confirmed="проверено", unknown="неизвестно", mismatch="расхождение",not_started="не начато")
+        target += " | " + ", ".join(label(row["name"])+" — "+states[row["status"]]
+                                    for row in result["outcomes"])
+    return target
+
+
+PANEL_RIGHTS = {
+    **mcp_jobs.RIGHTS, **mcp_cluster.RIGHTS,
+    "list_infobase_extensions": mcp_access.CONFIG_READ,
+    "check_infobase_extension_applicability": mcp_access.CONFIG_READ,
+    "set_infobase_extensions_active": mcp_access.CONFIG_WRITE,
+}
+
+
+def panel_call(desk, data):
+    name, args = data.get("name"), data.get("arguments")
+    if not isinstance(name, str) or name not in PANEL_RIGHTS or not isinstance(args, dict):
+        raise ValueError("Команда недоступна в карточке базы.")
+    base_id = args.get("base_id")
+    if not isinstance(base_id, str) or not re.fullmatch(r"[a-f0-9]{32}", base_id):
+        raise ValueError("Выберите информационную базу.")
+    with desk.db() as db:
+        row = db.execute("SELECT kind,connection FROM bases WHERE id=?", (base_id,)).fetchone()
+    if not row or row["connection"] != data.get("connection") or row["kind"] not in base_kinds(name):
+        raise ValueError("Проверьте тип базы и подключение. Обновите карточку.")
+    if name in (*mcp_jobs.WRITES, *mcp_cluster.WRITES, "set_infobase_extensions_active") and args.get("confirm") is not True:
+        raise ValueError("Подтвердите изменение в выбранной базе.")
+    scope = mcp_designer.PanelOperation(id="web", owner="Веб-интерфейс", digest=uuid.uuid4().hex,
+        grants={base_id:[PANEL_RIGHTS[name]]}, connection=row["connection"], legacy=None, tools=[name])
+    result = invoke_tool(desk, scope, dict(name=name, arguments=args), MODERN, True)
+    if "structuredContent" in result:
+        return result["structuredContent"]
+    raise ValueError(result["content"][0]["text"])
+
+
+def token_details(desk, identifier):
+    with desk.db() as db:
+        token = db.execute("SELECT digest FROM mcp_tokens WHERE id=? AND revoked IS NULL", (identifier,)).fetchone()
+        if not token:
+            raise ValueError("Токен отозван или не найден.")
+        access = mcp_access.lookup(db, token[0])
+        if access["super_access"]:
+            access["base_kinds"] = dict(db.execute("SELECT id,kind FROM bases"))
+    try:
+        policy = desk.os_management.policy(access)
+    except (ValueError, mcp_access.Denied, OSError):
+        policy = None
+    catalog = tool_catalog()
+    effective = [i for i in catalog if available_tool(access, i["name"], policy)]
+    by_base = {}
+    for key, kind in access["base_kinds"].items():
+        scope = dict(access, grants={key:access["grants"].get(key, [])})
+        by_base[key] = [i["name"] for i in effective if i.get("base_rights")
+                        and (not i["kinds"] or kind in i["kinds"]) and available_tool(scope, i["name"], policy)]
+    return dict(bases=by_base, common=[i["name"] for i in effective if not i.get("base_rights")],
+                unavailable=sorted(set(access["tools"] or []) - {i["name"] for i in effective}))
+
+
 def invoke_tool(desk, access, params, version, modern):
     name = params.get("name")
     os_tool=isinstance(name,str) and name in mcp_os.SPECS
@@ -330,11 +470,21 @@ def invoke_tool(desk, access, params, version, modern):
     if not isinstance(base_id, str) or not re.fullmatch(r"[a-f0-9]{32}", base_id):
         base_id = ""
     dispatcher_tool = isinstance(name, str) and name in mcp_dispatcher.TOOLS
-    target = mcp_os.audit_target(args) if os_tool else ""
+    target = mcp_os.audit_target(args) if os_tool else extension_target(name,args)
     if dispatcher_tool and isinstance(args, dict):
         identifier = args.get("job_id", args.get("id", ""))
         if isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{32}", identifier):
             target = identifier
+    if known and name in mcp_jobs.SPECS and isinstance(args, dict):
+        identifier = args.get("scheduled_job_id", args.get("background_job_id"))
+        if isinstance(identifier, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", identifier):
+            target = identifier
+    if known and name in mcp_techlog.SPECS and isinstance(args, dict):
+        identifier = args.get("session_id")
+        if isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{32}", identifier):
+            target = identifier
+    if known and name in mcp_cluster.SPECS and isinstance(args, dict):
+        target = mcp_cluster.audit_target(args)
     with desk.db() as db:
         event = mcp_access.start_event(db, access, name if known else "unknown_tool", base_id,
                                        target=target)
@@ -342,20 +492,31 @@ def invoke_tool(desk, access, params, version, modern):
     try:
         if not known:
             return None
-        with desk.db() as db:
-            active = mcp_access.lookup(db, access["digest"])
+        if isinstance(access, mcp_designer.PanelOperation):
+            active = access
+        else:
+            with desk.db() as db:
+                active = mcp_access.lookup(db, access["digest"])
         if active is None:
             raise mcp_access.Denied("Доступ по этому токену отозван.")
-        if not mcp_access.tool_enabled(active, name, explicit=dispatcher_tool or name in mcp_scripts.SPECS):
+        if not mcp_access.tool_enabled(active, name, explicit=explicit_tool(name)):
             raise mcp_access.Denied("Токену не предоставлен доступ к этому инструменту MCP.")
+        if base_id:
+            with desk.db() as db:
+                if db.execute("SELECT 1 FROM archived_bases WHERE id=?",(base_id,)).fetchone():
+                    raise mcp_access.Denied("Информационная база недоступна этому клиенту.")
         if os_tool:
             active["via_tunnel"]=access.get("via_tunnel",False)
             value=desk.os_management.call(active,name,args)
         else:
             value = (call_tool(desk, active, name, args) if name in TOOLS
                      else desk.designer.call(active, name, args))
+        if name == "set_infobase_extensions_active":
+            target = extension_target(name,args,value)
         result = dict(content=[dict(type="text", text=json.dumps(value, ensure_ascii=False))])
         if value.get("ok") is False:
+            if any(r["status"]=="unknown" for r in value.get("outcomes",[])):
+                status = "uncertain"
             result["isError"] = True
         else:
             status = "success"
@@ -380,6 +541,8 @@ def invoke_tool(desk, access, params, version, modern):
         message = str(exc)
     finally:
         with desk.db() as db:
+            if name == "set_infobase_extensions_active":
+                db.execute("UPDATE mcp_journal SET target=? WHERE id=?", (target,event))
             mcp_access.finish_event(db, event, status)
     return dict(content=[dict(type="text", text=message)], isError=True)
 

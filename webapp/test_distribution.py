@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -57,7 +58,12 @@ def verify_designer(rpc, cli, headers, root, base, register):
 
     headers["Authorization"] = token("--designer", base)
     names = {tool["name"] for tool in rpc("tools/list")["tools"]}
-    assert {"metadata_export", "metadata_analyze_module"} <= names and "agent_command" not in names
+    assert {"metadata_export", "metadata_analyze_module", "list_infobase_extensions",
+            "check_infobase_extension_applicability"} <= names and "agent_command" not in names
+    assert "set_infobase_extensions_active" not in names
+    assert call("list_infobase_extensions")["items"] == []
+    assert not call("agent_status")["alive"]
+    call("check_infobase_extension_applicability", name="MissingExtension", expect_error=True)
     call("agent_start", expect_error=True, base_id="another-base")
     call("agent_command", expect_error=True, confirm=True, command="help")
     assert call("metadata_export", objects=["Справочник.Probe"])["objects"] == ["Catalog.Probe"]
@@ -71,7 +77,7 @@ def verify_designer(rpc, cli, headers, root, base, register):
     empty = register("Новая база", root / "Новая папка")
     headers["Authorization"] = token("--designer-admin", base, empty)
     names = {tool["name"] for tool in rpc("tools/list")["tools"]}
-    assert len(names) == 32, names
+    assert len(names) == 35, names
     result = rpc("tools/call", dict(name="infobase_create", arguments=dict(base_id=empty, confirm=True, locale="ru_RU")))
     assert not result.get("isError") and (root / "Новая папка/1Cv8.1CD").is_file(), result
     assert call("agent_start")["alive"]
@@ -92,6 +98,22 @@ def verify_designer(rpc, cli, headers, root, base, register):
     assert call("config_load_from_xml",dir_name="full-src",confirm=True)["ok"]
     assert call("extension_create",name="ProbeExtension",name_prefix="PE_",synonym="Расширение теста",confirm=True)["ok"]
     assert "ProbeExtension" in json.dumps(call("extension_properties_get",name="ProbeExtension"))
+    assert call("set_infobase_extensions_active", names=["ProbeExtension"], active=True, confirm=True)["items"][0]["active"]
+    call("set_infobase_extensions_active", names=["ProbeExtension", "MissingExtension"],
+         active=False, confirm=True, expect_error=True)
+    assert call("list_infobase_extensions")["items"][0]["active"]
+    call("check_infobase_extension_applicability", name="ProbeExtension", expect_error=True)
+    assert not call("infobase_disconnect")["connected"]
+    assert call("check_infobase_extension_applicability", name="ProbeExtension")["applicable"]
+    assert call("check_infobase_extension_applicability", all_extensions=True)["applicable"]
+    assert call("agent_stop")["stopped"]
+    assert call("set_infobase_extensions_active", all_extensions=True, active=False,
+                confirm=True)["changed"] == ["ProbeExtension"]
+    assert not call("agent_status")["alive"]
+    assert not call("list_infobase_extensions")["items"][0]["active"]
+    assert call("check_infobase_extension_applicability", name="ProbeExtension")["applicable"]
+    assert call("agent_start")["alive"]
+    assert call("infobase_connect")["connected"]
     assert call("config_dump_to_file",extension="ProbeExtension")["file"] == "config.cfe"
     assert call("config_load_from_file",file_name="config.cfe",extension="ProbeExtension",confirm=True)["ok"]
     assert call("config_dump_to_xml",dir_name="extensions",all_extensions=True)["ok"]
@@ -156,6 +178,8 @@ def verify(archive):
             else:
                 raise TimeoutError("health")
             assert health["application"]=="dispatcher-1c" and health["version"]
+            import build_identity, mcp_server
+            assert health["build"] == build_identity.describe(mcp_server.tool_catalog())
             subprocess.run([app/"tools/rclone.exe","version"],capture_output=True,check=True,timeout=15)
             assert "Диспетчер 1С" in get("/").decode() and get("/app.js")
             state=json.loads(get("/api/state"))
@@ -240,8 +264,17 @@ def verify(archive):
                 elif artifact["name"].endswith(".zip"):
                     assert body.startswith(b"PK")
             assert len(report["artifacts"])==2 and len(cli("backups"))==1
+            # The diagnostic localhost card can still be waiting for server COM when
+            # the last file-base backup finishes. Shutdown drains that read normally.
+            with sqlite3.connect((root/"profile"/"desk.sqlite3").as_uri()+"?mode=ro",uri=True) as db:
+                draining = db.execute("""SELECT 1 FROM designer_reservations d JOIN bases b
+                    ON b.id=d.base_id WHERE b.kind='server' AND b.connection=?""",(r"localhost\Demo",)).fetchone()
+            db.close()
+            stop_started=time.monotonic()
             assert cli("stop","--confirm")=={"ok":True}
-            assert proc.wait(timeout=15)==0
+            timeout=engine.infobase_com_timeout({"kind":"server"},15)+30 if draining else 15
+            assert proc.wait(timeout=timeout)==0
+            print(f"Shutdown in {time.monotonic()-stop_started:.1f}s, pending test server read {bool(draining)}.")
             print(f"PASS {health['version']}: portable HTTP MCP, real 1C COM, Designer and BSL, DT/ZIP.")
         finally:
             if proc.poll() is None:

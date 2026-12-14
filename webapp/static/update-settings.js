@@ -75,6 +75,7 @@
     const value = secret ? undefined : own ? values[spec.key] : scope === "global" ? spec.default : undefined
     const notes = []
     if (spec.help) notes.push(spec.help)
+    if (spec.kind === "datetime") notes.push("По времени сервера Диспетчера.")
     if (secret) notes.push("Введите новый пароль, чтобы заменить сохранённый. Пустое поле оставляет его в силе.")
     if (lists.has(spec.kind) && !spec.help) notes.push("По одному значению на строку.")
     const helpId = notes.length ? id + "-help" : ""

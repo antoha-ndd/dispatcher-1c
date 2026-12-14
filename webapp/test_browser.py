@@ -1,4 +1,5 @@
 """Explicit Chromium acceptance run. Requires Python Playwright and its Chromium installation."""
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -42,6 +43,11 @@ def verify(root):
     package.write_bytes(b"fixture")
     desk.post("/api/packages",dict(path=str(package)))
     job_id=desk.state()["jobs"][0]["id"]
+    # Store an instant in UTC and view it from two browsers outside the server zone.
+    created=datetime(2026,12,13,3,0,25).astimezone()
+    with desk.db() as db:
+        db.execute("UPDATE jobs SET created=? WHERE id=?",(created.astimezone(timezone.utc).isoformat(),job_id))
+    server_zone="UTC"+now()[-6:]
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
@@ -65,7 +71,107 @@ def verify(root):
             error.close()
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True,args=["--no-proxy-server"])
-            page=browser.new_page()
+            backup_preview=browser.new_page()
+            def inherited_backup_state(route):
+                result=route.fetch()
+                state=result.json()
+                if "update_defaults" in state:
+                    state["backup_defaults"]={"backup_method":"sql"}
+                    state["update_defaults"].update(backup_before=True,rollback=False)
+                    state["sql_profiles"]=[dict(id="sql-fixture",name="PostgreSQL",kind="postgres")]
+                for card in state["bases"]:
+                    if card["name"]=="Учебная А":
+                        card.update(kind="server",backup_method="",sql_profile_id="sql-fixture")
+                    elif card["name"]=="Учебная Б":
+                        card.update(kind="server",backup_method="dt",sql_profile_id="sql-fixture")
+                route.fulfill(response=result,json=state)
+            backup_preview.route(re.compile(r"/api/state(?:\?.*)?$"),inherited_backup_state)
+            backup_preview.goto(url+"/#bases")
+            for name in ("Учебная А","Учебная Б","Учебная В"):
+                backup_preview.get_by_role("checkbox",name=f"Отметить базу «{name}»").check()
+            backup_preview.get_by_role("button",name="Обновить выбранные",exact=True).click()
+            copies=backup_preview.get_by_role("dialog").locator(".batch-bases")
+            labels=[row.inner_text() for row in copies.locator("li").all()]
+            assert sum("Копия средствами СУБД (PGDUMP) перед обновлением" in label for label in labels)==1,labels
+            assert sum("Одна копия DT перед цепочкой" in label for label in labels)==2,labels
+            backup_preview.close()
+            remote=browser.new_page(timezone_id="Europe/Kaliningrad")
+            remote.goto(url+"/#jobs?base="+base)
+            expect(remote.locator(f'tr[data-report-id="{job_id}"]')).to_contain_text("13.12.2026, 03:00")
+            expect(remote.locator("#today")).to_contain_text(server_zone)
+
+            alert=remote.locator("#delivery-notice")
+            dismiss=remote.get_by_role("button",name="Скрыть предупреждение о передаче копий")
+            deliveries=[uid(),uid()]
+            def fail_delivery(identifier):
+                with desk.db() as db:
+                    db.execute("""INSERT INTO deliveries(job_id,path,destination,status,attempts,created,due,message)
+                                  VALUES (?, '', '', 'error', 1, ?, ?, 'Тестовый сбой')""",
+                               (identifier,time.time(),time.time()+3600))
+            fail_delivery(deliveries[0])
+            expect(alert).to_be_visible(timeout=12000)
+            dismiss.click()
+            expect(alert).to_be_hidden()
+            remote.reload()
+            expect(remote.locator(f'tr[data-report-id="{job_id}"]')).to_be_visible()
+            expect(alert).to_be_hidden()
+            fail_delivery(deliveries[1])
+            expect(alert).to_be_visible(timeout=12000)
+            dismiss.click()
+            with desk.db() as db:
+                db.executemany("DELETE FROM deliveries WHERE job_id=?",[(identifier,) for identifier in deliveries])
+
+            def schedule_clock(route):
+                result=route.fetch()
+                state=result.json()
+                state.update(server_now="2026-12-13T11:32:15+03:00",server_weekday=6)
+                route.fulfill(response=result,json=state)
+            remote.route(re.compile(r"/api/state(?:\?.*)?$"),schedule_clock)
+            remote.goto(url+"/#schedules")
+            remote.reload()
+            remote.get_by_role("button",name="Добавить расписание").click()
+            clock=remote.get_by_role("dialog")
+            expect(clock.locator("[data-schedule-clock]")).to_have_text("На сервере 13.12.2026, 11:32 · UTC+03:00")
+            clock.locator('input[name="time"]').fill("10:35")
+            expect(clock.locator("[data-schedule-warning]")).to_be_visible()
+            clock.locator('input[name="time"]').fill("12:35")
+            expect(clock.locator("[data-schedule-warning]")).to_be_hidden()
+
+            transfer_progress=dict(percent=40,phase="upload",bytes=4194304,total_bytes=10485760,
+                                   filename="archive.dt",bytes_per_second=1048576,eta_seconds=6)
+            transfer_status="running"
+            def archive_progress_response(route):
+                result=route.fetch()
+                data=result.json()
+                jobs=data["jobs"] if "jobs" in data else [data["job"]]
+                for job in jobs:
+                    if job["id"]==job_id:
+                        job.update(action="send_archives",status=transfer_status,transfer_progress=transfer_progress)
+                route.fulfill(response=result,json=data)
+            remote.route(re.compile(r"/api/(?:history\?.*|jobs/"+job_id+r"\?view=journal)$"),archive_progress_response)
+            remote.goto(url+"/#jobs?base="+base)
+            remote.reload()
+            transfer_row=remote.locator(f'tr[data-report-id="{job_id}"]')
+            expect(transfer_row.get_by_text("Отправка архива · 40%",exact=True)).to_be_visible()
+            transfer_row.get_by_role("button",name="Открыть отчёт").click()
+            transfer_report=remote.get_by_role("dialog")
+            expect(transfer_report.get_by_text("Отправка архива · 40%",exact=True)).to_be_visible()
+            expect(transfer_report.locator(".archive-metrics")).to_contain_text("4 МБ из 10 МБ · 1 МБ/с · осталось ≈ 6 с")
+            transfer_progress.update(percent=30,phase="verify",bytes=3145728)
+            expect(transfer_report.get_by_text("Проверка SHA-256 в хранилище · 30%",exact=True)).to_be_visible()
+            expect(transfer_row.locator("progress")).to_have_attribute("value","30")
+            expect(transfer_report.locator(".archive-done")).to_contain_text("Файл отправлен")
+            transfer_progress.update(percent=100,bytes=10485760)
+            expect(transfer_report.locator(".archive-progress-text")).to_have_text("Сверка SHA-256")
+            expect(transfer_report.locator(".archive-progress progress")).to_have_count(0)
+            transfer_status="success"
+            expect(transfer_report.locator(".archive-progress")).to_have_count(0)
+            expect(transfer_row.locator("[data-transfer-progress]")).to_be_hidden()
+            remote.keyboard.press("Escape")
+            expect(transfer_row.locator("[data-transfer-progress]")).to_be_hidden()
+            expect(transfer_row.get_by_role("button",name="Принудительно отменить операцию")).to_have_count(0)
+            remote.close()
+            page=browser.new_page(timezone_id="America/Los_Angeles")
             errors=[]
             page.on("pageerror",lambda error:errors.append(str(error)))
 
@@ -81,8 +187,11 @@ def verify(root):
 
             page.goto(url+"/#jobs")
             dialog=page.get_by_role("dialog")
+            expect(page.locator(f'tr[data-report-id="{job_id}"]')).to_contain_text("13.12.2026, 03:00")
+            expect(page.get_by_text("Время сервера · "+server_zone,exact=True)).to_be_visible()
             page.locator("tr[data-report-id]").first.get_by_role("cell",name="Учебная А",exact=True).click()
             dialog.get_by_role("heading",name="Этапы выполнения").wait_for()
+            expect(dialog.get_by_text("13.12.2026 03:00:25 UTC"+created.isoformat()[-6:],exact=True)).to_be_visible()
             text_log=dialog.locator("#report-log-output")
             text_log.wait_for(timeout=1800)
             assert "[НАЧАЛО]" in text_log.text_content() and "[ГОТОВО]" in text_log.text_content()
@@ -211,6 +320,7 @@ def verify(root):
             menu.wait_for(state="hidden")
             menu_button.click()
             menu.get_by_role("button",name="Копии и восстановление",exact=True).click()
+            expect(dialog.locator('select[name="artifact_id"] option').first).to_contain_text("13.12.2026, 03:00:25")
             assert dialog.get_by_label("Куда восстановить").input_value()=="new"
             assert dialog.get_by_label("Новая папка").is_visible()
             assert dialog.get_by_role("button",name="Подключить файл DT").is_visible()
@@ -425,7 +535,10 @@ def verify(root):
             assert page.get_by_role("button",name="Архивировать выбранные",exact=True).count()==0
             assert not select_all.evaluate("(input) => input.indeterminate")
             page.goto(url+"/#schedules")
+            expect(page.get_by_text("Время сервера · "+server_zone,exact=True)).to_be_visible()
             page.get_by_role("button",name="Добавить расписание").click()
+            expect(dialog.locator("[data-schedule-clock]")).to_contain_text(server_zone)
+            expect(dialog.locator('input[name="time"]')).to_have_value("03:00")
             first_operation=dialog.get_by_role("combobox",name="Операция 1",exact=True)
             expect(first_operation).to_have_value("backup")
             expect(first_operation.get_by_role("option")).to_have_text([
@@ -466,6 +579,7 @@ def verify(root):
             dialog.get_by_role("button",name="Каждый день",exact=True).click()
             dialog.get_by_label("Время").fill("04:00")
             dialog.get_by_role("button",name="Добавить операцию").click()
+            expect(dialog.locator("[data-schedule-order]")).to_contain_text("Остальные базы продолжают работу")
             dialog.get_by_role("combobox",name="Операция 2",exact=True).select_option("reindex_db")
             dialog.get_by_role("button",name="Поднять операцию 2").click()
             expect(dialog.get_by_role("combobox",name="Операция 1",exact=True)).to_have_value("reindex_db")
@@ -536,6 +650,11 @@ def verify(root):
             steps=page.locator('[data-up-key="max_steps"] input')
             page.get_by_role("searchbox",name="Найти параметр").fill("максимум релизов")
             steps.fill("5")
+            page.once("dialog",lambda d:d.dismiss())
+            global_policy.get_by_role("link",name="Отмена").click()
+            expect(steps).to_have_value("5")
+            page.wait_for_url("**/#settings/update")
+            page.once("dialog",lambda d:d.accept())
             global_policy.get_by_role("link",name="Отмена").click()
             page.get_by_role("tab",name="Хранение копий").wait_for()
             update_tab.click()
@@ -570,6 +689,7 @@ def verify(root):
             picker.get_by_role("button",name="Выбрать этот каталог").click()
             assert source.locator("textarea").input_value()==str(root)
             assert steps.input_value()=="7"
+            page.once("dialog",lambda d:d.accept())
             page.goto(url+"/#bases")
             page.get_by_role("button",name="Действия базы «Учебная А»").click()
             page.get_by_role("button",name="Настройки базы",exact=True).click()
@@ -731,7 +851,7 @@ def verify(root):
             marker.write_text("fixture",encoding="utf-8")
             page.get_by_role("button",name="Действия базы «Учебная В»",exact=True).click()
             page.get_by_role("group",name="Действия базы «Учебная В»").get_by_role("button",name="Удалить из реестра").click()
-            dialog.get_by_role("heading",name="Удалить базу из реестра",exact=True).wait_for()
+            dialog.get_by_role("checkbox",name="Переместить карточку в архив реестра").check()
             with page.expect_response(lambda r:r.url.endswith("/api/bases/remove")) as response:
                 dialog.get_by_role("button",name="Удалить карточку",exact=True).click()
             assert response.value.ok
@@ -773,6 +893,23 @@ def verify(root):
             waiting.get_by_role("button",name="Отменить операцию").click()
             expect(waiting.get_by_text("Отменено",exact=True)).to_be_visible()
             assert waiting.get_by_role("button",name="Отменить операцию").count()==0
+            with desk.db() as db:
+                run=dict(schedule_run=uid(),schedule_steps=2,trigger="group_schedule",schedule_name="Проверка порядка")
+                step=desk.enqueue(db,saved_base,"backup",dict(run,schedule_step=0,retry_at="2099-01-01T00:00:00"))
+                tail=desk.enqueue(db,saved_base,"repair_db",dict(run,schedule_step=1))
+            page.reload()
+            first=page.locator(f'tr[data-report-id="{step}"]')
+            second=page.locator(f'tr[data-report-id="{tail}"]')
+            expect(first).to_contain_text("Шаг 1 из 2")
+            expect(first).to_contain_text("Повтор с")
+            first.get_by_role("button",name="Отменить операцию и следующие шаги для этой базы").click()
+            expect(second).to_contain_text("Шаг 2 из 2")
+            expect(second).to_contain_text("Шаг 1 «Резервная копия базы» отменён")
+            second.get_by_role("button",name="Открыть отчёт").click()
+            expect(dialog.get_by_text("2 из 2",exact=True)).to_be_visible()
+            dialog.get_by_role("link",name="Шаг, остановивший выполнение").click()
+            expect(dialog.get_by_text("1 из 2",exact=True)).to_be_visible()
+            dialog.get_by_role("button",name="Закрыть",exact=True).click()
             page.goto(url+"/#bases")
             expect(base_row.get_by_role("link",name="В очереди")).to_have_count(0)
             page.reload()
@@ -835,6 +972,57 @@ def verify(root):
             assert "schedule" not in response.value.request.post_data_json
             assert response.value.request.post_data_json["retention"]["weeks"]==4
             expect(page.get_by_text("WebDAV архив",exact=True)).to_be_visible()
+            remote_sources=[dict(id=base_ids[name][:8],name=name,count=1) for name in ("Учебная А","Учебная Б")]
+
+            def remote_copies(route):
+                requested=route.request.post_data_json["source"]
+                rows=[dict(source=group["name"],source_id=group["id"],filename=group["name"]+".dt",selection=group["id"],kind="dt",
+                           purpose="backup",created="2026-12-13T03:00:25",size=128,verified=True,modes=["new","existing"])
+                      for group in remote_sources if not requested or group["id"]==requested]
+                route.fulfill(json=dict(source=requested,sources=remote_sources,items=rows,total=len(rows),next_offset=None))
+
+            page.route("**/api/remote-archives/catalog",remote_copies)
+            page.route("**/api/remote-archives/jobs",lambda route:route.fulfill(json=dict(id=job_id)))
+            page.get_by_role("button",name="Копии",exact=True).click()
+            expect(dialog.get_by_text("Учебная Б.dt",exact=True)).to_be_visible()
+            dialog.get_by_role("button",name="Закрыть",exact=True).click()
+            page.goto(url+"/#bases")
+            menu_button.click()
+            menu.get_by_role("button",name="Копии и восстановление",exact=True).click()
+            dialog.get_by_role("button",name="Внешние копии",exact=True).click()
+            expect(dialog.get_by_text("Учебная А.dt",exact=True)).to_be_visible()
+            expect(dialog.get_by_text("Учебная Б.dt",exact=True)).to_have_count(0)
+            dialog.get_by_label("База-источник").select_option("")
+            dialog.get_by_text("Учебная Б.dt",exact=True).wait_for()
+            dialog.get_by_role("button",name="Выбрать",exact=True).nth(1).click()
+            expect(dialog.get_by_label("Куда восстановить")).to_have_value("new")
+            dialog.get_by_label("Куда восстановить").select_option("existing")
+            expect(dialog.get_by_label("Целевая база")).to_have_value("")
+            dialog.get_by_label("Целевая база").select_option(base)
+            confirm_remote=dialog.get_by_role("checkbox",name=re.compile("Подтверждаю замену данных"))
+            expect(confirm_remote).to_have_accessible_name(re.compile("Учебная А"))
+            confirm_remote.check()
+            with page.expect_response("**/api/remote-archives/jobs") as restored:
+                dialog.get_by_role("button",name="Восстановить",exact=True).click()
+            assert restored.value.request.post_data_json==dict(
+                base_id=base,mode="existing",confirm=True,selection=base_ids["Учебная Б"][:8])
+            dialog.wait_for(state="hidden")
+            page.goto(url+"/#settings/archives")
+            page.get_by_role("button",name="Копии",exact=True).click()
+            dialog.get_by_text("Учебная Б.dt",exact=True).wait_for()
+            dialog.get_by_role("button",name="Выбрать",exact=True).nth(1).click()
+            with page.expect_response("**/api/remote-archives/jobs") as downloaded:
+                dialog.get_by_role("button",name="Скачать копию").click()
+            assert downloaded.value.request.post_data_json==dict(mode="download",selection=base_ids["Учебная Б"][:8])
+            dialog.wait_for(state="hidden")
+            page.locator("#notice").get_by_role("button",name="Открыть отчёт").click()
+            attachment=dialog.locator('a[href^="/api/artifacts/"]').first
+            with page.expect_download() as downloaded_file:
+                attachment.click()
+            assert downloaded_file.value.path().read_bytes()==dt.read_bytes()
+            dialog.get_by_role("button",name="Закрыть",exact=True).click()
+            page.unroute("**/api/remote-archives/catalog")
+            page.unroute("**/api/remote-archives/jobs")
             fits(320)
             page.get_by_label("Раздел настроек").select_option("settings/application")
             page.route("**/api/application/check-updates",lambda route:route.fulfill(json={
@@ -864,7 +1052,7 @@ def verify(root):
             assert matrix.locator(":checked").count()==0
             page.set_viewport_size(dict(width=390,height=844))
             assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
-            assert matrix.evaluate("table => table.scrollWidth > table.parentElement.clientWidth")
+            assert matrix.evaluate("table => table.scrollWidth <= table.parentElement.clientWidth")
             page.set_viewport_size(dict(width=1280,height=800))
             matrix.get_by_label("Чтение данных для базы «Учебная А»",exact=True).check()
             matrix.get_by_label("Запись данных для базы «Учебная А»",exact=True).check()
@@ -877,13 +1065,23 @@ def verify(root):
             matrix.get_by_label("Просмотр операций для базы «Учебная А»",exact=True).check()
             dialog.get_by_label("get_operation_status",exact=True).check()
             expect(dialog.get_by_label("queue_infobase_operation",exact=True)).to_be_disabled()
-            dialog.locator("summary").filter(has_text=re.compile("^Расписания$")).click()
+            dialog.locator(".mcp-tool-group summary").get_by_text("Расписания",exact=True).click()
             expect(dialog.get_by_label("save_dispatcher_schedule",exact=True)).to_be_disabled()
             dialog.get_by_text("Архивные хранилища",exact=True).click()
             dialog.get_by_label("list_archive_storages",exact=True).check()
             expect(dialog.get_by_text("Выбрано баз: 2",exact=True)).to_be_visible()
             dialog.get_by_text("Данные и метаданные 1С",exact=True).click()
             dialog.get_by_label("query_infobase",exact=True).check()
+            extensions=dialog.locator(".mcp-tool-group").filter(
+                has=page.get_by_text("Расширения ИБ",exact=True))
+            extensions.get_by_text("Расширения ИБ",exact=True).click()
+            matrix.get_by_label("Изменение конфигурации для базы «Учебная Б»",exact=True).uncheck()
+            expect(extensions.get_by_label("set_infobase_extensions_active",exact=True)).to_be_disabled()
+            expect(extensions.get_by_label("list_infobase_extensions",exact=True)).to_be_enabled()
+            extensions.get_by_label("check_infobase_extension_applicability",exact=True).check()
+            matrix.get_by_label("Изменение конфигурации для базы «Учебная Б»",exact=True).check()
+            expect(extensions.get_by_label("set_infobase_extensions_active",exact=True)).to_be_enabled()
+            expect(extensions.get_by_label("set_infobase_extensions_active",exact=True)).not_to_be_checked()
             dialog.get_by_label("list_registered_infobases",exact=True).check()
             dialog.get_by_text("Сценарии PowerShell",exact=True).click()
             expect(dialog.get_by_label("os_script_list",exact=True)).to_be_disabled()
@@ -902,7 +1100,7 @@ def verify(root):
             }
             assert set(issued.value.request.post_data_json["tools"])=={
                 "query_infobase","list_registered_infobases","os_status","get_operation_status","list_archive_storages",
-                "os_script_list"
+                "os_script_list","check_infobase_extension_applicability"
             }
             secret=dialog.get_by_label("Токен").input_value(timeout=10000)
             assert len(secret)==43
@@ -925,6 +1123,11 @@ def verify(root):
             assert page.locator("#content").get_by_text(secret,exact=False).count()==0
             fits(320)
             page.get_by_role("link",name="Токены доступа",exact=True).click()
+            issued_tools=page.get_by_role("row").filter(has_text="Тестовый аналитик").locator(".mcp-tool-summary")
+            issued_tools.locator("summary").click()
+            extension_access=issued_tools.locator(".mcp-token-tool-section").filter(has_text="Расширения ИБ")
+            expect(extension_access).to_contain_text("check_infobase_extension_applicability")
+            expect(extension_access).not_to_contain_text("set_infobase_extensions_active")
             page.get_by_role("button",name="Отозвать",exact=True).click()
             dialog.get_by_role("button",name="Отозвать",exact=True).click()
             page.get_by_role("link",name="Журнал MCP",exact=True).click()

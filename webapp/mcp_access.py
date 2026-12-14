@@ -71,7 +71,10 @@ def lookup(db, digest):
     row = db.execute("""SELECT id,digest,owner,grants,legacy,os_profile,super_access,tools FROM mcp_tokens
         WHERE digest=? AND revoked IS NULL""", (digest,)).fetchone()
     if row:
-        return privileges(row)
+        access = privileges(row)
+        access["base_kinds"] = {r[0]:r[1] for r in db.execute(
+            "SELECT id,kind FROM bases WHERE id IN (SELECT key FROM json_each(?))",(row["grants"],))}
+        return access
 
 
 def privileges(row):

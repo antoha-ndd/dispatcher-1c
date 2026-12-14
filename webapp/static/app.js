@@ -88,6 +88,8 @@ let state = null,
   modalGeneration = 0,
   pending = false
 let noticeTimer
+const deliveryDismissKey = "dispatcher.delivery-dismissed"
+let dismissedDeliveries = readDismissedDeliveries()
 let newestRefresh = 0
 let mcpState = null
 let mcpView = "journal"
@@ -182,21 +184,48 @@ async function api(path, body, csrf = state?.token || "") {
 }
 function date(value, withSeconds = false) {
   if (!value) return "—"
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return String(value)
-  return new Intl.DateTimeFormat("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
-    year: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    ...(withSeconds ? {second: "2-digit"} : {}),
-  }).format(d)
+  // The API already supplies server wall time. Date would convert it to the browser's zone.
+  const parts = String(value).match(/^(\d{4})-(\d\d)-(\d\d)[T ](\d\d:\d\d)(:\d\d)?/)
+  if (!parts) return String(value)
+  const [,year,month,day,time,seconds] = parts
+  return day+"."+month+"."+year+", "+time+(withSeconds && seconds ? seconds : "")
+}
+function serverZone() {
+  const offset = state?.server_now?.match(/[+-]\d\d:\d\d$/)
+  return offset ? "UTC"+offset[0] : ""
+}
+function serverTimeLabel() {
+  return '<span class="sub">Время сервера · '+esc(serverZone())+'</span>'
+}
+function updateScheduleClock(form = $(".schedule-editor", modal)) {
+  if (!form || !state?.server_now) return
+  const today=state.server_now.slice(0,10)
+  const time=state.server_now.slice(11,16)
+  $("[data-schedule-clock]",form).textContent="На сервере "+date(state.server_now)+" · "+serverZone()
+  const daySelected=form.querySelector('input[name="days"][value="'+state.server_weekday+'"]:checked')
+  const scheduled=form.elements.time.value
+  const saved=idOf(state.group_schedules,form.dataset.id)
+  const legacy=idOf(state.schedules,form.dataset.id)
+  const passed=scheduled<=time || saved?.dispatched_today || legacy?.last_day===today
+  const paused=(saved || legacy) && !(saved || legacy).enabled
+  $("[data-schedule-warning]",form).hidden=paused || !(daySelected && scheduled && passed)
+  const days=new Set([...form.querySelectorAll("input[name=days]:checked")].map(e=>Number(e.value)))
+  let preview=paused ? "Расписание на паузе" : "Укажите дни и время"
+  if (!paused && days.size && scheduled) {
+    for (let n=passed?1:0;n<=7;n++) {
+      if (!days.has((state.server_weekday+n)%7)) continue
+      const next=new Date(Date.parse(today+"T00:00:00Z")+n*86400000).toISOString().slice(0,10)
+      preview="Первый запуск · "+date(next+"T"+scheduled)
+      break
+    }
+  }
+  $("[data-schedule-preview]",form).textContent=preview
 }
 function actionName(id) {
   if (id === "update_latest") return "Обновление"
   if (id === "import_backup") return "Подключение внешней копии DT"
   if (id === "launch") return "Открытие базы в клиенте"
+  if (id === "download_archive") return "Скачивание из внешнего хранилища"
   return idOf(state.actions, id)?.label || String(id || "Операция")
 }
 function badge(status) {
@@ -298,18 +327,76 @@ function titleForPlatform(path) {
     "Не найдена"
   )
 }
+function scheduleStepLabel(job) {
+  if (!Number.isInteger(job.schedule_step)) return ""
+  return "Шаг "+(job.schedule_step+1)+(job.schedule_steps ? " из "+job.schedule_steps : "")
+}
+function hasFollowingSteps(job) {
+  return Number.isInteger(job.schedule_step) && (!job.schedule_steps || job.schedule_step+1<job.schedule_steps)
+}
+function cancelLabel(job) {
+  return hasFollowingSteps(job) ? "Отменить операцию и следующие шаги для этой базы" : "Отменить операцию"
+}
+function archiveBytes(bytes) {
+  const units=["Б","КБ","МБ","ГБ","ТБ"]
+  let i=0
+  while (bytes>=1024 && i<units.length-1) {bytes/=1024;i++}
+  return bytes.toLocaleString("ru-RU",{maximumFractionDigits:i ? 2 : 0})+" "+units[i]
+}
+function archiveTime(seconds) {
+  const h=Math.floor(seconds/3600),m=Math.floor(seconds/60)%60
+  return h ? h+" ч "+m+" мин" : m ? m+" мин "+seconds%60+" с" : seconds+" с"
+}
+function archiveProgress(job,details=false) {
+  const p=job?.transfer_progress
+  if (!p || job.status!=="running" || job.stop_requested) return ""
+  const label=({
+    prepare:"Подготовка архива",hash_source:"Проверка исходного архива",
+    upload:"Отправка архива",download:"Скачивание архива",
+    hash_download:"Проверка скачанного архива",verify:"Проверка SHA-256 в хранилище",
+    confirm:"Сверка версии файла"
+  })[p.phase]
+  if (!label) return ""
+  const measured=Number.isInteger(p.percent) && p.percent>=0 && p.percent<=100 && !["prepare","confirm"].includes(p.phase)
+  const waiting=measured && p.percent===100
+  const title=waiting ? (p.phase==="verify" ? "Сверка SHA-256" :
+    p.phase==="upload" ? "Ожидание подтверждения отправки" :
+    p.phase==="download" ? "Завершение скачивания" : "Сверка контрольной суммы") :
+    label+(measured ? " · "+p.percent+"%" : "")
+  const meta=[]
+  if (p.file_count>1) meta.push("Файл "+p.file_index+" из "+p.file_count)
+  if (measured && p.total_bytes>0 && Number.isFinite(p.bytes))
+    meta.push(archiveBytes(p.bytes)+" из "+archiveBytes(p.total_bytes))
+  if (p.idle_seconds>=5) meta.push("Без движения "+archiveTime(p.idle_seconds))
+  else if (!waiting && p.bytes_per_second>0) {
+    meta.push(archiveBytes(p.bytes_per_second)+"/с")
+    if (p.eta_seconds>0) meta.push("осталось ≈ "+archiveTime(p.eta_seconds))
+  }
+  const done=["verify","hash_download","confirm"].includes(p.phase)
+  const summary=job.action==="send_archives" ? "Файл отправлен" : "Файл скачан"
+  return (details && p.filename ? '<strong class="archive-file">'+esc(p.filename)+'</strong>' : "")+
+    (done ? '<span class="archive-done">'+summary+(p.total_bytes ? " · "+archiveBytes(p.total_bytes) : "")+'</span>' : "")+
+    '<span class="archive-progress-text">'+esc(title)+'</span>'+
+    (measured && !waiting ? '<progress aria-label="'+esc(label)+'" max="100" value="'+p.percent+'"></progress>' : "")+
+    (meta.length ? '<small class="archive-metrics">'+esc(meta.join(" · "))+'</small>' : "")
+}
 function jobsTable(jobs) {
   if (!jobs.length)
     return empty("jobs", "Операций пока нет", "Здесь появятся состояние, время и результат каждого запуска.")
   return table(
-    ["Операция", "База", "Время запуска", "Состояние", "Действия"],
+    ["Операция", "База", "Создано", "Состояние", "Действия"],
     jobs.map(j => ({
       attrs: ' class="report-row" data-report-id="' + esc(j.id) + '"',
       cells: ['<strong>'+esc(actionName(j.action))+'</strong>'+
-        ((jobFailed(j) || j.status==="warning") && j.message ? '<small class="job-reason">'+esc(j.message)+'</small>' : ""),
+        (scheduleStepLabel(j) ? '<small class="sub">'+esc(scheduleStepLabel(j))+'</small>' : "")+
+        (j.status==="queued" && j.retry_at ? '<small class="sub">Повтор с '+esc(date(j.retry_at,true))+'</small>' : "")+
+        ((jobFailed(j) || j.status==="warning" || j.cancelled_by) && j.message ? '<small class="job-reason">'+esc(j.message)+'</small>' : ""),
         esc(j.base_name), esc(date(j.created)),
-        (j.status==="running" && j.stop_requested ? '<span class="badge wait">Остановка</span>' : badge(j.status)), '<div class="rowtools">'+
-        (j.status==="queued" ? iconBtn("Отменить операцию","cancel-job","close",j.id) : "")+
+        (j.status==="running" && j.stop_requested ? '<span class="badge wait">Остановка</span>' : badge(j.status))+
+        (["send_archives","download_archive","restore"].includes(j.action) ?
+          '<div class="archive-progress" data-transfer-progress>'+archiveProgress(j)+'</div>' : ""),
+        '<div class="rowtools">'+
+        (j.status==="queued" ? iconBtn(cancelLabel(j),"cancel-job","close",j.id) : "")+
         (j.status==="running" && !j.stop_requested ? iconBtn("Принудительно отменить операцию","stop-job","close",j.id) : "")+
         btn("Открыть отчёт", "report", "report", "report-link", j.id)+'</div>'],
     })),
@@ -348,13 +435,17 @@ function baseStatus(b) {
     esc(b.last_job)+'" title="Открыть отчёт · '+esc(actionName(b.last_action))+'">'+badge(b.last_status)+'</button>' : ""
   const status = active ? '<a class="status-link" href="#jobs?base='+encodeURIComponent(b.id)+
     '&amp;status=active" title="Операции в работе">'+badge(active)+'</a>' : result
+  const transfer=active && state.jobs.find(j=>j.base_id===b.id && j.status==="running" && j.transfer_progress)
   const notes = []
+  if (state.duplicate_targets?.[b.id]) notes.push("Дубликат ИБ · общая очередь")
+  if (state.creating_targets?.[b.id]) notes.push("Создание не завершено")
   if (active && (jobFailed({status:b.last_status}) || b.last_status==="warning")) notes.push(result)
   if (!active && b.last_job && (jobFailed({status:b.last_status}) || b.last_status==="warning"))
     notes.push(esc(actionName(b.last_action)))
   if (b.last_backup_delivery==="error") notes.push("Ошибка доставки копии")
   if (b.pending_config) notes.push("Конфигурация ожидает применения")
   return (status || '<span class="sub">Нет операций</span>')+
+    (transfer ? '<div class="archive-progress" data-base-progress="'+esc(transfer.id)+'">'+archiveProgress(transfer)+'</div>' : "")+
     notes.map(note=>'<span class="sub status-note">'+note+'</span>').join("")
 }
 function baseOverview(b) {
@@ -371,7 +462,9 @@ function baseOverview(b) {
     (b.kind==="web" ? "" : field("Последняя резервная копия",b.last_backup ? esc(date(b.last_backup)) : "Нет сведений")+
       (b.last_backup_delivery ? field("Доставка копии",badge(b.last_backup_delivery)) : ""))+
     (schedules.length ? field("Расписание",'<a class="textbtn" data-cmd="close" href="#schedules?base='+encodeURIComponent(b.id)+'">Заданий · '+schedules.length+'</a>') : "")+
-    '</dl><div class="actions">'+journal+(supportsBatch(b) ? btn("Копии и восстановление","copies","folder","",b.id) : "")+
+    (state.duplicate_targets?.[b.id] ? field("Одна ИБ в нескольких карточках",esc(state.duplicate_targets[b.id].map(id=>idOf(state.bases,id)?.name).join(", "))+'. Операции выполняются последовательно. Проверьте расписания перед удалением лишней карточки.') : "")+
+    (state.creating_targets?.[b.id] ? field("Создание не завершено",btn("Открыть отчёт","report","jobs","",state.creating_targets[b.id])) : "")+
+    '</dl>'+adminLinks(b)+'<div class="actions">'+journal+(supportsBatch(b) ? btn("Копии и восстановление","copies","folder","",b.id) : "")+
     (selectableBase(b) ? btn("Добавить расписание","schedule-base","schedules","",b.id) : "")+
     btn("Настройки базы","edit-base","settings","",b.id)+'</div>')
 }
@@ -476,8 +569,9 @@ function baseActions(base) {
     (selectableBase(base) ? btn("Отправить архивы","send-archives","upload","",base.id) : "")+
     '<a class="btn" href="#jobs?base='+encodeURIComponent(base.id)+'">'+ico("jobs")+'История операций</a>'+
     (supportsBatch(base) ? btn("Копии и восстановление","copies","folder","",base.id) : "")+'</div>'+
-    (supportsBatch(base) ? '<div class="menu-section">'+btn("Считать сведения из 1С","read-base","refresh","",base.id)+
-      btn("Обслуживание","base-maintenance","packages","",base.id)+btn("Диагностика","base-diagnostics","check","",base.id)+
+    (supportsBatch(base) ? '<div class="menu-section"><strong>Диагностика без остановки</strong>'+btn("Считать сведения из 1С","read-base","refresh","",base.id)+
+      btn("Диагностика","base-diagnostics","check","",base.id)+'</div><div class="menu-section">'+adminLinks(base)+
+      '<strong>Обслуживание · возможна остановка</strong>'+btn("Обслуживание","base-maintenance","packages","",base.id)+
       btn("Веб-публикация","base-publication","server","",base.id)+'</div>' : "")+
     '<div class="menu-section">'+(state.registry_groups?.length ? btn("Переместить в группу","registry-assign","folder","",base.id) : "")+
     btn("Удалить из реестра","remove-base","trash","danger",base.id)+'</div></div>'
@@ -570,7 +664,8 @@ function basesPage() {
   if (!selected && registryScope==="selected") registryScope="all"
   const modernSelected=state.bases.some(base=>selectedBaseIds.has(base.id) && supportsBatch(base))
   const organize=btn("Новая группа","registry-group-add","folder")+
-    btn("Порядок","registry-order","sort")
+    btn("Порядок","registry-order","sort")+
+    btn("Архив карточек","registry-archive","folder")
   const bulkMore=btn("Операции с выбранными","batch-operations","more")+
     btn("Добавить расписание","schedule","schedules")+
     (modernSelected ? btn("Настроить публикации","batch-publications","server") : "")+
@@ -629,16 +724,16 @@ function schedulePage() {
       const editable = s.group || Boolean(idOf(state.actions,s.action))
       const exceptions=(state.schedule_exceptions || []).filter(item=>item.schedule_id===s.id)
       const notice=exceptions.length ? '<details><summary>Пропуски и задержки</summary><ul>'+exceptions.map(item=>
-        '<li>'+esc(item.day+' · '+item.base_name+' · '+(item.outcome==="blocked" ? "Ожидает проверки прерванного задания" :
-          "Пропущено из-за прерванного задания"))+'</li>').join("")+'</ul></details>' : ""
+        '<li>'+esc(item.day+' · '+item.base_name+' · '+"Пропущено из-за прерванного задания")+'</li>').join("")+'</ul></details>' : ""
       const destination=s.actions.includes("send_archives") ? idOf(state.archive_storages,s.storage_id)?.name || "Хранилище удалено" : ""
       return { cells: [
-        "<strong>"+esc(actions)+"</strong>"+(destination ? '<small class="sub">'+esc(destination)+'</small>' : ""), names,
-        esc(days+" · "+s.time)+(s.windows ? '<small class="sub">Планировщик Windows</small>' : ""),
-        (s.enabled ? '<span class="badge ok">Включено</span>' : '<span class="badge wait">На паузе</span>')+notice,
+        "<strong>"+esc(s.name || actions)+"</strong>"+(s.name && s.name!==actions ? '<small class="sub">'+esc(actions)+'</small>' : "")+
+        '<small class="sub">Повторов · '+Number(s.retries || 0)+'</small>'+(destination ? '<small class="sub">'+esc(destination)+'</small>' : ""), names,
+        esc(days+" · "+s.time)+(s.next_run ? '<small class="sub">Далее · '+esc(date(s.next_run))+'</small>' : "")+(s.windows ? '<small class="sub">Планировщик Windows</small>' : ""),
+        (s.destination_changed ? '<span class="badge wait">Приостановлено</span><small class="sub">Подтвердите новое назначение в настройках расписания.</small>' : s.enabled ? '<span class="badge ok">Включено</span>' : '<span class="badge wait">На паузе</span>')+notice,
         '<div class="rowtools">'+
         (editable ? iconBtn("Изменить расписание","edit-group-schedule","edit",s.id) : "")+
-        btn(s.enabled ? "Приостановить" : "Возобновить",s.group ? "toggle-group-schedule" : "toggle-schedule","", "",s.id)+
+        (!s.enabled && s.destination_changed ? "" : btn(s.enabled ? "Приостановить" : "Возобновить",s.group ? "toggle-group-schedule" : "toggle-schedule","", "",s.id))+
         iconBtn("Удалить расписание",s.group ? "remove-group-schedule" : "remove-schedule","trash",s.id)+"</div>",
       ] }
     }), "", "schedule-table",
@@ -647,7 +742,7 @@ function schedulePage() {
     state.bases.some(selectableBase) ? "" : '<a class="btn" href="#bases">Перейти к базам</a>')
   return head("Расписание",(base ? '<a href="#schedules" class="btn">Все расписания</a>' : "")+
     btn("Добавить расписание",base ? "schedule-base" : "schedule","add","primary",base?.id,base ? !selectableBase(base) : !state.bases.some(selectableBase)))+
-    panel(base ? "Задания · "+base.name : "Задания",body,"",entries.length)
+    panel(base ? "Задания · "+base.name : "Задания",body,serverTimeLabel(),entries.length)
 }
 function packagesPage() {
   const body = state.packages.length
@@ -685,7 +780,10 @@ function journalResults() {
     rows.length || !jobsFilter ? jobsTable(rows) : empty("jobs","Нет подходящих операций","Выберите другое состояние.")
   const pagination = (current ? btn("Новее","history-newer","up") : "") +
     ((current?.more ?? first?.more ?? total > rows.length) ? btn("Раньше","history-older","down") : "")
-  return {html:content+(pagination ? '<div class="panel-foot actions">'+pagination+'</div>' : ""),
+  const shown=current || first
+  const stale=shown?.refresh_error ? '<div class="form-error" role="alert">Обновить журнал не удалось. Показаны данные на '+
+    esc(date(shown.received_at,true))+' · '+esc(shown.refresh_error)+' '+btn("Повторить","refresh","refresh")+'</div>' : ""
+  return {html:stale+content+(pagination ? '<div class="panel-foot actions">'+pagination+'</div>' : ""),
     total:first && !first.error ? String(total) : ""}
 }
 function jobsPage() {
@@ -702,7 +800,7 @@ function jobsPage() {
     panel(
       name ? "История запусков · "+name : "История запусков",
       filters+'<div id="journal-results">'+results.html+'</div>',
-      '<span id="journal-total" class="count" aria-label="Число операций">'+results.total+'</span>',
+      '<div class="inline">'+serverTimeLabel()+'<span id="journal-total" class="count" aria-label="Число операций">'+results.total+'</span></div>',
     )
   )
 }
@@ -824,6 +922,7 @@ function archiveStoragesPage() {
     return {cells:[
       "<strong>"+esc(profile.name)+'</strong><span class="sub">'+esc(archiveProtocols[profile.kind]+" · "+address)+"</span>",
       esc(limits || "Все копии"),'<div class="rowtools">'+
+      btn("Копии","remote-archives","folder","",profile.id)+
       btn("Проверить подключение","check-archive","check","",profile.id)+
       btn("Изменить","edit-archive","edit","",profile.id)+
       iconBtn("Удалить хранилище","remove-archive","trash",profile.id)+"</div>",
@@ -832,6 +931,12 @@ function archiveStoragesPage() {
   return panel("Хранилища архивов",rows.length ? table(["Хранилище","Хранение","Действия"],rows) :
     empty("server","Внешних хранилищ пока нет","Добавьте хранилище SSH / SFTP, FTP или WebDAV."),
     btn("Добавить хранилище","add-archive","add","primary"),rows.length)
+}
+function archiveDependencies(profile) {
+  const plans=profile ? scheduleEntries().filter(p=>p.storage_id===profile.id) : []
+  return plans.length ? '<div class="notice-inline"><strong>Связанные расписания</strong><ul>'+
+    plans.map(p=>'<li>'+esc(p.name)+' · '+esc(p.time)+'</li>').join("")+
+    '</ul>При смене адреса, пользователя, папки или протокола выполнение остановится до подтверждения каждого расписания.</div>' : ""
 }
 function archiveStorageForm(profile=null) {
   const kinds=Object.entries(archiveProtocols).map(([id,name])=>({id,name}))
@@ -873,6 +978,7 @@ function archiveStorageForm(profile=null) {
   openModal(profile ? "Изменить хранилище" : "Добавить хранилище",
     '<form class="form" data-form="'+(profile ? "edit-archive" : "add-archive")+
     '" data-update-settings="archive-storage" data-id="'+esc(profile?.id)+'">'+
+    archiveDependencies(profile)+
     window.updateSettings.tabs("archive-storage",[["Подключение",connection],["Хранение",retention]],
       "Настройки внешнего хранилища")+
     '<div class="form" data-connection-result role="status" hidden></div>'+
@@ -939,6 +1045,8 @@ async function inspectArchiveHost(button) {
 function applicationSettingsPage() {
   return panel("Обновление диспетчера",
     '<div class="form form-area"><p>Установлена версия <strong>'+esc(state.version)+'</strong>.</p>'+
+    (state.build ? '<div class="build-info">Сборка <code title="'+esc(state.build.id)+'">'+esc(state.build.id.slice(0,16))+'</code> · полный каталог MCP · '+state.build.catalog_count+
+      ' команд<small class="sub">SHA-256 · '+esc(state.build.catalog_sha256)+'</small><small class="sub">Доступные команды зависят от прав токена.</small></div>' : "")+
     '<div class="actions">'+btn("Проверить обновления в GitHub","check-app-update","refresh")+'</div>'+
     '<div id="app-update-result" class="form" role="status" hidden></div></div>')+
     panel("Служба Windows",'<div class="form form-area"><div class="actions">'+
@@ -1422,14 +1530,43 @@ const mcpToolGroups = {
   registry: "Реестр баз",
   operations: "Операции и статусы",
   schedules: "Расписания",
+  infobase_jobs: "Регламентные и фоновые задания 1С",
+  cluster: "Кластер 1С",
   storage: "Архивные хранилища",
   base_settings: "Настройки баз",
   settings: "Глобальные настройки",
   data: "Данные и метаданные 1С",
   designer: "Конфигуратор и BSL",
+  extensions: "Расширения ИБ",
+  event_log: "Журнал регистрации 1С",
+  techlog: "Технологический журнал 1С",
   maintenance_scripts: "Сценарии обслуживания",
   powershell: "Сценарии PowerShell",
   os: "Windows и файлы",
+  other: "Другие инструменты",
+}
+function mcpGroupedTools(items) {
+  const groups = new Map(Object.keys(mcpToolGroups).map(group => [group, []]))
+  for (const item of items) {
+    groups.get(groups.has(item.group) ? item.group : "other").push(item)
+  }
+  return [...groups].filter(([, tools]) => tools.length)
+}
+function mcpToolRequirements(item) {
+  if (["os", "powershell"].includes(item.group)) return "Профиль ОС"
+  if (!item.base_rights) return "Глобальный инструмент"
+  return item.base_rights.map(required =>
+    required.map(right => mcpRights[right] || right).join(" и ") || "Выбранная база").join(" или ")+
+    (item.kinds?.length===1 && item.kinds[0]==="server" ? " · только серверная ИБ" : "")
+}
+function mcpTokenTools(names, catalog) {
+  if (!names?.length) return ""
+  const selected = names.map(name => catalog.get(name) || {name, group: "other"})
+  return '<details class="mcp-tool-summary"><summary>Инструменты ('+names.length+')</summary>'+
+    mcpGroupedTools(selected).map(([group, items]) =>
+      '<div class="mcp-token-tool-section"><strong>'+esc(mcpToolGroups[group])+'</strong>'+
+      '<ul class="mcp-grants">'+items.map(item => '<li><code>'+esc(item.name)+'</code></li>').join("")+
+      '</ul></div>').join("")+'</details>'
 }
 const mcpStatuses = {
   denied: ["Отказано в доступе", "fail"],
@@ -1443,6 +1580,7 @@ function mcpPage() {
       '<a href="'+url+'"'+(key===mcpView ? ' aria-current="page"' : "")+'>'+label+'</a>').join("")+'</nav>'
   if (!mcpState || mcpState.error)
     return heading + '<p class="panel form-area" role="status">'+esc(mcpState?.error || "Загрузка…")+'</p>'
+  const catalog = new Map(mcpState.tool_catalog.map(item => [item.name, item]))
   const tokenRows = mcpState.tokens.map(token => {
     const grants = Object.entries(token.grants).map(([id, rights]) => {
       const base = idOf(state.bases, id)
@@ -1450,14 +1588,14 @@ function mcpPage() {
     }).join("")
     const legacy = token.legacy==="admin" ? " · CLI, полный доступ к агенту" : ""
     const profile = token.os_profile ? '<div>'+esc("Профиль ОС · "+token.os_profile.split(":")[0])+'</div>' : ""
-    const tools = token.tools ? '<details class="mcp-tool-summary"><summary>Инструменты ('+token.tools.length+')</summary>'+
-      '<ul class="mcp-grants">'+token.tools.map(name=>'<li><code>'+esc(name)+'</code></li>').join("")+'</ul></details>' : ""
     return {cells: [
       '<strong>'+esc(token.owner)+'</strong><div class="sub">'+esc(token.id.slice(0,8)+legacy)+'</div>',
       esc(date(token.created)),
       token.super_access ? '<strong>Супер-токен · полный доступ</strong>' :
-        profile+(grants ? '<ul class="mcp-grants">'+grants+'</ul>' : "")+tools,
-      btn("Отозвать", "mcp-revoke", "", "", token.id),
+        profile+(grants ? '<ul class="mcp-grants">'+grants+'</ul>' : "")+mcpTokenTools(token.tools, catalog),
+      '<div class="actions">'+btn("Проверить права","mcp-access","check","",token.id)+
+        (token.tools && !token.super_access && token.legacy==null ? btn("Выдать по образцу","mcp-template","add","",token.id) : "")+
+        btn("Отозвать", "mcp-revoke", "", "danger", token.id)+'</div>',
     ]}
   })
   const eventRows = mcpState.events.map(event => {
@@ -1465,8 +1603,9 @@ function mcpPage() {
     return {cells: [
       esc(date(event.started, true)),
       esc(event.owner)+'<div class="sub">'+esc(event.token_id.slice(0,8))+'</div>',
-      esc(mcpActions[event.action] || event.action),
-      esc(event.base_name || event.base_id || event.target || "—"),
+      esc(mcpActions[event.action] || catalog.get(event.action)?.description || event.action)+
+        (catalog.has(event.action) ? '<code class="sub">'+esc(event.action)+'</code>' : ""),
+      esc(event.base_name || event.base_id || "")+(event.target ? '<div class="event-target">'+esc(event.target)+'</div>' : event.base_id ? "" : "—"),
       '<span class="badge '+tone+'">'+esc(label)+'</span>',
     ]}
   })
@@ -1479,23 +1618,40 @@ function mcpPage() {
       (paging ? '<div class="form-area actions">'+paging+'</div>' : "") :
       empty("jobs","Журнал пуст","Здесь появятся вызовы инструментов, выпуск и отзыв токенов."))
 }
-function mcpIssueForm() {
+function accessBreakdown(entries,common,unavailable=[]) {
+  const section=(title,names)=>'<details><summary>'+esc(title)+' · '+names.length+'</summary>'+
+    names.map(name=>'<code class="sub">'+esc(name)+'</code>').join("")+'</details>'
+  return Object.entries(entries).map(([id,names])=>section(idOf(state.bases,id)?.name || "Удалённая база",names)).join("")+
+    section("Глобальные и ОС",common)+(unavailable.length ? section("Недоступны",unavailable) : "")
+}
+async function inspectMcpToken(id) {
+  const token=idOf(mcpState.tokens,id)
+  if (!token) return
+  openModal("Действующие права · "+token.owner,'<div class="form" id="effective-rights" role="status">Проверяем права…</div>')
+  const box=$("#effective-rights")
+  try {
+    const data=await api("/api/mcp/access",{id})
+    box.innerHTML='<p>Доступ по правам токена. Подключение к 1С проверяется при вызове.</p>'+
+      accessBreakdown(data.bases,data.common,data.unavailable)
+  } catch (e) { box.textContent=e.message }
+}
+function mcpIssueForm(template=null) {
   const {tool_catalog: catalog, os_profiles: profiles}=mcpState
   const rows=state.bases.map(base=>'<tr><th scope="row">'+esc(base.name)+'</th>'+
     mcpRightGroups.map(([,rights],index)=>rights.map(([id])=>{
       const label=esc(mcpRights[id]+" для базы «"+base.name+"»")
       if (index<2 && !supportsBatch(base)) return '<td><span aria-label="Недоступно для этого типа базы">—</span></td>'
-      return '<td><label class="grant-cell" title="'+label+'"><input type="checkbox" name="'+
+      return '<td><label data-right="'+esc(mcpRights[id])+'" class="grant-cell" title="'+label+'"><input type="checkbox" name="'+
         esc(base.id)+'" value="'+id+'" aria-label="'+label+'"></label></td>'
     }).join("")).join("")+'</tr>').join("")
-  const groups=Object.entries(mcpToolGroups).map(([group,label])=>{
-    const items=catalog.filter(item=>item.group===group)
-    if (!items.length) return ""
-    return '<details class="mcp-tool-group"'+(group==="registry" ? " open" : "")+'><summary>'+esc(label)+'</summary>'+
+  const groups=mcpGroupedTools(catalog.filter(item => !item.super_only)).map(([group,items])=>
+    '<details class="mcp-tool-group"'+(group==="registry" ? " open" : "")+
+      '><summary><span>'+esc(mcpToolGroups[group])+'</span><span class="sub mcp-tool-group-count"></span></summary>'+
       items.map(item=>'<label class="risk-check neutral">'+
         '<input type="checkbox" name="tool" value="'+esc(item.name)+'" aria-label="'+esc(item.name)+'">'+
-        '<span><code>'+esc(item.name)+'</code><small>'+esc(item.description)+'</small></span></label>').join("")+'</details>'
-  }).join("")
+        '<span><code>'+esc(item.name)+'</code><small>'+esc(item.description)+'</small>'+
+        '<small class="sub">'+esc(mcpToolRequirements(item))+'</small></span></label>').join("")+'</details>'
+  ).join("")
   const osOptions=profiles.map(profile=>'<option value="'+esc(profile.name)+'">'+esc(profile.name)+'</option>').join("")
   openModal("Выдать токен MCP", '<form class="form" data-form="mcp-issue">'+
     '<label>Владелец<input name="owner" maxlength="120" required></label>'+
@@ -1503,7 +1659,11 @@ function mcpIssueForm() {
     '<option value="super">Супер-токен · полный доступ</option></select></label>'+
     '<p class="risk-check" id="mcp-super-summary" hidden>Токен разрешает все инструменты MCP, '+
     'включая управление Диспетчером, запись данных, изменение конфигурации и управление Windows, для всех текущих и будущих баз.</p>'+
+    (template ? '<p class="notice-inline">Образец · '+esc(template.owner)+'. Старый токен продолжает действовать. Права ОС выберите заново.</p>' : "")+
     '<div class="mcp-scope" id="mcp-scoped-access">'+
+    '<div class="access-summary"><div data-access-totals role="status"></div><details><summary>Итог по базам и командам</summary><div data-access-preview></div></details></div>'+
+    '<label>Найти базу<input type="search" data-grant-search autocomplete="off"></label>'+
+    '<div class="grant-groups">'+mcpRightGroups.map(([name],i)=>'<button type="button" class="btn" aria-pressed="true" data-right-group="'+i+'">'+esc(name)+'</button>').join("")+'</div>'+
     '<div class="grant-heading"><h3 id="grant-title">Права по базам</h3>'+
     '<span class="sub" id="grant-count" role="status">Выбрано баз: 0</span></div>'+
     (rows ? '<div class="grant-scroll"><table class="grant-table" aria-labelledby="grant-title">'+
@@ -1517,8 +1677,35 @@ function mcpIssueForm() {
     (profiles.length ? "" : '<p class="sub">Для инструментов Windows настройте профиль в файле <code>mcp-os.json</code>.</p>')+
     '<div class="grant-heading"><h3>Инструменты MCP</h3><span class="sub" id="mcp-tool-count" role="status"></span></div>'+
     '<p class="sub">Для инструментов по базам выберите права в таблице. Выбранные глобальные инструменты действуют на весь Диспетчер.</p>'+
-    groups+'</div>'+actions("Выдать токен")+'</form>')
-  syncMcpIssueForm($('[data-form="mcp-issue"]',modal))
+    '<label>Найти инструмент<input type="search" data-tool-search placeholder="Применимость или имя команды" autocomplete="off"></label>'+
+    '<p data-no-tools hidden>Подходящих инструментов нет.</p>'+groups+'</div>'+actions("Выдать токен")+'</form>')
+  const form=$('[data-form="mcp-issue"]',modal)
+  if (template) {
+    form.elements.owner.value=template.owner
+    for (const input of form.querySelectorAll(".grant-cell input"))
+      input.checked=template.grants[input.name]?.includes(input.value) || false
+    for (const input of form.querySelectorAll("[name=tool]"))
+      input.checked=template.tools.includes(input.value)
+  }
+  form.addEventListener("input",event=>{
+    if (event.target.type==="search" || event.target.name==="owner") syncMcpIssueForm(form)
+  })
+  form.addEventListener("click",event=>{
+    const button=event.target.closest("[data-right-group]")
+    if (!button) return
+    const hide=button.getAttribute("aria-pressed")==="true"
+    button.setAttribute("aria-pressed",String(!hide))
+    const i=Number(button.dataset.rightGroup)
+    for (const row of form.querySelectorAll(".grant-table tbody tr"))
+      for (const cell of [row.cells[1+i*2],row.cells[2+i*2]]) cell.hidden=hide
+    const header=$(".grant-table thead",form)
+    if (header) {
+      header.rows[0].cells[i+1].hidden=hide
+      for (const cell of [header.rows[1].cells[i*2],header.rows[1].cells[i*2+1]]) cell.hidden=hide
+      form.querySelectorAll("colgroup")[i+1].hidden=hide
+    }
+  })
+  syncMcpIssueForm(form)
 }
 function syncMcpIssueForm(form) {
   const superAccess=form.elements.mode.value==="super"
@@ -1532,17 +1719,51 @@ function syncMcpIssueForm(form) {
   $("#grant-count").textContent="Выбрано баз: "+grants.size
   const profile=mcpState.os_profiles.find(entry=>entry.name===form.elements.os_profile.value)
   const catalog=new Map(mcpState.tool_catalog.map(item=>[item.name,item]))
-  let selected=0
+  const baseSearch=$("[data-grant-search]",form).value.trim().toLocaleLowerCase("ru")
+  for (const row of form.querySelectorAll(".grant-table tbody tr"))
+    row.hidden=!row.cells[0].textContent.toLocaleLowerCase("ru").includes(baseSearch)
+  const search=$("[data-tool-search]",form).value.trim().toLocaleLowerCase("ru")
+  const effective=Object.fromEntries([...grants].map(([key])=>[key,[]])), common=[]
+  const bases=new Map(state.bases.map(b=>[b.id,b]))
+  let selected=0, matched=0
   for (const input of form.querySelectorAll('[name="tool"]')) {
     const item=catalog.get(input.value)
+    const targets=item.base_rights ? [...grants].filter(([key,rights])=>
+      (!item.kinds?.length || item.kinds.includes(bases.get(key)?.kind)) &&
+      item.base_rights.some(required=>required.every(right=>rights.has(right)))) : []
     const eligible=["os","powershell"].includes(item.group) ? profile?.tools.includes(item.name) :
-      !item.base_rights || [...grants.values()].some(rights=>
-        item.base_rights.some(required=>required.every(right=>rights.has(right))))
+      !item.base_rights || targets.length>0
     input.disabled=!eligible
     if (!eligible) input.checked=false
-    if (input.checked) selected++
+    if (input.checked) {
+      selected++
+      if (item.base_rights) for (const [id] of targets) effective[id].push(item.name)
+      else common.push(item.name)
+    }
+    const label=input.closest("label")
+    label.hidden=!label.textContent.toLocaleLowerCase("ru").includes(search)
+    if (!label.hidden) matched++
   }
-  $("#mcp-tool-count").textContent="Выбрано: "+selected
+  for (const group of form.querySelectorAll(".mcp-tool-group")) {
+    const enabled = group.querySelectorAll('[name="tool"]:enabled')
+    const checked = group.querySelectorAll('[name="tool"]:checked')
+    group.querySelector(".mcp-tool-group-count").textContent = "Выбрано "+checked.length+" · доступно "+enabled.length+" из "+group.querySelectorAll("[name=tool]").length
+    group.hidden=!group.querySelector("label:not([hidden])")
+    if (search) {
+      if (!("beforeSearch" in group.dataset)) group.dataset.beforeSearch=String(group.open)
+      group.open=!group.hidden
+    } else if ("beforeSearch" in group.dataset) {
+      group.open=group.dataset.beforeSearch==="true"
+      delete group.dataset.beforeSearch
+    }
+  }
+  $("[data-no-tools]",form).hidden=!!matched
+  $("[data-access-totals]",form).textContent=[form.elements.owner.value || "Без владельца",
+    "Баз · "+grants.size,"Команд · "+selected,"Глобальных и ОС · "+common.length].join("   /   ")
+  const preview=$("[data-access-preview]",form)
+  const next=accessBreakdown(effective,common)
+  if (preview.innerHTML!==next) preview.innerHTML=next
+  $("#mcp-tool-count").textContent="Выбрано "+selected
   $('[type="submit"]',form).disabled=!superAccess && !selected
 }
 function mcpIssued(token) {
@@ -1595,14 +1816,40 @@ function replaceContent(element, html) {
     else (modal.open ? $("#modal-title") : $("#main")).focus({ preventScroll: true })
   }
 }
+function readDismissedDeliveries() {
+  try {
+    const ids=JSON.parse(localStorage.getItem(deliveryDismissKey) || "[]")
+    return new Set(Array.isArray(ids) ? ids : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function renderDeliveryNotice() {
+  const visible=(state?.delivery_problems || []).some(id=>!dismissedDeliveries.has(id))
+  let banner=$("#delivery-notice")
+  if (visible && !banner) {
+    $("#content").insertAdjacentHTML("beforebegin",
+      '<div id="delivery-notice" class="notice err" role="region" aria-label="Передача копий">'+
+      '<div role="status">Есть задержки или ошибки передачи копий. '+
+      '<a href="#jobs">Проверить журнал операций</a></div>'+
+      iconBtn("Скрыть предупреждение о передаче копий","dismiss-delivery","close","")+'</div>')
+    banner=$("#delivery-notice")
+  }
+  if (banner) banner.hidden=!visible
+}
+
+window.addEventListener("storage", event => {
+  if (event.key!==deliveryDismissKey) return
+  dismissedDeliveries=readDismissedDeliveries()
+  renderDeliveryNotice()
+})
+
 function render() {
   if (!state) return
-  const alert = state.cloud_problem
-    ? '<div class="notice err">Есть задержки или ошибки передачи копий. <a href="#jobs">Проверить журнал операций</a></div>'
-    : ""
   const content=pages[page]()
-  replaceContent($("#content"),alert+(Object.hasOwn(settingsSections,page) ? settingsHeader()+
-    '<div class="settings-layout">'+settingsNavigation()+'<div class="settings-body">'+content+'</div></div>' : content))
+  replaceContent($("#content"),Object.hasOwn(settingsSections,page) ? settingsHeader()+
+    '<div class="settings-layout">'+settingsNavigation()+'<div class="settings-body">'+content+'</div></div>' : content)
   if (page === "bases") syncSelectVisibleBases()
   if (page === "settings/mcp-tunnel") initMcpTunnel($("#mcp-tunnel-settings"))
   if (page === "settings/group") syncPolicyInheritance($('[data-update-settings="group"]'))
@@ -1669,7 +1916,27 @@ function closeNav(restoreFocus = false) {
   $(".workarea").inert = false
   if (wasOpen && restoreFocus) $("#nav-toggle").focus()
 }
-window.addEventListener("hashchange", () => {
+const dirtySettings=new Set()
+function markSettings(event) {
+  const form=event.target.closest("#content form[data-form]")
+  if (form && Object.hasOwn(settingsSections,page) && !event.target.matches('[type="search"]') &&
+      form.dataset.form!=="select-policy-group") dirtySettings.add(form)
+  if (event.type==="input" && event.target.form?.dataset.form==="remote-restore" && event.target.name!=="confirm")
+    syncRemoteRestoreTarget()
+}
+document.addEventListener("input",markSettings)
+document.addEventListener("change",markSettings)
+function discardSettings() {
+  if (!dirtySettings.size) return true
+  if (!confirm("В настройках есть несохранённые изменения. Покинуть раздел и отменить изменения?")) return false
+  dirtySettings.clear()
+  return true
+}
+window.addEventListener("beforeunload",event=>{
+  if (dirtySettings.size) {event.preventDefault();event.returnValue=""}
+})
+window.addEventListener("hashchange", event => {
+  if (!discardSettings()) {history.replaceState(null,"",event.oldURL);return}
   const focus = ["job-filter","job-base"].includes(document.activeElement.id) ? document.activeElement.id : ""
   navigate()
   const control=focus && document.getElementById(focus)
@@ -1701,12 +1968,6 @@ document.addEventListener("keydown", (ev) => {
   }
 })
 window.matchMedia("(max-width: 1100px)").addEventListener("change", () => closeNav())
-$("#today").textContent = new Intl.DateTimeFormat("ru-RU", {
-  weekday: "short",
-  day: "numeric",
-  month: "long",
-  year: "numeric",
-}).format(new Date())
 async function refresh(force = false) {
   if (loading && !force) return
   const sequence = ++newestRefresh
@@ -1719,12 +1980,24 @@ async function refresh(force = false) {
     if (full) fullStateAt=Date.now()
     for (const k of ["bases", "jobs", "actions", "packages", "schedules"])
       if (!Array.isArray(data[k])) throw new Error("Сервер вернул неполное состояние.")
-    if (page==="jobs" && (jobsBaseId || jobsFilter) && !olderJobPages.length) {
+    const older=olderJobPages.at(-1)
+    if (page==="jobs" && older && older.jobs.some(jobActive)) {
+      const updated=await api(historyPath(jobsBaseId,older.before)).catch(e=>({error:e.message}))
+      if (sequence!==newestRefresh) return
+      if (olderJobPages.at(-1)===older) {
+        if (updated.error) older.refresh_error=updated.error
+        else Object.assign(older,updated,{received_at:data.server_now,refresh_error:""})
+      }
+    }
+    if (page==="jobs" && (jobsBaseId || jobsFilter) && !older) {
       const base=jobsBaseId
       const filter=jobsFilter
       const journal=await api(historyPath(base)).catch(error=>({error:error.message}))
       if (sequence!==newestRefresh) return
-      if (page==="jobs" && jobsBaseId===base && jobsFilter===filter && (!journal.error || !baseJournal?.jobs)) baseJournal=journal
+      if (page==="jobs" && jobsBaseId===base && jobsFilter===filter) {
+        baseJournal=journal.error && baseJournal?.jobs ? {...baseJournal,refresh_error:journal.error} :
+          {...journal,received_at:data.server_now}
+      }
     }
     if (page==="mcp") {
       const before=mcpBefore
@@ -1741,6 +2014,12 @@ async function refresh(force = false) {
     }
     const first = !state
     state = data
+    renderDeliveryNotice()
+    const today = $("#today")
+    today.dateTime = data.server_now
+    today.textContent = date(data.server_now)+" · "+serverZone()
+    today.title = "Время сервера"
+    updateScheduleClock()
     $("#app-version").textContent = data.version ? "Диспетчер 1С · "+data.version : ""
     const eligible = new Set(state.bases.filter(selectableBase).map((b) => b.id))
     for (const id of selectedBaseIds) {
@@ -1749,7 +2028,7 @@ async function refresh(force = false) {
     setConnection(true)
     if (
       first ||
-      force ||
+      (force && !dirtySettings.size) ||
       (!modal.open && !$(".base-menu:popover-open") &&
         !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName) &&
         !Object.hasOwn(settingsSections, page))
@@ -1923,7 +2202,9 @@ modal.addEventListener("close", () => {
   closeReportStream()
   modalReport = null
   reportJob = null
+  const wasReport=!!$("#report-content")
   $("#modal-body").replaceChildren()
+  if (wasReport && ["jobs","bases"].includes(page)) void refresh()
 })
 const actions = (submit, extra = "") =>
   '<div class="form-actions">' + extra +
@@ -1978,7 +2259,7 @@ function baseForm(b = null) {
       '<label>Обновления<select name="pause_mode" id="pause-mode">'+
       selectOptions([{id:"active",name:"Разрешены"},{id:"until",name:"Приостановить до даты"},
         {id:"paused",name:"До возобновления"}],saved.paused ? "paused" : pauseDate ? "until" : "active",x=>x.name)+
-      '</select></label></div><label id="pause-date">Пауза по указанную дату включительно<input type="date" name="pause_until" value="'+
+      '</select></label></div><label id="pause-date">Пауза по указанную дату включительно (по серверу)<input type="date" name="pause_until" value="'+
       esc(pauseDate)+'"></label>'+
       '<label class="risk-check" id="base-force-sessions"><input type="checkbox" name="force_terminate_sessions"' +
       (!b || !supportsBatch(b) || b.force_terminate_sessions ? " checked" : "") +
@@ -2016,7 +2297,8 @@ async function loadBackupPages(baseId) {
   } while (before)
   return available
 }
-const backupOptions = (copy) => copy.name+(copy.current_target ? "" : " · прежнее подключение")+
+const backupLabel = (copy) => copy.created ? date(copy.created,true)+" · "+copy.file_name : copy.name
+const backupOptions = (copy) => backupLabel(copy)+(copy.current_target ? "" : " · прежнее подключение")+
   (copy.verified ? "" : " · без исходной SHA-256")
 async function copiesForm(baseId, artifactId="") {
   const base = idOf(state.bases,baseId)
@@ -2026,9 +2308,12 @@ async function copiesForm(baseId, artifactId="") {
   const copies=available.filter(copy=>copy.kind==="dt" || !copy.kind)
   const native=available.filter(copy=>["bak","pgdump"].includes(copy.kind))
   const external = btn("Подключить файл DT","import-backup","folder","",baseId)
+  const remote = state.archive_storages?.length ?
+    btn("Внешние копии","base-remote-archives","download","",baseId) : ""
   openModal("Копии · "+base.name,
+    (remote ? '<div class="actions remote-copy-entry">'+remote+'</div>' : "")+
     (native.length ? '<details><summary>Копии средствами СУБД</summary><ul>'+native.map(copy=>
-      '<li><a href="/api/artifacts/'+esc(copy.id)+'">'+esc(copy.name)+'</a></li>').join("")+'</ul></details>' : "")+
+      '<li><a href="/api/artifacts/'+esc(copy.id)+'">'+esc(backupLabel(copy))+'</a></li>').join("")+'</ul></details>' : "")+
     (copies.length ? '<form class="form" data-form="restore-copy"><input name="base_id" type="hidden" value="'+esc(baseId)+'">'+
     '<label>Копия<select name="artifact_id" required>'+selectOptions(copies,artifactId,backupOptions)+'</select></label>'+
     '<label>Куда восстановить<select name="restore_mode" id="restore-mode"><option value="new">В новую файловую базу</option>'+
@@ -2038,6 +2323,119 @@ async function copiesForm(baseId, artifactId="") {
     '<label class="risk-check"><input name="confirm" type="checkbox" required><span id="restore-approval">Подтверждаю создание новой базы из выбранной копии.</span></label>'+
     '<div>'+external+'</div>'+actions("Восстановить")+'</form>'
     : '<p>Здесь появятся выгрузки DT этой базы.</p><div class="form-actions">'+external+'</div>'))
+}
+
+let remoteArchiveView
+
+function openRemoteArchives(storageId="",baseId="") {
+  const profiles=state.archive_storages || []
+  if (!profiles.length) return
+  remoteArchiveView={storageId:idOf(profiles,storageId)?.id || profiles[0].id,baseId,source:baseId.slice(0,8),offset:0}
+  return showRemoteArchives()
+}
+
+async function showRemoteArchives() {
+  const view=remoteArchiveView
+  openModal("Внешние копии",
+    '<div class="form"><div class="formcols"><label>Хранилище<select id="remote-storage">'+
+    selectOptions(state.archive_storages,view.storageId,profile=>profile.name)+'</select></label>'+
+    '<label>База-источник<select id="remote-source" disabled><option>Все базы</option></select></label></div>'+
+    '<div class="actions">'+btn("Обновить список","refresh-remote-archives","refresh")+
+    (view.baseId ? btn("Локальные копии","copies","folder","",view.baseId) : "")+'</div>'+
+    '<div id="remote-catalog" aria-live="polite"><p class="sub">Читаем список файлов из хранилища…</p></div></div>')
+  const generation=modalGeneration
+  try {
+    const result=await api("/api/remote-archives/catalog",{storage_id:view.storageId,source:view.source,offset:view.offset})
+    if (!modal.open || generation!==modalGeneration) return
+    view.items=result.items
+    view.source=result.source
+    const source=$("#remote-source")
+    source.innerHTML='<option value="">Все базы</option>'+result.sources.map(group=>
+      '<option value="'+esc(group.id)+'">'+esc(group.name+' ['+group.id+'] · '+group.count)+'</option>').join("")
+    if (view.source && !result.sources.some(s=>s.id===view.source))
+      source.add(new Option("Нет копий · "+view.source,view.source))
+    source.value=view.source
+    source.disabled=!result.sources.length
+    const rows=result.items.map((copy,index)=>({cells:[
+      '<strong>'+esc(copy.source)+'</strong><span class="sub">'+esc(copy.filename)+'</span>',
+      esc(date(copy.created)),esc(remoteArchiveFormat(copy)+" · "+copy.size.toLocaleString("ru-RU")+" байт"),
+      esc(copy.verified ? "Исходная SHA-256" : "Сверка с хранилищем"),
+      btn("Выбрать","select-remote-archive","","",index),
+    ]}))
+    const paging='<div class="actions"><span class="sub">'+(view.offset+1)+'–'+(view.offset+rows.length)+
+      ' из '+result.total+'</span>'+
+      (view.offset ? btn("Назад","page-remote-archives","","",Math.max(0,view.offset-100)) : "")+
+      (result.next_offset!==null ? btn("Далее","page-remote-archives","","",result.next_offset) : "")+'</div>'
+    $("#remote-catalog").innerHTML=rows.length ?
+      table(["Источник и файл","Дата","Формат и размер","Проверка","Действия"],rows)+paging :
+      view.offset ? '<p>Список копий изменился.</p>'+btn("К началу списка","page-remote-archives","","","0") :
+      view.source && result.sources.length ? empty("folder","Копий этой базы нет","Выберите другой источник вручную.",
+        btn("Показать копии других баз","all-remote-archives","folder")) :
+      empty("folder","Копий в хранилище нет","Здесь появятся архивы, отправленные в этот каталог.")
+  } catch (error) {
+    if (modal.open && generation===modalGeneration)
+      $("#remote-catalog").innerHTML='<p class="form-error" role="alert">'+esc(error.message)+'</p>'
+  }
+}
+
+function remoteArchiveFormat(copy) {
+  if (copy.purpose==="vss") return "Снимок VSS"
+  if (copy.purpose==="legacy") return "ZIP · 1С 7.7"
+  return copy.kind.toUpperCase()
+}
+
+function remoteArchiveForm(index) {
+  const view=remoteArchiveView
+  const copy=view?.items?.[index]
+  if (!copy) return
+  const profile=idOf(state.archive_storages,view.storageId)
+  const bases=state.bases.filter(supportsBatch)
+  const selection='<input type="hidden" name="selection" value="'+esc(copy.selection)+'">'
+  const restore=copy.modes.length ? '<form class="form light-section" data-form="remote-restore">'+selection+
+    '<label>Куда восстановить<select name="mode" id="remote-restore-mode"><option value="new">В новую файловую базу</option>'+
+    (copy.modes.includes("existing") && bases.length ? '<option value="existing">В существующую базу</option>' : "")+
+    '</select></label><div class="form" id="remote-new-target">'+
+    '<label>Название новой базы<input name="name" maxlength="200" required value="'+esc(copy.source.slice(0,175)+" · восстановленная")+'"></label>'+
+    '<label>Папка на сервере Диспетчера'+pathControl('<input name="connection" placeholder="D:\\Базы\\Восстановленная" required>',"destination")+
+    '</label><label>Платформа<select name="platform"><option value="">По умолчанию</option>'+
+    (state.platforms || []).map(platform=>'<option value="'+esc(platform)+'">'+esc(titleForPlatform(platform))+'</option>').join("")+
+    '</select></label></div>'+
+    '<label id="remote-existing-target" hidden>Целевая база<select name="base_id" disabled required><option value="">Выберите базу</option>'+
+    selectOptions(bases,copy.source_id && copy.source_id===view.baseId?.slice(0,8) ? view.baseId : "",base=>base.name+" · "+base.connection)+'</select></label>'+
+    '<label class="risk-check"><input name="confirm" type="checkbox" required><span id="remote-restore-approval"></span></label>'+
+    '<div class="form-actions"><button class="btn primary" type="submit">Восстановить</button></div></form>' :
+    '<p class="sub">Формат '+esc(remoteArchiveFormat(copy))+' доступен для скачивания и восстановления штатными средствами.</p>'
+  openModal("Внешняя копия",'<div class="form"><div class="actions">'+
+    btn("К списку копий","refresh-remote-archives","folder")+'</div>'+
+    '<section class="light-section"><strong>'+esc(copy.source)+'</strong><span class="sub">'+
+    esc([profile?.name,date(copy.created),remoteArchiveFormat(copy)].filter(Boolean).join(" · "))+'</span>'+
+    '<span class="sub">'+esc(copy.filename)+'</span><span class="sub">'+esc(copy.verified ?
+      "Будет проверена исходная SHA-256." : "Будет сверена SHA-256 текущего файла в хранилище.")+'</span></section>'+
+    '<form class="form-actions" data-form="remote-download">'+selection+
+    '<input type="hidden" name="mode" value="download"><button class="btn" type="submit">'+ico("download")+'Скачать копию</button></form>'+
+    restore+'</div>')
+  syncRemoteRestoreTarget()
+}
+
+function syncRemoteRestoreTarget() {
+  const mode=$("#remote-restore-mode")
+  if (!mode) return
+  const existing=mode.value==="existing"
+  const newTarget=$("#remote-new-target"), target=$("#remote-existing-target")
+  newTarget.hidden=existing
+  for (const control of newTarget.querySelectorAll("input,select,button")) control.disabled=existing
+  target.hidden=!existing
+  const select=$("select",target)
+  select.disabled=!existing
+  mode.form.elements.confirm.checked=false
+  const base=idOf(state.bases,select.value)
+  const copy=remoteArchiveView.items.find(item=>item.selection===mode.form.elements.selection.value)
+  const source=copy.source+" ["+copy.source_id+"] · "+date(copy.created)+" · "+(copy.verified?"исходная SHA-256":"сверка с хранилищем")
+  const destination=existing ? (base ? base.name+" · "+base.connection : "выберите базу") :
+    [mode.form.elements.namedItem("name").value,mode.form.elements.connection.value].join(" · ")
+  $("#remote-restore-approval").textContent=source+" → "+destination+". "+(existing ?
+    "Подтверждаю замену данных. Перед заменой Диспетчер создаст резервную копию." :
+    "Подтверждаю создание новой файловой базы.")
 }
 function baseTools(base,section) {
   const policies = state.update_policies?.["base:"+base.id] || {}
@@ -2055,7 +2453,8 @@ function baseTools(base,section) {
   const buttons=tools=>'<div class="actions">'+tools.map(([action,label])=>
     '<button class="btn" type="button" data-cmd="base-operation" data-id="'+esc(base.id)+
     '" data-action="'+action+'">'+esc(label)+'</button>').join("")+'</div>'
-  openModal(section+" · "+base.name,section==="Диагностика" ? buttons(diagnostics) :
+  openModal(section+" · "+base.name,section==="Диагностика" ? '<div class="form"><h3>Чтение без завершения сеансов</h3>'+buttons(diagnostics.slice(0,2))+adminLinks(base)+
+    '<h3>Обслуживание базы</h3><p>Потребуется монопольный доступ. Реиндексация и исправление изменяют базу. Перед началом проверьте резервную копию.</p>'+buttons(diagnostics.slice(2))+'</div>' :
     '<div class="form"><section class="light-section"><h3>Обновить из файла</h3>'+updateFileForm(base.id,"update")+
     '</section><section class="light-section"><h3>Операции с конфигурацией</h3>'+buttons(maintenance)+'</section></div>')
 }
@@ -2073,17 +2472,38 @@ function updateFileForm(baseId,action) {
     actions("Проверить файл")+'</form>'
 }
 const updateResetNotice = '<p class="sub">Если основная конфигурация отличается от конфигурации БД, Диспетчер сохранит её в CF и начнёт обновление с конфигурации БД.</p>'
+function resolvedBackupMethod(base) {
+  return base.kind==="server" ? base.backup_method || state.backup_defaults?.backup_method || "dt" : "dt"
+}
+
+function preUpdateCopy(base, policy, planned) {
+  const before=planned?.before ?? policy.backup_before
+  const rollback=planned?.rollback ?? policy.rollback
+  const sql=before && (planned?.method || resolvedBackupMethod(base))==="sql"
+  const profile=idOf(state.sql_profiles || [],base.sql_profile_id)
+  const kind=planned?.sql_kind || profile?.kind
+  const type=kind==="mssql" ? "BAK" : kind==="postgres" ? "PGDUMP" : ""
+  if (sql) {
+    const text=type ? "Копия средствами СУБД ("+type+") перед обновлением" :
+      "Копия средствами СУБД перед обновлением"
+    return {text:text+(rollback ? " и DT для автоотката" : ""),
+            warning:!base.sql_profile_id,missing:!base.sql_profile_id ? "в карточке не выбрано подключение к СУБД" : ""}
+  }
+  return {text:before ? "Одна копия DT перед цепочкой" : rollback ? "Копия DT для автоотката" : "Без копии перед обновлением",
+          warning:!before && !rollback,missing:""}
+}
+
 // Read the same scope order as update_policy.effective. The server rechecks the settings at execution.
-function updateImpact(base) {
+function updateImpact(base,planned) {
   const policies=state.update_policies || {}
   const policy={...state.update_defaults,...policies["group:"+base.update_group],...policies["base:"+base.id]}
   const terminate=base.kind==="server" && base.force_terminate_sessions && policy.session_mode==="terminate"
-  const backup=policy.backup_before || policy.rollback
-  const text=[backup ? "Одна копия DT перед цепочкой" : "Без копии DT перед обновлением"]
-  if (policy.rollback) text.push("автооткат")
+  const copy=preUpdateCopy(base,policy,planned)
+  const text=[copy.text]
+  if (copy.missing) text.push(copy.missing)
   if (terminate) text.push("завершение сеансов пользователей")
   if (base.active_job_status) text.push("у базы уже есть задание в работе")
-  return '<small class="'+(!backup || terminate ? "impact-warning" : "")+'">'+esc(text.join(" · "))+'</small>'
+  return '<small class="'+(copy.warning || terminate ? "impact-warning" : "")+'">'+esc(text.join(" · "))+'</small>'
 }
 function updateSummary(base) {
   const versions=[base.config_version && !base.config_error ? "Версия "+base.config_version : "Версия не подтверждена"]
@@ -2134,7 +2554,7 @@ async function prepareUpdates(baseIds) {
           (plan.route.length ? '<p class="sub">Платформа '+esc(plan.platform)+
             (plan.requirements.length ? " · Требования поставок "+esc(plan.requirements.join(", ")) : "")+
             " · БСП "+(plan.bsp ? "после обновления" : "вручную или не требуется")+".</p>" :
-            '<p class="sub">'+esc(job.message)+'</p>') : "")+(base && included ? updateImpact(base) : "")+'</li>'
+            '<p class="sub">'+esc(job.message)+'</p>') : "")+(base && included ? updateImpact(base,plan.backup) : "")+'</li>'
     }).join("")
     const form = ready.length ? '<form class="form" data-form="apply-plan">'+ready.map(({job})=>
       '<input type="hidden" name="base_id" value="'+esc(job.base_id)+'"><input type="hidden" name="preview_id" value="'+esc(job.id)+'">').join("")+
@@ -2181,6 +2601,17 @@ function archiveSendFields(suffix="",saved={}) {
     selectOptions([{id:"all",name:"Все недоставленные архивы"},{id:"latest",name:"Последний архив"}],saved.archive_mode || "all",x=>x.name)+
     '</select></label>'+(profiles.length ? "" : '<p class="sub">Сначала добавьте подключение в настройках внешних хранилищ.</p>')
 }
+function operationImpact(base,action) {
+  if (!action || !supportsBatch(base)) return ""
+  const sql=action.session_policy==="backup_method" && resolvedBackupMethod(base)==="sql"
+  if (sql || action.session_policy==="none") return '<small class="sub">Без блокировки и завершения сеансов Диспетчером</small>'
+  const p=state.update_policies || {}
+  const policy={...state.update_defaults,...p["group:"+base.update_group],...p["base:"+base.id]}
+  const terminate=base.kind==="server" && base.force_terminate_sessions && policy.session_mode==="terminate"
+  const copy=action.advanced ? preUpdateCopy(base,policy) : null
+  const backup=copy ? " · "+copy.text+(copy.missing ? " · "+copy.missing : "") : ""
+  return '<small class="notice-inline">'+(terminate ? "Возможно принудительное завершение сеансов" : "Возможна временная блокировка работы")+esc(backup)+'</small>'
+}
 function operationForm(baseId,actionId,packageId="",extension="") {
   const base=idOf(state.bases,baseId)
   const action=idOf(state.actions,actionId)
@@ -2202,7 +2633,7 @@ function operationForm(baseId,actionId,packageId="",extension="") {
       " для базы «"+base.name+"».")+'</span></label>' : ""
   openModal(action.label+" · "+base.name,
     '<form class="form" data-form="run"><input name="base_id" type="hidden" value="'+esc(baseId)+'">'+
-    '<input name="action" type="hidden" value="'+esc(actionId)+'">'+checkInfo+
+    '<input name="action" type="hidden" value="'+esc(actionId)+'">'+checkInfo+operationImpact(base,action)+
     (publication ? publicationSummary(publication) : "")+packageField+extensionField+
     (actionId==="send_archives" ? archiveSendFields() : "")+
     (actionId==="update_latest" ? '<div class="update-target"><strong>'+esc(base.connection)+'</strong>'+updateSummary(base)+'</div>'+updateChoices() :
@@ -2217,7 +2648,7 @@ function batchOperationForm(action,baseIds) {
   const updating=action==="update_latest"
   const fields = bases.map((b) => '<input type="hidden" name="base_ids" value="' + esc(b.id) + '">').join("")
   const list = bases.map(b=>"<li><strong>"+esc(b.name)+"</strong><small>"+esc(b.connection)+"</small>"+
-    (updating ? updateSummary(b) : "")+"</li>").join("")
+    (updating ? updateSummary(b) : operationImpact(b,idOf(state.actions,action)))+"</li>").join("")
   openModal(updating ? "Обновить выбранные базы" : "Архивировать выбранные базы",
     '<form class="form" data-form="batch"><input type="hidden" name="action" value="'+esc(action)+'">'+
     fields + '<fieldset><legend>Отмеченные базы (' + bases.length + ')</legend><ul class="batch-bases">' +
@@ -2301,6 +2732,7 @@ function renderBatchFields(form,individual=false) {
       const publication=publicationActions.includes(action.id) && publicationOf(base)
       return '<li><strong>'+esc(base.name)+'</strong>'+
         (publication ? '<small>'+esc(publication.url || "/"+publication.alias+"/")+'</small>' : "")+
+        (!reason ? operationImpact(base,action) : "")+
         (reason ? '<small>'+esc(reason)+'</small>' : '<input type="hidden" name="base_ids" value="'+esc(base.id)+'">'+
           (!shared || individual ? '<div class="form">'+batchOperationFields(action.id,":"+base.id,base)+'</div>' : ""))+'</li>'
     }).join("")+'</ul></fieldset>'+
@@ -2374,29 +2806,41 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
   openModal(schedule ? "Изменить расписание" : "Добавить расписание",`
     <form class="form schedule-editor" data-form="${schedule ? "edit-group-schedule" : "group-schedule"}" data-id="${esc(schedule?.id)}">
       <div class="schedule-body">
+        <div class="formcols"><label>Название расписания<input name="name" maxlength="150" value="${esc(schedule?.name)}" placeholder="По названиям операций"></label>
+          <label>Повторов после ошибки<input name="retries" type="number" min="0" max="3" required value="${schedule?.retries || 0}"></label></div>
+        <small data-retry-info></small>
         <div role="group" aria-labelledby="schedule-operations-heading">
           <div class="schedule-operations-header">
             <h3 id="schedule-operations-heading">Операции по порядку</h3>
             <button type="button" class="btn subtle schedule-add" data-schedule-add>${ico("add")}Добавить операцию</button>
           </div>
           <div class="form" data-schedule-operations></div>
+          <p class="sub" data-schedule-order hidden>Для каждой базы шаги выполняются по порядку. После отмены или ошибки без оставшихся повторов следующие шаги для этой базы отменяются. Остальные базы продолжают работу.</p>
         </div>
-        <fieldset data-send-settings><legend>Отправка архивов</legend><div class="form">${archiveSendFields("",schedule || {})}</div></fieldset>
+        <fieldset data-send-settings><legend>Отправка архивов</legend><div class="form">${archiveSendFields("",schedule || {})}
+          <div data-schedule-target></div>
+          ${schedule?.destination_changed ? '<label class="risk-check"><input name="confirm_destination" type="checkbox" required>Подтверждаю новое назначение для этого расписания</label>' : ""}</div></fieldset>
         <div class="schedule-timing"><fieldset><legend>Дни недели</legend><div class="schedule-days">${days}</div>
           <div class="schedule-presets"><button type="button" data-days="0123456">Каждый день</button>
           <button type="button" data-days="01234">Будни</button><button type="button" data-days="56">Выходные</button></div></fieldset>
-          <label>Время<input name="time" type="time" required value="${esc(schedule?.time || "03:00")}"></label></div>
+          <label><span id="schedule-time-label">Время по серверу</span>
+            <input name="time" type="time" required aria-labelledby="schedule-time-label" aria-describedby="schedule-server-clock"
+              value="${esc(schedule?.time || "03:00")}">
+          </label></div>
         <fieldset><legend>Базы</legend>
           <input type="search" data-schedule-search aria-label="Найти базу для расписания" placeholder="Найти базу" autocomplete="off">
           <div class="schedule-list"><label class="schedule-all"><input type="checkbox" data-schedule-all>Выбрать все показанные</label>
           ${rows}<p class="sub" data-schedule-empty hidden>Подходящих баз нет.</p></div></fieldset>
-        <input type="hidden" name="name" value="${esc(schedule?.name)}">
+
         ${state.service_mode ? "" : `<label class="schedule-windows"><input name="confirm_windows" type="checkbox"${checked(schedule?.windows)}>
           <span>Запускать через Планировщик Windows<small>Требуется включённый компьютер с открытым сеансом пользователя.</small></span></label>`}
         <label class="risk-check" id="group-confirm" hidden><input name="confirm" type="checkbox" disabled>
           <span>Подтверждаю автоматическое изменение выбранных баз по расписанию.</span></label>
       </div>
-      <div class="schedule-footer"><p data-schedule-summary role="status"></p>${actions("Сохранить расписание")}</div>
+      <div class="schedule-footer"><div class="schedule-preview" aria-live="polite">
+        <strong data-schedule-preview></strong><small id="schedule-server-clock" data-schedule-clock></small>
+        <span data-schedule-warning hidden>Сегодня нового запуска по этому расписанию не будет.</span></div>
+        <p data-schedule-summary role="status"></p>${actions("Сохранить расписание")}</div>
     </form>`)
   const form=$(".schedule-editor",modal)
   const search=$("[data-schedule-search]",form)
@@ -2427,12 +2871,23 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
       stepButton(i,"Удалить","trash","data-step-remove",sequence.length===1)+
       '</div></div>').join("")
     add.disabled=sequence.length===20
+    $("[data-schedule-order]",form).hidden=sequence.length<2
   }
   function sync(resetConfirmation=false) {
     const selected=sequence.map(step=>idOf(state.actions,step.action)).filter(Boolean)
     const sending=sequence.some(step=>step.action==="send_archives")
     if (resetConfirmation) setMutationConfirmation($("#group-confirm",form),selected.some(action=>action.mutation))
     const sendSettings=$("[data-send-settings]",form)
+    const safe=selected.filter(action=>action.retryable).map(action=>action.schedule_label || action.label)
+    $("[data-retry-info]",form).textContent=safe.length ?
+      "От 0 до 3 повторов с интервалом 5 минут. Только для операций «"+safe.join("», «")+"». Изменения базы автоматически не повторяются." :
+      "Выбранные операции автоматически не повторяются. Число повторов сохраняется для безопасных шагов."
+    const destination=idOf(state.archive_storages || [],form.elements.storage_id.value)
+    const display=$("[data-schedule-target]",form)
+    const next=destination ? [destination.url || destination.host,destination.port,destination.username,destination.folder].filter(Boolean).join(" · ") : ""
+    if (display.textContent!==next && form.elements.confirm_destination) form.elements.confirm_destination.checked=false
+    display.textContent=next
+    display.dataset.revision=destination?.revision || ""
     sendSettings.hidden=!sending
     sendSettings.disabled=!sending
     const query=search.value.trim().toLocaleLowerCase("ru")
@@ -2449,6 +2904,7 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
     all.indeterminate=!all.checked && visible.some(input=>input.checked)
     $("[data-schedule-empty]",form).hidden=!!visible.length
     const days=dayInputs.filter(input=>input.checked)
+    updateScheduleClock(form)
     dayInputs[0].setCustomValidity(days.length ? "" : "Выберите хотя бы один день.")
     search.setCustomValidity(chosen.length ? "" : "Выберите хотя бы одну базу.")
     const dayLabel=days.length===7 ? "Каждый день" : days.map(input=>scheduleDays[Number(input.value)]).join(", ") || "Дни не выбраны"
@@ -2520,28 +2976,49 @@ function packageForm() {
     actions("Добавить")+'</form>')
 }
 function confirmRemove(record, entity) {
-  const base = entity === "base"
-  openModal(
-    base ? "Удалить базу из реестра" : "Удалить расписание",
-    '<form class="form" data-form="remove-' +
-      entity +
-      '" data-id="' +
-      esc(record.id) +
-      '"><p>' +
-      esc(
-        base
-          ? "Удалить карточку «" + record.name + "» из реестра? Файлы базы сохранятся."
-          : "Удалить ежедневный запуск «" +
-              actionName(record.action) +
-              "» для базы «" +
-              record.base_name +
-              "»?",
-      ) +
-      "</p>" +
-      actions(base ? "Удалить карточку" : "Удалить расписание") +
-      "</form>",
-  )
+  if (entity === "base") return previewBaseRemoval(record)
+  openModal("Удалить расписание",
+    '<form class="form" data-form="remove-schedule" data-id="'+esc(record.id)+'"><p>'+
+    esc("Удалить ежедневный запуск «"+actionName(record.action)+"» для базы «"+record.base_name+"»?")+
+    '</p>'+actions("Удалить расписание")+'</form>')
 }
+async function previewBaseRemoval(base) {
+  openModal("Удалить карточку из реестра",'<p role="status">Проверяем операции и настройки базы…</p>')
+  const generation=modalGeneration
+  try {
+    const preview=await api("/api/bases/remove-preview",{id:base.id})
+    if (generation!==modalGeneration || !modal.open) return
+    const target='<p><strong>'+esc(preview.name)+'</strong><br>'+esc(preview.connection)+'</p>'
+    if (!preview.allowed) {
+      const jobs=preview.jobs.map(job=>'<li>'+esc(actionName(job.action))+' · '+
+        esc(statuses[job.status]?.[0] || job.status)+'<br>'+esc(job.message)+'<div class="actions">'+
+        btn("Открыть отчёт","report","jobs","",job.id)+'</div></li>').join("")
+      openModal("Карточку пока нельзя удалить",target+'<p>'+esc(preview.blocker)+'</p>'+
+        (jobs ? '<ul>'+jobs+'</ul>' : "")+
+        '<div class="actions">'+btn("Проверить снова","remove-base","refresh","",base.id)+'</div>')
+      return
+    }
+    openModal("Удалить карточку из реестра",
+      '<form class="form" data-form="remove-base" data-id="'+esc(preview.id)+'">'+target+
+      '<input type="hidden" name="connection" value="'+esc(preview.connection)+'">'+
+      '<p>Карточка и её настройки перейдут в архив. Права токенов на эту карточку будут отозваны.</p>'+
+      (preview.has_publication ? '<p>Веб-публикация сохранит адрес и текущее состояние.</p>' : "")+
+      (preview.jobs.length ? '<p>История и уже запущенные или поставленные в очередь задания сохранятся.</p>' : "")+
+      '<label class="risk-check"><input type="checkbox" name="confirm" required><span>Переместить карточку в архив реестра</span></label>'+
+      actions("Удалить карточку")+'</form>')
+  } catch(error) {
+    if (generation===modalGeneration && modal.open)
+      openModal("Удаление карточки",'<p role="alert">'+esc(error.message)+'</p>')
+  }
+}
+
+function registryArchive() {
+  const entries=(state.archived_bases || []).map(base=>'<li><strong>'+esc(base.name)+'</strong><br>'+
+    esc(base.connection)+' · '+esc(date(base.archived_at))+'<div class="actions">'+
+    btn("Восстановить карточку","restore-card","refresh","",base.id)+'</div></li>').join("")
+  openModal("Архив карточек",entries ? '<ul>'+entries+'</ul>' : '<p>Архив пуст.</p>')
+}
+
 function closeReportStream() {
   reportStream?.close()
   reportStream = null
@@ -2577,7 +3054,7 @@ function reportJobActions(job) {
   const base=idOf(state.bases,job.base_id)
   const links=base ? btn("Карточка базы","base-overview","bases","",base.id)+
     '<a class="btn" href="'+journalRoute(base.id)+'" data-cmd="close">'+ico("jobs")+'История операций</a>' : ""
-  if (job.status === "queued") return links+btn("Отменить операцию", "cancel-job", "close", "", job.id)
+  if (job.status === "queued") return links+btn(cancelLabel(job), "cancel-job", "close", "", job.id)
   if (job.status !== "running") return links
   if (job.stop_requested) return links+'<span class="sub" role="status">Принудительная отмена выполняется…</span>'
   return links+btn("Принудительно отменить операцию", "stop-job", "close", "danger", job.id)
@@ -2585,13 +3062,24 @@ function reportJobActions(job) {
 function reportContent(result) {
   const j = result.job
   const canRetry = result.deliveries.some((d) => d.status === "error" && d.can_retry!==0)
+  const assessment=j.interruption?.assessment
+  const interruption=assessment ? '<div class="report-block" data-report-section="interruption">'+
+    '<h3>Ранее выполненная проверка</h3><p>'+esc(j.interruption.original_message)+'</p>'+
+    '<p class="sub">'+esc(date(assessment.checked_at,true))+
+      ' · '+(assessment.source==="web" ? "Веб-интерфейс" : "Автоматическая проверка")+'</p>'+
+      (assessment.version ? '<p>Версия конфигурации '+esc(assessment.version)+'</p>' : "")+
+      (assessment.checks.sessions_available ? '<p>Запрет сеансов и регламентных заданий не обнаружен.</p>' : "")+
+      (assessment.issues.length ? '<ul>'+assessment.issues.map(issue=>'<li>'+esc(issue)+'</li>').join("")+'</ul>' :
+        '<p>Проверка завершена.</p>')+'</div>' : ""
   return (
+    interruption+
+    (archiveProgress(j,true) ? '<div class="report-block archive-progress">'+archiveProgress(j,true)+'</div>' : "") +
     result.content +
     '<div class="report-block actions">'+
     (canRetry ? btn("Повторить доставку", "retry-delivery", "refresh", "", j.id) : "") +
-    (j.status === "interrupted"
-      ? btn("Проверить состояние", "review", "check", "", j.id)
-      : (jobFailed(j) || j.status === "reviewed") && idOf(state.bases, j.base_id)
+    (j.maintenance_recovery ? btn("Восстановить параметры обслуживания","restore-maintenance","refresh","",j.id) : "") +
+    (j.empty_target ? btn("Повторить создание базы","retry-target","refresh","",j.id) :
+      (jobFailed(j) || j.status === "reviewed") && (j.remote_archive || idOf(state.bases, j.base_id))
         ? btn("Повторить операцию", "retry", "refresh", "", j.id)
         : "") +
     '</div><details class="report-block" data-report-section="export"><summary>Экспорт отчёта</summary><div class="actions"><a class="btn" href="/api/jobs/' +
@@ -2601,7 +3089,11 @@ function reportContent(result) {
     '/report.json" download>JSON-отчёт</a></div></details>'
   )
 }
+let reportRequest=0
+let reportLoading=false
 async function getReport(id, auto = false) {
+  const request=++reportRequest
+  reportLoading=true
   if (!auto) {
     openModal("Отчёт об операции",
       '<div id="report-content">Загрузка отчёта…</div>'+
@@ -2616,8 +3108,17 @@ async function getReport(id, auto = false) {
   const gen = modalGeneration
   try {
     const response = await api("/api/jobs/" + encodeURIComponent(id) + "?view=journal")
-    if (gen !== modalGeneration || !modal.open) return
+    if (gen !== modalGeneration || request!==reportRequest || !modal.open) return
     reportJob = response.job
+    for (const jobs of [state.jobs,baseJournal?.jobs,...olderJobPages.map(p=>p.jobs)]) {
+      const cached=jobs && idOf(jobs,id)
+      if (cached) Object.assign(cached,{status:reportJob.status,transfer_progress:reportJob.transfer_progress,
+        stop_requested:reportJob.stop_requested,message:reportJob.message})
+    }
+    const rowProgress=$('[data-report-id="'+CSS.escape(id)+'"] [data-transfer-progress]')
+    if (rowProgress) replaceContent(rowProgress,archiveProgress(reportJob))
+    const baseProgress=$('[data-base-progress="'+CSS.escape(id)+'"]')
+    if (baseProgress) replaceContent(baseProgress,archiveProgress(reportJob))
     const toolbar = $("#report-job-actions")
     const actions = reportJobActions(reportJob)
     replaceContent(toolbar, actions)
@@ -2635,16 +3136,19 @@ async function getReport(id, auto = false) {
     )
       modalReport = null
   } catch (e) {
-    if (gen === modalGeneration && modal.open) {
+    if (gen === modalGeneration && request===reportRequest && modal.open) {
       $("#report-job-actions").hidden = true
+      rendered.delete($("#report-content"))
       $("#report-content").innerHTML =
         '<p role="alert">' +
         esc(e.message) +
         '</p><div class="report-block">' +
         btn("Загрузить отчёт снова", "report", "refresh", "", id) +
         "</div>"
-      modalReport = null
+      if (!auto) modalReport = null
     }
+  } finally {
+    if (request===reportRequest) reportLoading=false
   }
 }
 async function retryDelivery(id, button) {
@@ -2699,6 +3203,16 @@ document.addEventListener("click", async (ev) => {
     case "dismiss-notice":
       showNotice("")
       break
+    case "dismiss-delivery":
+      for (const id of state?.delivery_problems || []) dismissedDeliveries.add(id)
+      try {
+        localStorage.setItem(deliveryDismissKey,JSON.stringify([...dismissedDeliveries]))
+      } catch {
+        // Keep the dismissal for this tab if storage is unavailable.
+      }
+      renderDeliveryNotice()
+      $("#main").focus({preventScroll:true})
+      break
     case "refresh":
       refresh(true)
       break
@@ -2713,6 +3227,7 @@ document.addEventListener("click", async (ev) => {
     case "history-newer":
       olderJobPages.pop()
       render()
+      void refresh()
       break
     case "history-older": {
       const base=jobsBaseId
@@ -2724,7 +3239,7 @@ document.addEventListener("click", async (ev) => {
       try {
         const older=await api(historyPath(base,last.id))
         if (page==="jobs" && jobsBaseId===base && jobsFilter===filter && olderJobPages.at(-1)===previous) {
-          olderJobPages.push(older)
+          olderJobPages.push({...older,before:last.id,received_at:state.server_now})
           render()
         }
       } catch (e) {
@@ -2733,6 +3248,12 @@ document.addEventListener("click", async (ev) => {
       }
       break
     }
+    case "mcp-access":
+      await inspectMcpToken(id)
+      break
+    case "mcp-template":
+      mcpIssueForm(idOf(mcpState.tokens,id))
+      break
     case "mcp-issue":
       mcpIssueForm()
       break
@@ -2996,6 +3517,39 @@ document.addEventListener("click", async (ev) => {
     case "check-archive":
       await checkConnection(idOf(state.archive_storages,id),"/api/archive-storages/check")
       break
+    case "retry-target": {
+      if (!reportJob?.empty_target || reportJob.id!==id || pending) break
+      if (!confirm("Повторить создание из "+reportJob.remote_archive.filename+" в папке "+reportJob.empty_target+"?")) break
+      pending=true
+      try {
+        const queued=await api("/api/remote-archives/retry",{id,confirm:true})
+        await getReport(queued.id)
+        await refresh(true)
+      } catch (e) { $("#form-error").textContent=e.message;$("#form-error").hidden=false }
+      finally { pending=false }
+      break
+    }
+    case "remote-archives":
+      await openRemoteArchives(id)
+      break
+    case "base-remote-archives":
+      await openRemoteArchives("",id)
+      break
+    case "all-remote-archives":
+      remoteArchiveView.source=""
+      remoteArchiveView.offset=0
+      await showRemoteArchives()
+      break
+    case "refresh-remote-archives":
+      if (remoteArchiveView) await showRemoteArchives()
+      break
+    case "page-remote-archives":
+      remoteArchiveView.offset=Number(id)
+      await showRemoteArchives()
+      break
+    case "select-remote-archive":
+      remoteArchiveForm(Number(id))
+      break
     case "archive-fingerprint":
       await inspectArchiveHost(b)
       break
@@ -3009,6 +3563,18 @@ document.addEventListener("click", async (ev) => {
       } finally {
         b.disabled=false
       }
+      break
+    }
+    case "registry-archive":
+      registryArchive()
+      break
+    case "restore-card": {
+      const base=idOf(state.archived_bases || [],id)
+      if (base) openModal("Восстановить карточку",
+        '<form class="form" data-form="restore-card" data-id="'+esc(id)+'"><p>'+esc(base.name)+'</p>'+
+        '<input type="hidden" name="connection" value="'+esc(base.connection)+'">'+
+        '<label class="risk-check"><input type="checkbox" name="confirm" required><span>Вернуть карточку и настройки в реестр</span></label>'+
+        actions("Восстановить карточку")+'</form>')
       break
     }
     case "remove-base": {
@@ -3121,7 +3687,8 @@ document.addEventListener("click", async (ev) => {
       break
     case "retry": {
       const j = reportJob || idOf(state.jobs, id)
-      if (j?.action==="restore") await copiesForm(j.source_base_id || j.base_id,j.artifact_id)
+      if (j?.remote_archive) await openRemoteArchives(j.remote_archive.storage_id,j.base_id)
+      else if (j?.action==="restore") await copiesForm(j.source_base_id || j.base_id,j.artifact_id)
       else if (j) operationForm(j.base_id,j.action,j.package_id,j.extension)
       break
     }
@@ -3135,28 +3702,23 @@ document.addEventListener("click", async (ev) => {
       if (j?.status!=="running" || j.stop_requested) break
       openModal("Принудительная отмена",
         '<form class="form" data-form="stop-job" data-id="'+esc(j.id)+'"><p>Принудительно отменить операцию «'+
-        esc(actionName(j.action))+'» для базы «'+esc(j.base_name)+'»? Уже применённые изменения могут сохраниться.</p>'+
+        esc(actionName(j.action))+'» '+(j.action==="download_archive" ? 'для копии базы' : 'для базы')+' «'+
+        esc(j.base_name)+'»?'+(j.action==="download_archive" ? "" : " Уже применённые изменения могут сохраниться.")+'</p>'+
+        (hasFollowingSteps(j) ? '<p>Следующие шаги этого запуска для этой базы будут отменены.</p>' : "")+
         '<div class="form-actions">'+btn("Вернуться к отчёту","report","","",j.id)+
         '<button class="btn danger" type="submit">Принудительно отменить</button></div></form>')
       break
     }
-    case "review": {
-      const j = reportJob?.id===id ? reportJob : idOf(state.jobs, id)
-      if (j)
-        openModal(
-          "Проверка прерванной операции",
-          '<form class="form" data-form="review" data-id="' +
-            esc(j.id) +
-            '"><p>Операция «' +
-            esc(actionName(j.action)) +
-            "» для базы «" +
-            esc(j.base_name) +
-            '» была прервана. Проверьте состояние базы и убедитесь, что прошлый процесс завершён.</p><label class="risk-check"><input type="checkbox" required><span>Состояние базы и процесса проверено</span></label>' +
-            actions("Подтвердить проверку") +
-            "</form>",
-        )
+    case "restore-maintenance":
+      b.disabled=true
+      try {
+        await api("/api/jobs/restore-maintenance",{id})
+        await getReport(id)
+      } catch(error) {
+        if (b.isConnected) b.disabled=false
+        showNotice(error.message,true)
+      }
       break
-    }
   }
 })
 document.addEventListener("input", (ev) => {
@@ -3239,6 +3801,16 @@ document.addEventListener("change", (ev) => {
       "Подтверждаю замену данных существующей базы. Перед заменой будет создана копия." :
       "Подтверждаю создание новой базы из выбранной копии."
   }
+  if (target.id==="remote-storage" || target.id==="remote-source") {
+    const view=remoteArchiveView
+    view.offset=0
+    if (target.id==="remote-storage") {
+      view.storageId=target.value
+      view.source=view.baseId.slice(0,8)
+    } else view.source=target.value
+    void showRemoteArchives()
+  }
+  if (target.form?.dataset.form==="remote-restore" && target.name!=="confirm") syncRemoteRestoreTarget()
   if (ev.target.id === "base-kind") updateConnectionHint()
   if (ev.target.name === "update_group" && ev.target.closest(".base-editor"))
     syncPolicyInheritance($('[data-update-settings="base"]',modal),ev.target.value)
@@ -3271,6 +3843,7 @@ document.addEventListener("submit", async (ev) => {
     }
     const current = $('[data-form="update-policy"][data-scope="group"]')
     if (current?.elements.owner.value === owner) return
+    if (!discardSettings()) return
     selectedPolicyGroup = owner
     render()
     $("#policy-group-editor")?.focus()
@@ -3287,7 +3860,6 @@ document.addEventListener("submit", async (ev) => {
   if (body.confirm) body.confirm = true
   if (["batch","group-schedule","edit-group-schedule","registry-assign"].includes(name)) body.base_ids=values.getAll("base_ids")
   if (name==="group-schedule" || name==="edit-group-schedule") {
-    const old = idOf(state.group_schedules || [],id)
     body.actions=values.getAll("schedule_action")
     body.package_ids=Object.fromEntries([...form.querySelectorAll('[name="schedule_package"]')].map(field=>
       [field.dataset.step,field.value]))
@@ -3295,7 +3867,9 @@ document.addEventListener("submit", async (ev) => {
     delete body.schedule_package
     body.name=body.name || body.actions.map(scheduleActionName).join(" → ").slice(0,150)
     body.days=values.getAll("days").map(Number)
-    body.retries=old?.retries || 0
+    body.retries=Number(values.get("retries"))
+    body.confirm_destination=values.has("confirm_destination")
+    if (body.actions.includes("send_archives")) body.storage_revision=Number($("[data-schedule-target]",form).dataset.revision)
     body.windows=values.has("confirm_windows")
     body.confirm_windows=body.windows
   }
@@ -3345,6 +3919,7 @@ document.addEventListener("submit", async (ev) => {
     base: "/api/bases",
     "edit-base": "/api/bases/edit",
     "remove-base": "/api/bases/remove",
+    "restore-card": "/api/bases/restore-card",
     "registry-group-add": "/api/registry/groups",
     "registry-group-edit": "/api/registry/groups/edit",
     "registry-group-remove": "/api/registry/groups/remove",
@@ -3363,6 +3938,8 @@ document.addEventListener("submit", async (ev) => {
     "remove-service": "/api/application/service/remove",
     "import-backup": "/api/backups/import",
     "restore-copy": body.restore_mode==="new" ? "/api/backups/restore-new" : "/api/jobs",
+    "remote-restore": "/api/remote-archives/jobs",
+    "remote-download": "/api/remote-archives/jobs",
     "apply-plan": body.base_ids ? "/api/jobs/batch" : "/api/jobs",
     "batch-operation": "/api/jobs/batch",
     "update-file": "/api/packages",
@@ -3373,7 +3950,6 @@ document.addEventListener("submit", async (ev) => {
     "remove-group-schedule": "/api/group-schedules/remove",
     "update-policy": "/api/update/policy",
     "remove-schedule": "/api/schedules/remove",
-    review: "/api/jobs/review",
     settings: "/api/settings",
     package: "/api/packages",
     "stop-job": "/api/jobs/stop",
@@ -3394,6 +3970,8 @@ document.addEventListener("submit", async (ev) => {
     "registry-assign": "Группа баз сохранена.",
     "import-backup": "Копия подключена.",
     "restore-copy": "Восстановление поставлено в очередь.",
+    "remote-restore": "Восстановление внешней копии поставлено в очередь.",
+    "remote-download": "Копия поставлена в очередь скачивания. Готовый файл появится в отчёте.",
     "apply-plan": "Обновление поставлено в очередь.",
     run: "Операция поставлена в очередь.",
     "group-schedule": "Расписание сохранено.",
@@ -3401,7 +3979,6 @@ document.addEventListener("submit", async (ev) => {
     "remove-group-schedule": "Групповое расписание удалено.",
     "update-policy": "Настройки обновления сохранены.",
     "remove-schedule": "Расписание удалено.",
-    review: "Проверка подтверждена.",
     settings: "Настройки сохранены.",
     "add-archive": "Хранилище добавлено.",
     "edit-archive": "Настройки хранилища сохранены.",
@@ -3472,7 +4049,9 @@ document.addEventListener("submit", async (ev) => {
       return
     }
     const r = await api(paths[name], name==="batch-operation" ? await batchRequest(values) : body)
+    dirtySettings.delete(form)
     if (name==="stop-job") {
+      await refresh(true)
       await getReport(id)
       return
     }
@@ -3488,7 +4067,7 @@ document.addEventListener("submit", async (ev) => {
     }
     await refresh(true)
     if (modal.open && modal.contains(form)) modal.close()
-    showNotice(r.message || messages[name], false, ["run","apply-plan","restore-copy"].includes(name) ? r.id : "",
+    showNotice(r.message || messages[name], false, ["run","apply-plan","restore-copy","remote-restore","remote-download"].includes(name) ? r.id : "",
       paths[name]==="/api/jobs/batch" ? "#jobs" : "")
   } catch (e) {
     if (modal.open) {
@@ -3505,11 +4084,23 @@ document.addEventListener("submit", async (ev) => {
 })
 navigate()
 refresh(true)
-setInterval(() => {
+function pollView() {
   if (document.hidden || pending) return
   if (modal.open) {
-    if (modalReport !== null) getReport(modalReport, true)
+    if ($(".schedule-editor",modal)) void refresh()
+    if (modalReport !== null && !reportLoading) void getReport(modalReport,true)
     return
   }
-  if (!connected || ["bases", "jobs", "schedules", "mcp"].includes(page)) refresh()
-}, 4500)
+  if (!connected || ["bases", "jobs", "schedules", "mcp"].includes(page)) void refresh()
+}
+document.addEventListener("visibilitychange",pollView)
+let pollTick=0
+setInterval(()=>{
+  pollTick=(pollTick+1)%3
+  const transferring=job=>job && jobActive(job) &&
+    (job.transfer_progress || ["send_archives","download_archive","restore"].includes(job.action))
+  const active=modal.open ? modalReport && transferring(reportJob) :
+    ["bases","jobs"].includes(page) && (state?.jobs.some(transferring) ||
+      (olderJobPages.at(-1) || baseJournal)?.jobs?.some(transferring))
+  if (active || !pollTick) pollView()
+},1500)

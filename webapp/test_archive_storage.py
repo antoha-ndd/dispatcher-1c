@@ -2,16 +2,18 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import textwrap
 from unittest.mock import patch
 
 from app import Desk
 import archive_storage
+import engine
 import job_control
 
 
@@ -84,6 +86,104 @@ class ArchiveStorageTests(unittest.TestCase):
         self.desk=Desk(self.root)
         self.assertFalse(self.desk.deliver_archive_one())
         self.assertEqual(self.desk.detail(first)["deliveries"][0]["status"],"cancelled")
+
+    def test_external_backup_uses_server_date_across_midnight(self):
+        storage_id=self.desk.post("/api/archive-storages",self.settings)["id"]
+        local=self.current.replace(hour=0,minute=15).astimezone()
+        other_zone=timezone(local.utcoffset()-timedelta(hours=1))
+        job_id,_=self.backup(local)
+        with self.desk.db() as db:
+            db.execute("UPDATE jobs SET finished=? WHERE id=?",
+                       (local.astimezone(other_zone).isoformat(),job_id))
+            args=archive_storage.send_options(db,dict(storage_id=storage_id))
+            row=next(archive_storage.archives(db,[self.base]))
+            item,_=archive_storage.claim_file(db,args,row)
+        self.assertIn(f"/{local.date()}/",item["object_key"])
+        self.assertEqual(item["archive_date"],local.isoformat())
+
+    def test_external_upload_reports_bytes_in_history_and_open_report(self):
+        storage_id=self.desk.post("/api/archive-storages",self.settings)["id"]
+        _,path=self.backup(self.current)
+        job_id=self.desk.post("/api/jobs",dict(base_id=self.base,action="send_archives",storage_id=storage_id))["id"]
+        observed=[]
+
+        def verify_update(source,key,*,expected,on_progress):
+            on_progress(source.stat().st_size//2,"upload")
+            for entry in (self.desk.history(base_id=self.base)["jobs"][0],self.desk.detail(job_id)["job"],
+                          self.desk.state(live=True)["jobs"][0]):
+                observed.append(entry["transfer_progress"])
+            on_progress(0,"verify")
+            observed.append(self.desk.detail(job_id)["job"]["transfer_progress"])
+
+        with patch("archive_storage.Transport") as transport:
+            transport.return_value.upload.side_effect=verify_update
+            self.assertTrue(self.desk.tick())
+        self.assertEqual([(p["phase"],p["bytes"],p["percent"]) for p in observed],
+                         [("upload",3,42)]*3+[("verify",0,0)])
+        self.assertTrue(all(p["total_bytes"]==7 and p["filename"]==path.name for p in observed))
+        self.assertEqual(self.desk.detail(job_id)["job"]["status"],"success")
+        self.assertNotIn("transfer_progress",self.desk.detail(job_id)["job"])
+
+    def test_independent_transfer_counters_and_idle_read(self):
+        clock=[0]
+        with patch("archive_storage.time.monotonic",side_effect=lambda:clock[0]):
+            progress=archive_storage.TransferProgress("second.dt",1000,2,3)
+            progress(0,"upload")
+            clock[0]=2
+            progress(200,"upload")
+            snap=progress.snapshot()
+            self.assertEqual((snap["file_index"],snap["file_count"],snap["bytes_per_second"],snap["eta_seconds"]),
+                             (2,3,100,8))
+            clock[0]=8
+            snap=progress.snapshot()
+            self.assertEqual((snap["idle_seconds"],snap["bytes_per_second"],snap["eta_seconds"]),(6,0,None))
+            progress(1000,"upload")
+            progress(0,"verify")
+            self.assertEqual(progress.snapshot()["percent"],0)
+            clock[0]=9
+            progress(100,"verify")
+            snap=progress.snapshot()
+            self.assertEqual((snap["percent"],snap["bytes_per_second"],snap["eta_seconds"]),(10,100,9))
+
+    def test_upload_and_remote_hash_read_have_distinct_counters(self):
+        path=self.root/"file.dt"
+        path.write_bytes(b"0123456789")
+        digest=engine.sha(path)
+        seen=[]
+        def execute(command,*args,on_bytes=None,**kwargs):
+            if command=="copyto":
+                on_bytes(5)
+                on_bytes(10)
+                return b""
+            self.assertEqual((command,*args[:2]),("hashsum","SHA-256","--download"))
+            on_bytes(3)
+            on_bytes(7)
+            return digest.encode()+b"  file.dt"
+        transport=object.__new__(archive_storage.Transport)
+        transport.root="archive:"
+        with patch.object(transport,"run",side_effect=execute) as run:
+            self.assertEqual(transport.upload(path,"file.dt",expected=digest,
+                on_progress=lambda count,phase:seen.append((phase,count))),digest)
+            self.assertEqual(seen,[("hash_source",0),("hash_source",10),("upload",0),("upload",5),
+                                    ("upload",10),("verify",0),("verify",3),("verify",7)])
+            run.reset_mock()
+            path.write_bytes(b"9876543210")
+            with self.assertRaisesRegex(ValueError,"изменился"):
+                transport.upload(path,"file.dt",expected=digest,on_progress=lambda *_:None)
+            run.assert_not_called()
+
+    def test_transfer_reader_emits_bytes_while_process_is_running_and_keeps_errors(self):
+        observed=[]
+        script=("import sys,time\n"
+                "sys.stderr.write('{\"stats\":{\"bytes\":5}}\\n');sys.stderr.flush()\n"
+                "time.sleep(1)\n"
+                "sys.stderr.write('{\"msg\":\"transfer failed\"}\\n');sys.exit(1)\n")
+        result=archive_storage.run_transfer([sys.executable,"-c",script],self.root/"transfer.log",
+                                            lambda value: observed.append((value,time.monotonic())),timeout=5)
+        self.assertEqual([value for value,_ in observed],[5])
+        self.assertGreater(time.monotonic()-observed[0][1],.3)
+        self.assertEqual(result.returncode,1)
+        self.assertEqual(result.stderr,b"transfer failed")
 
     def test_sftp_accepts_public_key_formats_and_selects_only_that_agent_identity(self):
         from cryptography.hazmat.primitives import serialization
@@ -215,7 +315,7 @@ class ArchiveStorageTests(unittest.TestCase):
             archive_storage.claim_file(db,args,row)
         self.desk=Desk(self.root)
         self.assertEqual(self.desk.detail(upload)["job"]["status"],"queued")
-        def stop(source,key,*,expected=None):
+        def stop(source,key,*,expected=None,on_progress=None):
             self.desk.post("/api/jobs/stop",dict(id=upload,confirm=True))
             job_control.check()
         with patch("archive_storage.Transport") as transport:
@@ -227,6 +327,50 @@ class ArchiveStorageTests(unittest.TestCase):
             transport.return_value.upload.side_effect=None
             self.desk.tick()
             self.assertEqual(self.desk.detail(again)["job"]["status"],"success")
+
+    def test_remote_restore_rejects_stale_selection_and_corruption_before_sessions(self):
+        storage=self.desk.post("/api/archive-storages",self.settings)["id"]
+        namespace=f"{'a'*32}-3"
+        relative=engine.backup_location("Другая", "b"*32, "c"*32, "backup", "dt", created=self.current)
+        name=f"{namespace}/{relative.as_posix()}"
+        obj=dict(Path=name,Size=32,ModTime="2026-12-09T08:00:00Z",IsDir=False)
+        with (patch("archive_storage.Transport.objects",return_value=[obj,dict(obj,Path=name+".partial"),
+                    dict(obj,Path=namespace+"/../other.dt")]), patch("archive_storage.cloud.executable",return_value="rclone"),
+                patch("archive_storage.Transport.run",return_value=b"secret\n")):
+            result=self.desk.post("/api/remote-archives/catalog",dict(storage_id=storage,source=self.base[:8]))
+        self.assertEqual(result["source"],self.base[:8])
+        self.assertFalse(result["items"])
+        with patch("archive_storage.Transport.objects",return_value=[obj]), patch("archive_storage.cloud.executable",return_value="rclone"), patch("archive_storage.Transport.run",return_value=b"secret"):
+            result=self.desk.post("/api/remote-archives/catalog",dict(storage_id=storage))
+        copy,=result["items"]
+        self.assertEqual(copy["source"],"Другая")
+        self.assertFalse(copy["verified"])
+        target=self.root/"base"
+        target.mkdir()
+        (target/"1Cv8.1CD").write_bytes(b"fixture target")
+        request=dict(selection=copy["selection"],mode="existing",base_id=self.base)
+        with self.assertRaisesRegex(ValueError,"Подтвердите"):
+            self.desk.post("/api/remote-archives/jobs",request)
+        with self.assertRaisesRegex(ValueError,"устарел"):
+            self.desk.post("/api/remote-archives/jobs",dict(request,confirm=True,selection=copy["selection"][:-1]))
+        job=self.desk.post("/api/remote-archives/jobs",dict(request,confirm=True))["id"]
+        with self.assertRaisesRegex(ValueError,"Дождитесь"):
+            self.desk.post("/api/archive-storages/remove",{"id":storage})
+
+        def damaged(item,target,progress):
+            target.write_bytes(b"damaged file")
+            return engine.sha(target)
+
+        with patch("archive_storage.Transport.download",side_effect=damaged), patch.object(self.desk,"job_sessions") as sessions, \
+                patch("archive_storage.cloud.executable",return_value="rclone"), patch("archive_storage.Transport.run",return_value=b"secret"):
+            self.assertTrue(self.desk.tick())
+            sessions.assert_not_called()
+        self.assertEqual(self.desk.detail(job)["job"]["status"],"error")
+        self.assertEqual((target/"1Cv8.1CD").read_bytes(),b"fixture target")
+        self.assertFalse(list((self.root/"jobs"/job).glob("remote-input-*")))
+        self.desk.post("/api/archive-storages/edit",{**self.settings,"id":storage,"folder":"changed"})
+        with self.assertRaisesRegex(ValueError,"изменилось"):
+            self.desk.post("/api/remote-archives/jobs",dict(request,confirm=True))
 
 
 @unittest.skipUnless(os.environ.get("DISPATCHER_TEST_ARCHIVE_TRANSPORTS")=="1","Запустите локальные стенды rclone")
@@ -294,12 +438,34 @@ class ArchiveTransportTests(unittest.TestCase):
                             source=root/f"{kind}.dt"
                             source.write_bytes(b"fixture archive"*64)
                             key_path=f"dispatcher1c/{'a'*32}-1/{'b'*32}/{'c'*32}.dt"
-                            transport.upload(source,key_path)
+                            observed=[]
+                            transport.upload(source,key_path,on_progress=lambda n,phase:observed.append((phase,n)))
+                            self.assertIn(("verify",0),observed)
+                            self.assertIn(("verify",source.stat().st_size),observed)
+                            self.assertIn(("upload",source.stat().st_size),observed)
                             self.assertEqual((target/"copies"/key_path).read_bytes(),source.read_bytes())
+                            remote,=transport.objects()
+                            self.assertEqual(remote["Path"],key_path.removeprefix("dispatcher1c/"))
+                            downloaded=root/f"{kind}-downloaded.dt"
+                            item=dict(archive_storage.object_version(remote),key=key_path,sha256=engine.sha(source))
+                            self.assertEqual(transport.download(item,downloaded,lambda *_:None),engine.sha(source))
+                            self.assertEqual(downloaded.read_bytes(),source.read_bytes())
+                            observed.clear()
+                            transport.download(dict(item,sha256=""),root/f"{kind}-verify.dt",
+                                               lambda n,phase:observed.append((phase,n)))
+                            for phase in ("download","hash_download","verify"):
+                                self.assertIn((phase,0),observed)
+                                self.assertIn((phase,source.stat().st_size),observed)
+                            with self.assertRaisesRegex(ValueError,"SHA-256"):
+                                transport.download(dict(item,sha256="0"*64),root/f"{kind}-mismatch.dt",lambda *_:None)
+                            with self.assertRaisesRegex(ValueError,"изменился"):
+                                transport.download(dict(item,size=item["size"]+1),downloaded,lambda *_:None)
                             transport.upload(source,key_path)
                             transport.delete(key_path)
                             transport.delete(key_path)
                             self.assertFalse((target/"copies"/key_path).exists())
+                            with self.assertRaisesRegex(ValueError,"исчез"):
+                                transport.download(item,root/f"{kind}-missing.dt",lambda *_:None)
                             if kind=="webdav":
                                 desk=Desk(root/"desk")
                                 base=desk.post("/api/bases",dict(name="Тест",kind="file",connection=str(root/"base")))["id"]
@@ -310,9 +476,85 @@ class ArchiveTransportTests(unittest.TestCase):
                                 job=desk.post("/api/jobs",dict(base_id=base,action="send_archives",storage_id=storage))["id"]
                                 self.assertTrue(desk.tick())
                                 self.assertEqual(desk.detail(job)["job"]["status"],"success")
+                                catalog=desk.post("/api/remote-archives/catalog",dict(storage_id=storage))
+                                item,=catalog["items"]
+                                self.assertTrue(item["verified"])
+                                self.assertEqual(catalog["sources"][0]["id"],base[:8])
+                                # A new installation sees the same object without the delivery journal.
+                                with patch("engine.discover",return_value=[]):
+                                    recovery=Desk(root/"recovery-desk")
+                                imported=recovery.post("/api/archive-storages",dict(name="Recovery",**options))["id"]
+                                orphan,=recovery.post("/api/remote-archives/catalog",dict(storage_id=imported))["items"]
+                                self.assertFalse(orphan["verified"])
+                                queued=recovery.post("/api/remote-archives/jobs",
+                                                     dict(mode="download",selection=orphan["selection"]))["id"]
+                                self.assertTrue(recovery.tick())
+                                report=recovery.detail(queued)
+                                self.assertEqual(report["job"]["status"],"success",report["log"])
+                                downloaded,=report["artifacts"]
+                                with recovery.db() as db:
+                                    path=db.execute("SELECT path FROM artifacts WHERE id=?",(downloaded["id"],)).fetchone()[0]
+                                self.assertEqual(Path(path).read_bytes(),archive.read_bytes())
                                 copies=list((target/"copies").rglob("*.dt"))
                                 self.assertEqual(len(copies),1)
                                 self.assertEqual(copies[0].read_bytes(),archive.read_bytes())
+                                if os.environ.get("DISPATCHER_TEST_REMOTE_1C")=="1":
+                                    self.verify_platform_restore(root,desk,storage)
                         finally:
                             server.terminate()
                             server.wait(timeout=12)
+
+    def verify_platform_restore(self,root,desk,storage):
+        from test_platform_e2e import create_database, fixture_version
+        import zipfile
+
+        platform=desk.default
+        self.assertTrue(platform)
+        source=create_database(root,"source-1c",platform)
+        target=create_database(root,"target-1c",platform)
+        config=root/"files-1c"
+        config.mkdir()
+        engine.designer(source,platform,["/DumpConfigToFiles",config],root,"remote-fixture-config")
+        for base,version in ((source,"1.0.0.2"),(target,"1.0.0.1")):
+            fixture_version(config,version)
+            engine.designer(base,platform,["/LoadConfigFromFiles",config,"/UpdateDBCfg"],root,"load-"+version)
+        source_id=desk.post("/api/bases",source)["id"]
+        target_id=desk.post("/api/bases",target)["id"]
+
+        def finish(job_id):
+            self.assertTrue(desk.tick())
+            result=desk.detail(job_id)
+            self.assertEqual(result["job"]["status"],"success",result["log"])
+            return result
+
+        def run(action,base_id,**args):
+            return finish(desk.post("/api/jobs",dict(base_id=base_id,action=action,**args))["id"])
+
+        run("backup",source_id)
+        run("backup_zip",source_id)
+        run("send_archives",source_id,storage_id=storage)
+        with desk.db() as db:
+            profile=archive_storage.find(db,storage)
+        transport=archive_storage.Transport(profile)
+        snapshot=root/"standalone-snapshot.zip"
+        with zipfile.ZipFile(snapshot,"w") as archive:
+            archive.write(Path(source["connection"])/"1Cv8.1CD","1Cv8.1CD")
+        relative=engine.backup_location(source["name"],source_id,"a"*32,"vss","zip")
+        transport.upload(snapshot,f"dispatcher1c/{storage}-1/{relative.as_posix()}")
+        items=desk.post("/api/remote-archives/catalog",dict(storage_id=storage,source=source_id[:8]))["items"]
+        dt=next(item for item in items if item["kind"]=="dt")
+        zipped=next(item for item in items if item["kind"]=="zip" and item["purpose"]=="backup")
+        vss=next(item for item in items if item["purpose"]=="vss")
+
+        def restore(item,mode,**args):
+            return finish(desk.post("/api/remote-archives/jobs",
+                                    dict(selection=item["selection"],mode=mode,confirm=True,**args))["id"])
+
+        restored=restore(zipped,"existing",base_id=target_id)
+        self.assertEqual(engine.applied_configuration(target,platform,root,"remote-existing")["Version"],"1.0.0.2")
+        before,=restored["artifacts"]
+        self.assertIn("before-change",before["name"])
+        for item,location in ((dt,root/"from-dt"),(vss,root/"from-vss")):
+            restore(item,"new",name=location.name,connection=str(location),platform=platform)
+            base=dict(source,connection=str(location))
+            self.assertEqual(engine.applied_configuration(base,platform,root,location.name)["Version"],"1.0.0.2")

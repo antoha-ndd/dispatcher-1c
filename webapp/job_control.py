@@ -39,16 +39,20 @@ def copy_stream(source,target):
         target.write(chunk)
 
 
-def digest(stream,algorithm):
-    if current.get() is None:
+def digest(stream,algorithm,*,on_bytes=None):
+    if current.get() is None and on_bytes is None:
         return hashlib.file_digest(stream,algorithm)
     value=hashlib.new(algorithm)
+    processed=0
     while True:
         check()
         chunk=stream.read(1024*1024)
         if not chunk:
             return value
         value.update(chunk)
+        if on_bytes is not None:
+            processed+=len(chunk)
+            on_bytes(processed)
 
 
 def zip_write(archive,path,name):
@@ -140,11 +144,12 @@ def process_tree(args, options, *, kill_on_close=False):
         close(group)
 
 
-def run(args, *, input=None, capture_output=False, timeout=None, check=False, kill_on_close=False, **options):
+def run(args, *, input=None, capture_output=False, timeout=None, check=False, kill_on_close=False,
+        on_poll=None, **options):
     request=current.get()
-    if request is None:
+    if request is None and on_poll is None:
         return subprocess.run(args,input=input,capture_output=capture_output,timeout=timeout,check=check,**options)
-    if request.requested.is_set():
+    if request is not None and request.requested.is_set():
         raise Interrupted("Запрошена принудительная остановка операции.")
     if input is not None:
         if options.get("stdin") is not None:
@@ -158,7 +163,7 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False, ki
     deadline=None if timeout is None else time.monotonic()+timeout
     with process_tree(args,options,kill_on_close=kill_on_close) as (process,kill):
         while True:
-            if request.requested.is_set():
+            if request is not None and request.requested.is_set():
                 kill()
                 process.communicate()
                 raise Interrupted("Процесс операции остановлен по запросу пользователя.")
@@ -172,6 +177,13 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False, ki
                 break
             except subprocess.TimeoutExpired:
                 input=None
+                if on_poll is not None:
+                    try:
+                        on_poll()
+                    except BaseException:
+                        kill()
+                        process.communicate()
+                        raise
         result=subprocess.CompletedProcess(args,process.returncode,stdout,stderr)
     if check:
         result.check_returncode()

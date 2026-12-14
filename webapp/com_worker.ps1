@@ -5,7 +5,9 @@ $script:failure = 'unavailable'
 $script:clusterStage = ''
 
 function Property($object, [string]$name) {
-    ,($object.GetType().InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $object, @()))
+    $value = $object.GetType().InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $object, @())
+    [DispatcherConnector]::Track($value)
+    ,$value
 }
 
 function Method($object, [string]$name, [object[]]$arguments = @()) {
@@ -15,11 +17,14 @@ function Method($object, [string]$name, [object[]]$arguments = @()) {
             $arguments[$i] = $arguments[$i].PSObject.BaseObject
         }
     }
-    ,($object.GetType().InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $object, $arguments))
+    $value = $object.GetType().InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $object, $arguments)
+    [DispatcherConnector]::Track($value)
+    ,$value
 }
 
 function Set-Property($object, [string]$name, $value) {
-    [void]$object.GetType().InvokeMember($name, [Reflection.BindingFlags]::SetProperty, $null, $object, @($value))
+    if ($null -ne $value) { $value = $value.PSObject.BaseObject }
+    [void]$object.GetType().InvokeMember($name, [Reflection.BindingFlags]::SetProperty, $null, $object, (,$value))
 }
 
 function Start-Modification {
@@ -222,6 +227,274 @@ function Write-CatalogItem($connection) {
     return @{ ok = $true; item_id = [string]$request.item_id; created = [bool]$request.create }
 }
 
+function Has-Value($value) {
+    $null -ne $value -and $value -isnot [DBNull]
+}
+
+function Optional-Property($object, [string]$name) {
+    try { Property $object $name } catch { if (!(Missing-DispatchMember $_)) { throw } }
+}
+
+function Schedule-Fields {
+    [ordered]@{
+        begin_date='BeginDate'; end_date='EndDate'; begin_time='BeginTime'; end_time='EndTime'
+        completion_time='CompletionTime'; repeat_days='DaysRepeatPeriod'; repeat_weeks='WeeksPeriod'
+        repeat_seconds='RepeatPeriodInDay'; pause_seconds='RepeatPause'; completion_interval='CompletionInterval'
+        day_in_month='DayInMonth'; weekday_in_month='WeekDayInMonth'; weekdays='WeekDays'; months='Months'
+    }
+}
+
+function Read-Schedule($schedule, [bool]$includeDetails = $true) {
+    if (!(Has-Value $schedule)) { return $null }
+    $result = @{}
+    foreach ($field in (Schedule-Fields).GetEnumerator()) {
+        $value = Property $schedule $field.Value
+        $result[$field.Key] = switch -Regex ($field.Key) {
+            '_date$' {
+                if ($value -is [datetime] -and $value.Year -gt 100) { $value.ToString('yyyy-MM-dd') } else { $null }
+            }
+            '_time$' { if ($value -is [datetime]) { $value.ToString('HH:mm:ss') } }
+            '^(weekdays|months)$' {
+                ,@(for ($i=0; $i -lt (Method $value 'Count'); $i++) { [int](Method $value 'Get' @($i)) })
+            }
+            default { [int]$value }
+        }
+    }
+    if ($includeDetails) {
+        $details = Property $schedule 'DetailedDailySchedules'
+        $result.daily_schedules = @(for ($i=0; $i -lt (Method $details 'Count'); $i++) {
+            Read-Schedule (Method $details 'Get' @($i)) $false
+        })
+    }
+    return $result
+}
+
+function Read-BackgroundJob($connection, $job, [bool]$includeScheduledId = $true) {
+    if (!(Has-Value $job)) { return $null }
+    $errorInfo = Property $job 'ErrorInfo'
+    $details = ''
+    if (Has-Value $errorInfo) { $details = [string](Property $errorInfo 'Description') }
+    $result = @{
+        id = [string](Method $connection 'XMLString' @((Property $job 'UUID')))
+        name = [string](Property $job 'Description')
+        method = [string](Property $job 'MethodName')
+        state = [string](Method $connection 'String' (,(Property $job 'State')))
+        begin = Query-Cell $connection (Property $job 'Begin')
+        end = Query-Cell $connection (Property $job 'End')
+        error = $details.Substring(0, [Math]::Min(2000,$details.Length))
+    }
+    if ($includeScheduledId) {
+        $scheduled = Property $job 'ScheduledJob'
+        if (Has-Value $scheduled) {
+            $result.scheduled_job_id = [string](Method $connection 'XMLString' @((Property $scheduled 'UUID')))
+        }
+    }
+    return $result
+}
+
+function Read-ScheduledJob($connection, $job) {
+    $metadata = Property $job 'Metadata'
+    return @{
+        id = [string](Method $connection 'XMLString' @((Property $job 'UUID')))
+        name = [string](Property $job 'Description')
+        metadata = [string](Property $metadata 'Name')
+        method = [string](Property $metadata 'MethodName')
+        enabled = [bool](Property $job 'Use')
+        user = [string](Property $job 'UserName')
+        schedule = Read-Schedule (Property $job 'Schedule')
+        last_job = Read-BackgroundJob $connection (Property $job 'LastJob') $false
+    }
+}
+
+function List-ScheduledJobs($connection) {
+    $bsp = Optional-Property $connection 'РегламентныеЗаданияСервер'
+    if (Has-Value $bsp) {
+        $items = Method $bsp 'НайтиЗадания' (,(Method $connection 'NewObject' @('Structure')))
+        $blocked = [bool](Method $bsp 'РаботаСВнешнимиРесурсамиЗаблокирована')
+    } else {
+        $items = Method (Property $connection 'ScheduledJobs') 'GetScheduledJobs'
+        $blocked = $null
+    }
+    $definitions = Property (Property $connection 'Metadata') 'ScheduledJobs'
+    $limit = [int]$request.limit
+    $matched = 0
+    $records = @(for ($i=0; $i -lt (Method $items 'Count'); $i++) {
+        $job = Method $items 'Get' @($i)
+        $metadata = Property $job 'Metadata'
+        if (([string](Property $job 'Description')).IndexOf($request.name,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            ([string](Property $metadata 'Name')).IndexOf($request.name,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            ([string](Property $metadata 'Synonym')).IndexOf($request.name,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Read-ScheduledJob $connection $job
+            if ((++$matched) -gt $limit) { break }
+        }
+    })
+    $matched = 0
+    $metadataRows = @(for ($i=0; $i -lt (Method $definitions 'Count'); $i++) {
+        $metadata = Method $definitions 'Get' @($i)
+        $name = [string](Property $metadata 'Name')
+        $synonym = [string](Property $metadata 'Synonym')
+        if ($name.IndexOf($request.name,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $synonym.IndexOf($request.name,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            @{ metadata=$name; name=$synonym; method=[string](Property $metadata 'MethodName');
+               predefined=[bool](Property $metadata 'Predefined') }
+            if ((++$matched) -gt $limit) { break }
+        }
+    })
+    return @{
+        items=@($records | Select-Object -First $limit); truncated=$records.Count -gt $limit
+        definitions=@($metadataRows | Select-Object -First $limit); definitions_truncated=$metadataRows.Count -gt $limit
+        external_resources_blocked=$blocked
+    }
+}
+
+function Find-ScheduledJob($connection) {
+    $uuid = Method $connection 'NewObject' @('UUID', [string]$request.scheduled_job_id)
+    $job = Method (Property $connection 'ScheduledJobs') 'FindByUUID' @($uuid)
+    if (!(Has-Value $job)) { throw 'Экземпляр регламентного задания с этим UUID не найден.' }
+    ,$job
+}
+
+function List-BackgroundJobs($connection) {
+    $manager = Property $connection 'BackgroundJobs'
+    if ($request.background_job_id) {
+        $uuid = Method $connection 'NewObject' @('UUID', [string]$request.background_job_id)
+        $job = Method $manager 'FindByUUID' @($uuid)
+        return @{ items=@(if (Has-Value $job) { Read-BackgroundJob $connection $job }); truncated=$false }
+    }
+    $filter = Method $connection 'NewObject' @('Structure')
+    if ($request.scheduled_job_id) {
+        $job = Find-ScheduledJob $connection
+        $methodName = [string](Property (Property $job 'Metadata') 'MethodName')
+        [void](Method $filter 'Insert' @('MethodName',$methodName))
+    }
+    $items = Method $manager 'GetBackgroundJobs' (,$filter)
+    $matches = @(for ($i=0; $i -lt (Method $items 'Count'); $i++) {
+        $job = Method $items 'Get' @($i)
+        if ($request.scheduled_job_id) {
+            $scheduled = Property $job 'ScheduledJob'
+            $key = [string](Property $job 'Key')
+            if ($key -ne $request.scheduled_job_id -and (!(Has-Value $scheduled) -or
+                (Method $connection 'XMLString' @((Property $scheduled 'UUID'))) -ne $request.scheduled_job_id)) { continue }
+        }
+        @{ job = $job; begin = Property $job 'Begin' }
+    })
+    $limit = [int]$request.limit
+    $records = @($matches | Sort-Object { $_.begin } -Descending | Select-Object -First $limit | ForEach-Object {
+        Read-BackgroundJob $connection $_.job
+    })
+    return @{ items=$records; truncated=$matches.Count -gt $limit }
+}
+
+function Read-EventLog($connection) {
+    $eventFilter = Method $connection 'NewObject' @('Structure')
+    [void](Method $eventFilter 'Insert' @('StartDate',[datetime]$request.start))
+    [void](Method $eventFilter 'Insert' @('EndDate',[datetime]$request.end))
+    if ($request.event) { [void](Method $eventFilter 'Insert' @('Event',[string]$request.event)) }
+    if ($request.level) {
+        $levelName = @{ error='Ошибка'; warning='Предупреждение'; information='Информация'; note='Примечание' }[$request.level]
+        $level = Property (Property $connection 'EventLogLevel') $levelName
+        [void](Method $eventFilter 'Insert' @('Level',$level))
+    }
+    $rows = Method $connection 'NewObject' @('ValueTable')
+    $limit = [int]$request.limit
+    [void](Method $connection 'UnloadEventLog' @($rows,$eventFilter,'Date,Level,Event,Comment,DataPresentation',$null,($limit+1)))
+    $count = [int](Method $rows 'Count')
+    $names = @(Metadata-Names (Property $rows 'Columns'))
+    $columns = if ($names -contains 'Дата') {
+        @{ date='Дата'; level='Уровень'; event='Событие'; comment='Комментарий'; presentation='ПредставлениеДанных' }
+    } else {
+        @{ date='Date'; level='Level'; event='Event'; comment='Comment'; presentation='DataPresentation' }
+    }
+    $result = @(for ($i=0; $i -lt $count; $i++) {
+        $row = Method $rows 'Get' @($i)
+        $comment = [string](Property $row $columns.comment)
+        $presentation = [string](Property $row $columns.presentation)
+        @{
+            date = Query-Cell $connection (Property $row $columns.date)
+            level = [string](Method $connection 'String' (,(Property $row $columns.level)))
+            event = [string](Property $row $columns.event)
+            comment = $comment.Substring(0,[Math]::Min(2000,$comment.Length))
+            data_presentation = $presentation.Substring(0,[Math]::Min(500,$presentation.Length))
+        }
+    })
+    return @{ items=@($result | Sort-Object { $_.date } -Descending | Select-Object -First $limit); truncated=$count -gt $limit }
+}
+
+function Update-ScheduledJob($connection) {
+    $job = Find-ScheduledJob $connection
+    $bsp = Optional-Property $connection 'РегламентныеЗаданияСервер'
+    $settings = Method $connection 'NewObject' @('Structure')
+    if ($request.PSObject.Properties.Name -contains 'enabled') {
+        [void](Method $settings 'Insert' @('Использование',[bool]$request.enabled))
+        if (!(Has-Value $bsp)) { Set-Property $job 'Use' ([bool]$request.enabled) }
+    }
+    if ($request.schedule) {
+        $schedule = Property $job 'Schedule'
+        if (!(Has-Value $schedule)) { $schedule = Method $connection 'NewObject' @('JobSchedule') }
+        $fields = Schedule-Fields
+        foreach ($item in $request.schedule.PSObject.Properties) {
+            $value = $item.Value
+            switch -Regex ($item.Name) {
+                '_date$' { $value = [datetime]$value }
+                '_time$' { $value = [datetime]("1899-12-30T" + $value) }
+                '^(weekdays|months)$' {
+                    $value = Method $connection 'NewObject' @('Array')
+                    foreach ($number in $item.Value) { [void](Method $value 'Add' @([int]$number)) }
+                }
+            }
+            Set-Property $schedule $fields[$item.Name] $value
+        }
+        [void](Method $settings 'Insert' @('Расписание',$schedule))
+        if (!(Has-Value $bsp)) { Set-Property $job 'Schedule' $schedule }
+    }
+    Start-Modification
+    if (Has-Value $bsp) {
+        [void](Method $bsp 'ИзменитьЗадание' @([string]$request.scheduled_job_id,$settings))
+    } else {
+        [void](Method $job 'Write')
+    }
+    return @{ job = Read-ScheduledJob $connection (Find-ScheduledJob $connection) }
+}
+
+function Run-ScheduledJob($connection) {
+    $job = Find-ScheduledJob $connection
+    $bsp = Optional-Property $connection 'РегламентныеЗаданияСлужебный'
+    $identifier = [string]$request.scheduled_job_id
+    if (Has-Value $bsp) {
+        Start-Modification
+        $result = Method $bsp 'ВыполнитьРегламентноеЗаданиеВручную' @($identifier)
+        return @{
+            scheduled_job_id=$identifier; started=[bool](Property $result 'ЗапускВыполнен')
+            background_job_id=Query-Cell $connection (Property $result 'ИдентификаторФоновогоЗадания')
+            begin=Query-Cell $connection (Property $result 'МоментЗапуска')
+        }
+    }
+    $manager = Property $connection 'BackgroundJobs'
+    $methodName = [string](Property (Property $job 'Metadata') 'MethodName')
+    $filter = Method $connection 'NewObject' @('Structure')
+    [void](Method $filter 'Insert' @('MethodName',$methodName))
+    [void](Method $filter 'Insert' @('State',(Property (Property $connection 'BackgroundJobState') 'Active')))
+    $active = Method $manager 'GetBackgroundJobs' (,$filter)
+    for ($i=0; $i -lt (Method $active 'Count'); $i++) {
+        $background = Method $active 'Get' @($i)
+        $key = [string](Property $background 'Key')
+        $scheduled = Property $background 'ScheduledJob'
+        if ($key -eq $identifier -or ((Has-Value $scheduled) -and
+            (Method $connection 'XMLString' @((Property $scheduled 'UUID'))) -eq $identifier)) {
+            return @{ scheduled_job_id=$identifier; started=$false
+                      background_job_id=[string](Method $connection 'XMLString' @((Property $background 'UUID')))
+                      begin=Query-Cell $connection (Property $background 'Begin') }
+        }
+    }
+    $parameters = Property $job 'Parameters'
+    $description = [string](Property $job 'Description')
+    Start-Modification
+    $background = Method $manager 'Execute' @($methodName,$parameters,$identifier,$description)
+    return @{ scheduled_job_id=$identifier; started=$true
+              background_job_id=[string](Method $connection 'XMLString' @((Property $background 'UUID')))
+              begin=Query-Cell $connection (Property $background 'Begin') }
+}
+
 function Run-Infobase($connector) {
     $connection = Method $connector 'Connect' @([string]$request.connection)
     if (!$connection) { throw 'Платформа не открыла COM-соединение.' }
@@ -230,6 +503,11 @@ function Run-Infobase($connector) {
         'mcp_describe' { $script:failure = 'error'; return (Describe-Infobase $connection) }
         'mcp_query' { $script:failure = 'error'; return (Read-Query $connection) }
         'mcp_write_catalog' { return (Write-CatalogItem $connection) }
+        'list_infobase_scheduled_jobs' { $script:failure = 'error'; return (List-ScheduledJobs $connection) }
+        'list_infobase_background_jobs' { $script:failure = 'error'; return (List-BackgroundJobs $connection) }
+        'read_infobase_event_log' { $script:failure = 'error'; return (Read-EventLog $connection) }
+        'update_infobase_scheduled_job' { $script:failure = 'error'; return (Update-ScheduledJob $connection) }
+        'run_infobase_scheduled_job' { $script:failure = 'error'; return (Run-ScheduledJob $connection) }
         'pending' { return [bool](Method $connection 'ConfigurationChanged') }
         'metadata' {
             $metadata = Property $connection 'Metadata'
@@ -374,7 +652,8 @@ function Run-Cluster($connector) {
     if ($identity -ne $request.identity) { $script:failure = 'error'; throw 'Изменилось подключение базы к СУБД.' }
     $expected = $request.previous
     if ($request.operation -eq 'cluster_lock') {
-        if ($state.ConnectDenied -or $state.SessionsDenied -or
+        if ($state.ConnectDenied -ne $request.previous.ConnectDenied -or
+                $state.SessionsDenied -ne $request.previous.SessionsDenied -or
                 $state.ScheduledJobsDenied -ne $request.previous.ScheduledJobsDenied -or
                 $state.DeniedMessage -ne $request.previous.DeniedMessage -or $state.PermissionCode -ne $request.previous.PermissionCode -or
                 $state.DeniedFrom -ne $request.previous.DeniedFrom -or $state.DeniedTo -ne $request.previous.DeniedTo) {
@@ -425,12 +704,35 @@ function Run-Cluster($connector) {
 try {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using ComTypeKind = System.Runtime.InteropServices.ComTypes.TYPEKIND;
 
 public static class DispatcherConnector {
+    // This process owns exactly one call. Release children before their
+    // connection, including COM objects returned in arrays by the cluster.
+    private static readonly Stack<object> objects = new Stack<object>();
+    private static readonly HashSet<object> seen = new HashSet<object>();
+
+    public static void Track(object value) {
+        if (value == null) return;
+        if (Marshal.IsComObject(value)) {
+            if (seen.Add(value)) objects.Push(value);
+        } else if (value is object[]) {
+            foreach (object item in (object[])value) Track(item);
+        }
+    }
+
+    public static void Close() {
+        seen.Clear();
+        while (objects.Count != 0) {
+            try { Marshal.FinalReleaseComObject(objects.Pop()); }
+            catch (InvalidComObjectException) { } // Already disconnected.
+        }
+    }
+
     [DllImport("oleaut32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
     private static extern void LoadTypeLibEx(string path, int registration, out ITypeLib library);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -456,6 +758,7 @@ public static class DispatcherConnector {
         Marshal.ThrowExceptionForHR(getFactory(ref clsid, ref factoryId, out factory));
         try {
             var handle = (IClassFactory)Marshal.GetTypedObjectForIUnknown(factory, typeof(IClassFactory));
+            Track(handle);
             var dispatchId = new Guid("00020400-0000-0000-C000-000000000046");
             IntPtr dispatch;
             Marshal.ThrowExceptionForHR(handle.CreateInstance(IntPtr.Zero, ref dispatchId, out dispatch));
@@ -467,6 +770,7 @@ public static class DispatcherConnector {
     private static Guid ConnectorClass(string path) {
         ITypeLib library;
         LoadTypeLibEx(path, 2, out library); // REGKIND_NONE
+        Track(library);
         for (int i = 0; i < library.GetTypeInfoCount(); i++) {
             ComTypeKind kind;
             library.GetTypeInfoType(i, out kind);
@@ -477,6 +781,7 @@ public static class DispatcherConnector {
             if (name != "COMConnector") continue;
             ITypeInfo info;
             library.GetTypeInfo(i, out info);
+            Track(info);
             IntPtr attr;
             info.GetTypeAttr(out attr);
             try { return ((System.Runtime.InteropServices.ComTypes.TYPEATTR)Marshal.PtrToStructure(attr, typeof(System.Runtime.InteropServices.ComTypes.TYPEATTR))).guid; }
@@ -487,6 +792,7 @@ public static class DispatcherConnector {
 }
 '@
     $connector = [DispatcherConnector]::Open([string]$request.dll)
+    [DispatcherConnector]::Track($connector)
     if ($request.operation.StartsWith('cluster_')) { $value = Run-Cluster $connector }
     else { $value = Run-Infobase $connector }
     $result = @{ status = 'ok'; value = $value }
@@ -494,5 +800,7 @@ public static class DispatcherConnector {
     $message = Exception-Message $_
     if ($script:clusterStage) { $message = "$($script:clusterStage). $message" }
     $result = @{ status = $script:failure; error = $message }
+} finally {
+    if ('DispatcherConnector' -as [type]) { [DispatcherConnector]::Close() }
 }
 [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 8))

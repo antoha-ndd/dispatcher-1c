@@ -18,6 +18,7 @@ import uuid
 import designer_code
 from designer_agent import AgentClosed, AgentError, DesignerAgent
 import engine
+import server_profiles
 from mcp_access import CONFIG_READ, CONFIG_WRITE, DATA_READ, DATA_WRITE, Denied, lookup
 
 
@@ -89,6 +90,15 @@ TOOLS = {
                                      name=NAME, active=FLAG, safe_mode=FLAG, security_profile=TEXT,
                                      scope=dict(type="string", enum=["infobase", "data-separation"])),
                                      ("name",), admin=True),
+    "list_infobase_extensions": Tool("Получить список расширений ИБ, их версии, активность и свойства безопасности.",
+                                     dict(timeout=TIMEOUT)),
+    "set_infobase_extensions_active": Tool("Включить или отключить выбранные расширения ИБ и проверить их состояние.",
+                                           dict(names=dict(type="array", minItems=1, maxItems=100, items=NAME),
+                                                all_extensions=FLAG, active=FLAG, timeout=TIMEOUT),
+                                           ("active",), admin=True),
+    "check_infobase_extension_applicability": Tool(
+        "Проверить применимость одного или всех расширений ИБ штатной командой Конфигуратора без изменения базы.",
+        dict(name=NAME, all_extensions=FLAG, timeout=TIMEOUT)),
     "metadata_export": Tool("Выгрузить исходники основной конфигурации или расширения целиком или по списку объектов.",
                             dict(dir_name=TEXT, objects=OBJECTS, extension=NAME, timeout=TIMEOUT)),
     "metadata_list_modules": Tool("Перечислить BSL-модули выгрузки с путями.", dict(dir_name=TEXT, prefix=TEXT,
@@ -104,11 +114,15 @@ TOOLS = {
 
 AGENT_TOOLS = ("agent_start", "agent_stop", "agent_status", "agent_list", "agent_env_info",
                "agent_help", "infobase_connect", "infobase_disconnect")
+EXTENSION_TOOLS = frozenset(("extension_create", "extension_delete", "extension_properties_get",
+                             "extension_properties_set", "list_infobase_extensions",
+                             "set_infobase_extensions_active", "check_infobase_extension_applicability"))
 READ_TOOLS = ("agent_files", "cluster_diagnose", "config_dump_to_file", "config_dump_to_xml",
               "extension_properties_get", "metadata_export", "metadata_list_modules", "metadata_read_module",
-              "metadata_search_code", "metadata_analyze_module")
+              "metadata_search_code", "metadata_analyze_module", "list_infobase_extensions",
+              "check_infobase_extension_applicability")
 WRITE_TOOLS = ("config_load_from_file", "config_load_from_xml", "config_update_db",
-               "extension_create", "extension_delete", "extension_properties_set")
+               "extension_create", "extension_delete", "extension_properties_set", "set_infobase_extensions_active")
 REQUIRED_RIGHTS = {
     **dict.fromkeys(READ_TOOLS, {CONFIG_READ}),
     **dict.fromkeys(WRITE_TOOLS, {CONFIG_WRITE}),
@@ -158,7 +172,8 @@ def valid(value, rule):
         return type(value) is int and rule.get("minimum", 0) <= value <= rule.get("maximum", 1000000)
     if rule["type"] == "boolean":
         return type(value) is bool and value is rule.get("const", value)
-    return isinstance(value, list) and len(value) <= rule["maxItems"] and all(valid(i, rule["items"]) for i in value)
+    return (isinstance(value, list) and rule.get("minItems", 0) <= len(value) <= rule["maxItems"]
+            and all(valid(i, rule["items"]) for i in value))
 
 
 def check_args(spec, args):
@@ -195,6 +210,10 @@ def checked(result):
 def prepare(db):
     db.execute("CREATE TABLE IF NOT EXISTS designer_reservations (base_id TEXT PRIMARY KEY)")
     db.execute("DELETE FROM designer_reservations")
+
+
+class PanelOperation(dict):
+    """In-process scope of a single authenticated panel request. Never deserialized."""
 
 
 class DesignerTools:
@@ -245,12 +264,14 @@ class DesignerTools:
         self.desk.wake.set()
 
     def allowed_base(self, db, base_id, access):
-        active = lookup(db, access["digest"])
+        active = access if isinstance(access, PanelOperation) else lookup(db, access["digest"])
         if active is None or not (active.get("super_access") or base_id in active["grants"]):
             raise Denied("Информационная база недоступна этому клиенту.")
         row = db.execute("SELECT * FROM bases WHERE id=? AND kind IN ('file','server')", (base_id,)).fetchone()
         if not row:
             raise Denied("Информационная база недоступна этому клиенту.")
+        if isinstance(access, PanelOperation) and access["connection"] != row["connection"]:
+            raise Denied("Подключение базы изменилось. Обновите карточку.")
         return dict(row)
 
     def reserve(self, base_id, access):
@@ -259,9 +280,11 @@ class DesignerTools:
             with self.desk.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 base = self.allowed_base(db, base_id, access)
-                if db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status IN ('running','interrupted')",
+                if db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status='running'",
                               (base_id,)).fetchone():
-                    raise ValueError("Конфигуратор занят заданием Диспетчера или требуется проверка прерванной операции.")
+                    raise ValueError("Конфигуратор занят заданием Диспетчера.")
+                if base_id in server_profiles.blocked_aliases(db):
+                    raise ValueError("Эта ИБ занята через другую карточку реестра.")
                 if not db.execute("SELECT 1 FROM designer_reservations WHERE base_id=?", (base_id,)).fetchone():
                     db.execute("INSERT INTO designer_reservations VALUES (?)", (base_id,))
                     return base
@@ -334,16 +357,7 @@ class DesignerTools:
             if agent:
                 agent.last_used = time.monotonic()
                 return agent.status()
-            base = self.reserve(base_id, access)
-            try:
-                agent = DesignerAgent(base_id, base, self.platform(base, args.get("version")), workspace, access["digest"])
-                with self.lock:
-                    self.agents[base_id] = agent
-                agent.start(port=args.get("port"), visible=args.get("visible", False))
-                return agent.status()
-            except BaseException:
-                self.remove_agent(base_id, graceful=False)
-                raise
+            return self.start_agent(base_id, access, workspace, args).status()
         if name == "cluster_diagnose":
             return diagnose_cluster(base)
         if name == "agent_files":
@@ -355,6 +369,39 @@ class DesignerTools:
         if name == "infobase_create":
             with self.local_operation(base_id, access) as base:
                 return self.create(base, self.platform(base, args.get("version")), workspace, args.get("locale"))
+        if name == "check_infobase_extension_applicability":
+            if bool(args.get("name")) == bool(args.get("all_extensions")):
+                raise ValueError("Укажите имя расширения или all_extensions=true.")
+            if agent:
+                if agent.connected:
+                    raise ValueError("Перед пакетной проверкой отключитесь от ИБ через infobase_disconnect.")
+                return check_extension_applicability(agent.base, agent.platform, workspace, args)
+            with self.local_operation(base_id, access) as base:
+                return check_extension_applicability(base, self.platform(base), workspace, args)
+        if name in ("list_infobase_extensions", "set_infobase_extensions_active"):
+            if name == "set_infobase_extensions_active" and bool(args.get("names")) == bool(args.get("all_extensions")):
+                raise ValueError("Укажите имена расширений или all_extensions=true.")
+            temporary = agent is None
+            if temporary:
+                agent = self.start_agent(base_id, access, workspace, {})
+            try:
+                timeout = args.get("timeout", 120)
+                if not agent.connected:
+                    checked(agent.run("common connect-ib", timeout))
+                    agent.connected = True
+                if name == "list_infobase_extensions":
+                    return dict(items=list(extension_inventory(agent, timeout).values()))
+                result = set_extensions_active(agent, args, timeout)
+                if not temporary and not agent.alive:
+                    self.remove_agent(base_id, graceful=False)
+                return result
+            except AgentClosed:
+                if not temporary:
+                    self.remove_agent(base_id, graceful=False)
+                raise
+            finally:
+                if temporary:
+                    self.remove_agent(base_id)
         if name == "metadata_export":
             if not agent:
                 with self.local_operation(base_id, access) as base:
@@ -380,6 +427,18 @@ class DesignerTools:
         if name in ("config_update_db", "agent_command") and result["ok"]:
             self.desk.forget_configuration(base_id)
         return result
+
+    def start_agent(self, base_id, access, workspace, args):
+        base = self.reserve(base_id, access)
+        try:
+            agent = DesignerAgent(base_id, base, self.platform(base, args.get("version")), workspace, access["digest"])
+            with self.lock:
+                self.agents[base_id] = agent
+            agent.start(port=args.get("port"), visible=args.get("visible", False))
+            return agent
+        except BaseException:
+            self.remove_agent(base_id, graceful=False)
+            raise
 
     def restore(self, agent, args):
         if not agent.connected:
@@ -443,6 +502,95 @@ class DesignerTools:
                 raise ValueError("Объекты не найдены в выгрузке. Проверьте имена метаданных.")
             output.rename(target)
         return dict(ok=True, dir_name=target.relative_to(files).as_posix(), objects=list(objects))
+
+
+def extension_inventory(agent, timeout):
+    result = checked(agent.run("config extensions properties get --all-extensions", timeout))
+    records = [record for record in result.get("records", ())
+               if record.get("type") == "extension-properties"
+               or (record.get("type") == "success" and isinstance(record.get("body"), list))]
+    if not records:
+        raise AgentError("Конфигуратор не вернул список расширений.")
+    items = {}
+    entries = [item for record in records
+               for item in ([record] if record["type"] == "extension-properties" else record["body"])]
+    for entry in entries:
+        row = entry.get("body") if isinstance(entry, dict) and entry.get("type") == "extension-properties" else None
+        name = row.get("name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not name or type(row.get("active")) is not bool or name.casefold() in items:
+            raise AgentError("Конфигуратор вернул неоднозначные свойства расширения.")
+        items[name.casefold()] = dict(name=name, active=row["active"], version=row.get("version"),
+                                      purpose=row.get("purpose"), safe_mode=row.get("safe-mode"),
+                                      scope=row.get("scope"), security_profile=row.get("security-profile-name"))
+    return items
+
+
+def set_extensions_active(agent, args, timeout):
+    before = extension_inventory(agent, timeout)
+    desired = args["active"]
+    names = args.get("names", ())
+    targets = list(before) if args.get("all_extensions") else [name.casefold() for name in names]
+    if len(set(targets)) != len(targets):
+        raise ValueError("Укажите каждое расширение только один раз.")
+    missing = [name for name in names if name.casefold() not in before]
+    if missing:
+        raise ValueError("В ИБ не найдены расширения: " + ", ".join(missing))
+
+    changed = [key for key in targets if before[key]["active"] != desired]
+    attempted = set()
+    error = ""
+    after = before
+    for key in changed:
+        attempted.add(key)
+        try:
+            run_tool(agent, "extension_properties_set",
+                     dict(name=before[key]["name"], active=desired, timeout=timeout))
+        except (ValueError, OSError, TimeoutError) as exc:
+            error = f"Изменение «{before[key]['name']}» не подтверждено. {exc}"
+            break
+    if attempted:
+        try:
+            after = extension_inventory(agent, timeout)
+        except (ValueError, OSError, TimeoutError) as exc:
+            after = {}
+            error = f"{error} Не удалось перечитать расширения. {exc}".strip()
+    outcomes = []
+    for key in targets:
+        active = after.get(key, {}).get("active")
+        status = ("not_started" if key in changed and key not in attempted else
+                  "unknown" if active is None else "confirmed" if active == desired else "mismatch")
+        outcomes.append(dict(name=before[key]["name"], status=status, active=active,
+                             previous=before[key]["active"], requested=desired))
+    result = dict(active=desired, outcomes=outcomes,
+                  changed=[r["name"] for r in outcomes if r["status"]=="confirmed" and r["previous"]!=desired],
+                  items=[after[key] for key in targets if key in after])
+    unexpected = args.get("all_extensions") and any(row["active"]!=desired for row in after.values())
+    if error or unexpected or any(r["status"]!="confirmed" for r in outcomes):
+        result.update(ok=False, error=(error or "Активность всех расширений не подтверждена.")+
+                      " Перед повтором вызовите list_infobase_extensions.")
+    return result
+
+
+def check_extension_applicability(base, platform, workspace, args):
+    name = args.get("name")
+    argv = ["/CheckCanApplyConfigurationExtensions"]
+    if name:
+        argv.extend(["-Extension", name])
+    workspace.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="extension-check-", dir=workspace) as trace:
+        try:
+            output = engine.designer(base, platform, argv, Path(trace), "extension-applicability",
+                                     timeout=args.get("timeout", 120), full_output=True)
+            applicable = True
+        except engine.DesignerFailure as exc:
+            # Missing results, login failures and timeouts are not applicability verdicts.
+            if not (re.fullmatch(r"[1-9]\d*", exc.result) and re.search(
+                    r"(?:расширени[ея]|extension).{0,180}(?:не может быть применено|неприменимо|cannot be applied)"
+                    r"|(?:невозможно применить|ошибк[аи] применимости) расширени", exc.output, re.I)):
+                raise
+            output, applicable = exc.output, False
+    return dict(ok=applicable, applicable=applicable, name=name, all_extensions=name is None, output=output[:8000],
+                truncated=len(output) > 8000)
 
 
 def diagnose_cluster(base):

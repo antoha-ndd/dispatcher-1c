@@ -11,7 +11,8 @@ def prepare(db):
     db.execute("""INSERT INTO registry_bases
         SELECT b.id,'',ROW_NUMBER() OVER (ORDER BY b.name COLLATE NOCASE,b.rowid)
             + COALESCE((SELECT MAX(position) FROM registry_bases WHERE group_id=''),0)
-        FROM bases b LEFT JOIN registry_bases r ON r.base_id=b.id WHERE r.base_id IS NULL""")
+        FROM bases b LEFT JOIN registry_bases r ON r.base_id=b.id WHERE r.base_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM archived_bases a WHERE a.id=b.id)""")
 
 
 def groups(db):
@@ -30,7 +31,8 @@ def assign(db, base_ids, group_id):
         any(not isinstance(item,str) or len(item)>64 for item in base_ids)):
         raise ValueError("Выберите от одной до 500 баз.")
     for base_id in dict.fromkeys(base_ids):
-        if not db.execute("SELECT 1 FROM bases WHERE id=?",(base_id,)).fetchone():
+        if not db.execute("""SELECT 1 FROM bases b WHERE b.id=?
+                             AND NOT EXISTS (SELECT 1 FROM archived_bases a WHERE a.id=b.id)""",(base_id,)).fetchone():
             raise ValueError("Одна из выбранных баз отсутствует в реестре.")
         append_base(db,base_id,group_id)
 
