@@ -16,6 +16,7 @@ import threading
 import uuid
 from xml.dom import minidom
 from xml.parsers.expat import ExpatError
+import work_cleanup
 
 
 NAMESPACE = "http://v8.1c.ru/v8/tech-log"
@@ -32,6 +33,7 @@ SCAN_LIMIT = 32 * 1024 * 1024
 MAX_RECORD = 512 * 1024
 CAPTURE_LIMIT = 128 * 1024 * 1024
 RELOAD_SECONDS = 65
+CAPTURE_RETENTION = 7 * work_cleanup.DAY
 FREE_SPACE = 1024 * 1024 * 1024
 LOG_NAME = re.compile(r"[0-9]{8}(?:[0-9]{2})?\.log", re.I)
 HEADER = re.compile(rb"^(?:\xef\xbb\xbf)?(\d{2}):(\d{2})\.(\d{1,6})-(\d{1,18}),([A-Z][A-Z0-9_]*),\d+(?:,|\r?\n|$)")
@@ -448,6 +450,30 @@ class TechLog:
         session["state"] = "cleaned"
         self.save(session)
         return self.view(session)
+
+    def expire_captures(self, current):
+        if not self.state.is_dir():
+            return
+        with self.lock:
+            try:
+                settings = self.settings()
+                if settings is None:
+                    return
+                config, logs, _ = settings
+                document = parse_config(read_config(config))
+                for session in self.sessions():
+                    if session["state"] != "stopped" or Path(session["directory"]) != logs / session["id"]:
+                        continue
+                    finished = work_cleanup.timestamp(session.get("finished_at"))
+                    if finished is None or finished > current - CAPTURE_RETENTION:
+                        continue
+                    if not managed_section(document, session["directory"]):
+                        try:
+                            self.cleanup(session["id"], confirm=True)
+                        except (OSError, ValueError):
+                            LOGGER.exception("Не удалось удалить файлы сеанса %s", session["id"])
+            except (OSError, ValueError, KeyError):
+                LOGGER.exception("Не удалось проверить сроки хранения технологического журнала")
 
     def scan(self, session_id, *, analyze=False, event=None, min_duration_ms=0, start_after=None,
              end_before=None, limit=None, cursor=None, include_details=False):

@@ -19,6 +19,8 @@ ACTIONS = [
     ("update_repository", "Обновить из хранилища конфигурации"),
     ("update_rib", "Применить изменение конфигурации узла РИБ"),
     ("load_cf", "Загрузить полный CF с заменой конфигурации"),
+    ("check_support", "Проверить поддержку конфигурации"),
+    ("restore_support", "Восстановить полную поддержку"),
     ("commit_config", "Применить подготовленную конфигурацию БД"),
     ("verify_db", "Тестирование ИБ"),
     ("reindex_db", "Реиндексация ИБ"),
@@ -35,7 +37,8 @@ LABELS = dict(ACTIONS)
 LABELS["launch"] = "Открытие базы в клиенте"
 LABELS["download_archive"] = "Скачивание из внешнего хранилища"
 PATCH_ACTIONS = ("apply_patch","revoke_patch")
-FILE_PACKAGE_ACTIONS = ("update","load_cf",*PATCH_ACTIONS)
+FULL_CF_ACTIONS = ("load_cf","restore_support")
+FILE_PACKAGE_ACTIONS = ("update",*FULL_CF_ACTIONS,*PATCH_ACTIONS)
 SCHEDULE_ACTIONS = {
     "backup": "Резервное копирование",
     "send_archives": "Отправка во внешнее хранилище",
@@ -44,12 +47,13 @@ SCHEDULE_ACTIONS = {
     "update_latest": "Обновление",
 }
 REQUEUE_ACTIONS = (*SCHEDULE_ACTIONS,"check","inspect","find","backup_zip","export_cf","auto_update","update_chain",
-                   "plan_update","verify_db","download_updates","download_test","maintain_patches","refresh_extensions",
+                   "plan_update","verify_db","check_support","download_updates","download_test","maintain_patches","refresh_extensions",
                    "sql_backup","vss_backup","legacy_zip")
 RESTORE_NEW = ("restore_new","Восстановить из DT в новые файловые базы")
 BATCH_OPTIONS = {
     "send_archives": {"storage_id","archive_mode"},
-    "update": {"package_id","prebackup_id"}, "load_cf": {"package_id"}, "apply_patch": {"package_id"},
+    "update": {"package_id","prebackup_id"}, "load_cf": {"package_id"},
+    "restore_support": {"package_id"}, "apply_patch": {"package_id"},
     "revoke_patch": {"package_id","extension"}, "commit_config": {"prebackup_id"},
     "restore": {"artifact_id"}, "restore_new": {"artifact_id","name","connection"}, "import_backup": {"path"},
 }
@@ -57,18 +61,20 @@ BASE_ACTION_KINDS = {"legacy_zip":("legacy",),"vss_backup":("file",),"sql_backup
                      "send_archives":("file","server","legacy")}
 RETENTION = ("retain_count","retain_weeks","retain_months","retain_quarters","retain_years")
 UPDATE_ACTIONS = ("update_latest","update","auto_update","update_chain","update_repository","update_rib","load_cf","commit_config")
-PACKAGE_CHECK_ACTIONS = (*UPDATE_ACTIONS,*PATCH_ACTIONS,"plan_update","maintain_patches","refresh_extensions")
+PACKAGE_CHECK_ACTIONS = (*UPDATE_ACTIONS,"restore_support",*PATCH_ACTIONS,"plan_update","maintain_patches","refresh_extensions")
 CONFIG_RESET_ACTIONS = ("update","load_cf","update_repository")
-MUTATIONS = ("restore",*UPDATE_ACTIONS,*PATCH_ACTIONS,"maintain_patches","refresh_extensions","reindex_db","repair_db")
+MUTATIONS = ("restore","restore_support",*UPDATE_ACTIONS,*PATCH_ACTIONS,"maintain_patches","refresh_extensions","reindex_db","repair_db")
 CONFIRMED_ACTIONS = (*MUTATIONS,*publications.CHANGES)
 
 NO_SESSION_CHANGES = frozenset({
     "launch", "import_backup", "send_archives", "download_archive", "check",
     "inspect", "publication_check", "find", "plan_update", "download_updates", "download_test",
+    "check_support",
 })
 RETRYABLE = frozenset({
     "send_archives", "find", "plan_update", "inspect", "check", "verify_db",
     "download_updates", "download_test", "backup", "backup_zip", "export_cf",
+    "check_support",
 })
 
 

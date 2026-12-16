@@ -123,6 +123,23 @@ class TechLogTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
         self.assertEqual(self.manager.load(session["id"])["reason"], "expired")
 
+    def test_retention_removes_stopped_capture_and_keeps_active_capture(self):
+        stopped = self.start()["id"]
+        (self.logs / stopped / "26121310.log").write_text("capture", encoding="utf-8")
+        self.call("stop", session_id=stopped, confirm=True)
+        finished = self.manager.load(stopped)
+        finished["finished_at"] = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        self.manager.save(finished)
+        active = self.start()["id"]
+        current_config = self.config.read_bytes()
+
+        self.manager.expire_captures(datetime.now(timezone.utc).timestamp())
+
+        self.assertEqual(self.manager.load(stopped)["state"], "cleaned")
+        self.assertFalse((self.logs / stopped).exists())
+        self.assertTrue((self.logs / active).is_dir())
+        self.assertEqual(self.config.read_bytes(), current_config)
+
 
 if __name__ == "__main__":
     unittest.main()

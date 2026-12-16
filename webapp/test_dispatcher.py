@@ -13,7 +13,7 @@ from subprocess import TimeoutExpired
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app import Desk, package_file_present
+from app import Desk, package_file_present, uid
 from engine import compatible, designer, package_info, sha
 import job_control
 import job_reports
@@ -65,6 +65,25 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.desk.history(status="failed")["total"],303)
         self.assertEqual(self.desk.history(base_id=self.base,status="warning")["total"],1)
 
+    def test_registry_shows_only_the_running_version_transition(self):
+        running=uid()
+        self.desk.remember_configuration(self.base,dict(Name="УчебнаяКонфигурация",Version="3.0.1.2"))
+        with self.desk.db() as db:
+            db.execute("INSERT INTO jobs(id,base_id,action,status,args) VALUES (?,?,'update','running','{}')",
+                       (running,self.base))
+            db.executemany("INSERT INTO jobs(id,base_id,action,status,args) VALUES (?,?,'check','success','{}')",
+                           [(uid(),self.base) for _ in range(301)])
+        self.desk.remember_update_transition(running,"3.0.2.1","3.0.3.4")
+        state=self.desk.state(live=True)
+        self.assertNotIn(running,[job["id"] for job in state["jobs"]])
+        base=state["bases"][0]
+        self.assertEqual((base["config_version"],base["update_from_version"],base["update_to_version"]),
+                         ("3.0.1.2","3.0.2.1","3.0.3.4"))
+        with self.desk.db() as db:
+            db.execute("UPDATE jobs SET status='success' WHERE id=?",(running,))
+        base=self.desk.state(live=True)["bases"][0]
+        self.assertEqual((base["update_from_version"],base["update_to_version"]),(None,None))
+
     def test_maintenance_defaults_and_explicit_exceptions(self):
         platform = self.root / "1cv8.exe"
         platform.touch()
@@ -80,7 +99,7 @@ class DispatcherTests(unittest.TestCase):
             policy = apply.call_args.args[4]
             self.assertFalse(policy["force_terminate_sessions"])
             self.assertEqual(policy["session_mode"],"wait")
-            self.assertEqual(policy["bsp_mode"],"client")
+            self.assertEqual(policy["bsp_mode"],"com")
             self.assertIn("server_1c", policy)
             self.assertNotEqual(
                 self.desk.plan_context(row(), str(platform), {}, policy, ""),
@@ -678,7 +697,7 @@ class DispatcherTests(unittest.TestCase):
         route=chain.call_args.args[3] if chain.called else []
         return self.desk.detail(job)["job"],route
 
-    def test_batch_update_uses_inherited_sql_backup_once_per_chain(self):
+    def test_batch_update_creates_one_backup_in_the_format_required_for_the_chain(self):
         import archive_storage
         initial, first, final="1.0.0.0","1.0.1.0","1.0.2.0"
         self.release(first,initial)
@@ -733,18 +752,18 @@ class DispatcherTests(unittest.TestCase):
                         self.assertEqual(job["id"],identifier)
                         status,message,_=self.desk.run_job(job,session={"sessions_prepared":True})
                         self.assertEqual(status,"success",message)
-                registered.assert_called_once()
-                self.assertEqual(phases,[(server,"sql",initial)]+
-                    ([(server,"dt",initial)] if rollback else [])+
+                self.assertEqual(registered.call_count,int(not rollback))
+                self.assertEqual(phases,[(server,"dt" if rollback else "sql",initial)]+
                     [(server,"update",first),(server,"update",final),(self.base,"dt",initial),
                      (self.base,"update",first),(self.base,"update",final)])
                 summary=self.desk.detail(ids[0])
-                self.assertEqual([row["kind"] for row in summary["artifacts"]],
-                                 ["pgdump","dt"] if rollback else ["pgdump"])
-                self.assertTrue(summary["deliveries"][0]["file"].endswith(".pgdump"))
+                kind="dt" if rollback else "pgdump"
+                self.assertEqual([row["kind"] for row in summary["artifacts"]],[kind])
+                self.assertEqual(len(summary["deliveries"]),1)
+                self.assertTrue(summary["deliveries"][0]["file"].endswith("."+kind))
                 with self.desk.db() as db:
                     rows=archive_storage.archives(db,[server],job_id=ids[0],latest=True).fetchall()
-                self.assertEqual([row["kind"] for row in rows],["pgdump"])
+                self.assertEqual([row["kind"] for row in rows],[kind])
 
     def test_update_chain_archives_once_and_rolls_back_to_its_initial_version(self):
         initial, first, final = "1.0.0.0", "1.0.1.0", "1.0.2.0"
@@ -785,6 +804,10 @@ class DispatcherTests(unittest.TestCase):
                     else:
                         self.fail(step)
 
+                def com_bsp(base,platform,folder,expected_version):
+                    self.assertEqual(expected_version,final)
+                    actions.append(("bsp",installed))
+
                 data=dict(base_id=self.base,action="update_chain",confirm=True,
                           override=dict(backup_before=archive,rollback=rollback))
                 job=self.desk.post("/api/jobs",data)["id"]
@@ -792,10 +815,11 @@ class DispatcherTests(unittest.TestCase):
                             dict(Name="Demo",Version=installed,Vendor="Publisher")),
                       patch("engine.pending_changes",return_value=False),
                       patch("engine.make_dump",side_effect=dump), patch("engine.designer",side_effect=designer),
-                      patch("engine.bsp_session",side_effect=lambda *args:actions.append(("bsp",installed)))):
+                      patch("engine.bsp_com_update",side_effect=com_bsp),
+                      patch("engine.bsp_session",side_effect=AssertionError("Unexpected client startup"))):
                     self.assertTrue(self.desk.tick())
                 detail=self.desk.detail(job)
-                expected=([("archive",initial)] if archive or rollback else [])+[("update",first),("bsp",first),("update",final)]
+                expected=([("archive",initial)] if archive or rollback else [])+[("update",first),("update",final)]
                 if fail:
                     expected.append(("rollback",initial))
                 else:

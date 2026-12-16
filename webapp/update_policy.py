@@ -69,11 +69,12 @@ field("maxdop_enabled","Временно изменить MAXDOP всего эк
       help="Меняет настройки всех баз экземпляра на время операции и восстанавливает исходное значение.")
 field("maxdop","Временный MAXDOP","Применение","int",0,maximum=64,scopes=BASE)
 field("bsp_mode","Прикладные обработчики БСП","Обработчики","choice","inherit",scopes=RUN,
-      choices=[("inherit","По переключателю карточки"),("none","Вручную при входе"),("client","Клиент с ожиданием"),
+      choices=[("inherit","По переключателю карточки"),("none","Вручную при входе"),
+               ("com","Штатное обновление и подтверждение через COM"),("client","Клиент с ожиданием"),
                ("client_min","Клиент с минимальным ожиданием"),("client_nowait","Запустить клиент и продолжить")])
 field("bsp_wait","Минимальное ожидание клиента в секундах","Обработчики","int",30,maximum=3600,scopes=RUN)
 field("bsp_com_method","COM-процедура БСП","Обработчики","com_method",scopes=BASE,
-      help="ОбщийМодуль.Метод без аргументов. Должен быть экспортным и возвращаться после выполнения обработчиков.")
+      help="Дополнительный вызов для режимов клиента. Укажите экспортный ОбщийМодуль.Метод без аргументов, который возвращается после выполнения обработчиков.")
 field("extension_com_names","Имена расширений для временного отключения через COM","Обработчики","lines",[],scopes=BASE,
       help="По одному имени на строку. После обработчиков диспетчер восстанавливает только ранее активные расширения.")
 field("extension_suspend","Сценарий временного выключения расширений","Обработчики","path",
@@ -88,6 +89,7 @@ field("extension_files","Расширения для обновления по �
       help="Одна строка в формате ИмяРасширения=C:\\Папка\\Файл.cfe.")
 field("repo_path","Адрес хранилища конфигурации","Хранилище",scopes=BASE)
 field("repo_user","Пользователь хранилища","Хранилище",scopes=BASE)
+field("repo_directory","Папка хранилища для чтения захватов","Хранилище","path",scopes=BASE)
 field("repo_password","Пароль хранилища","Хранилище","secret",scopes=BASE)
 field("repo_revisions","Ревизии в порядке применения","Хранилище",scopes=("base","run"),
       help="Номера через запятую. Пустое поле означает последнюю ревизию.")
@@ -96,7 +98,7 @@ field("rib_exchange","Сценарий получения изменений и�
 field("rib_com_method","COM-процедура обмена РИБ","Хранилище","com_method",scopes=BASE,
       help="ОбщийМодуль.Метод без аргументов. После завершения обмена диспетчер применяет полученную конфигурацию.")
 field("backup_before","Архивировать базу перед обновлением","Контроль и копии","bool",True,scopes=RUN,
-      help="Одна копия DT перед первым пакетом на всю операцию обновления. Автоматический откат всегда требует этой копии.")
+      help="Одна копия базы перед первым пакетом на всю цепочку. При включённом автооткате используется копия DT.")
 field("backup_copy","Дополнительная выгрузка конфигурации","Контроль и копии","choice","off",scopes=RUN,
       choices=[("off","Выключена"),("cf_step","CF после каждого релиза"),("cf_final","CF в конце")])
 field("backup_dir","Папка для дополнительных выгрузок","Контроль и копии","path")
@@ -208,6 +210,10 @@ def save(db,scope,owner,changes):
     changes=validate(changes,scope,deletions=True)
     row=db.execute("SELECT values_json FROM update_policies WHERE scope=? AND owner=?",(scope,owner)).fetchone()
     existing={k:v for k,v in json.loads(row[0]).items() if k in DEFINITIONS} if row else {}
+    if scope=="base" and any(key in changes and changes[key]!=existing.get(key) for key in ("repo_path","repo_user")):
+        existing.pop("repo_password",None)
+        if "repo_path" in changes and changes["repo_path"]!=existing.get("repo_path"):
+            existing.pop("repo_directory",None)
     for key,value in changes.items():
         if value is None:
             existing.pop(key,None)
@@ -234,7 +240,7 @@ def effective(db,base=None,override=None, *, secrets=False):
         if not base["run_bsp"]:
             result["bsp_mode"]="none"
         elif result["bsp_mode"]=="inherit":
-            result["bsp_mode"]="client"
+            result["bsp_mode"]="client" if result["bsp_com_method"] else "com"
         if result["session_mode"]=="terminate" and not base["force_terminate_sessions"]:
             result["session_mode"]="platform"
         result["force_terminate_sessions"]=base["kind"]=="server" and result["session_mode"]=="terminate"

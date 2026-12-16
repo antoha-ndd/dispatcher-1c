@@ -280,7 +280,7 @@ class ComPriorityTests(unittest.TestCase):
         # Use Windows' built-in COM server so this runs without an installed 1C.
         # Keep references alive after the worker finishes, ruling out GC as the cause.
         worker = com_bridge.WORKER.read_text(encoding="utf-8")
-        worker = worker.replace("[DispatcherConnector]::Open([string]$request.dll)",
+        worker = worker.replace("[DispatcherConnector]::Open([string]$request.dll, [string]$request.manifest)",
                                 "New-Object -ComObject Scripting.FileSystemObject")
         worker = worker.replace("Run-Infobase $connector", "Invoke-Probe $connector")
         probe = r"""

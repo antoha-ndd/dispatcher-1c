@@ -20,9 +20,9 @@ ROOT=Path(__file__).resolve().parent
 RUNTIME_SHA256="90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 RUNTIME_URL="https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
 WEBSOCKETS_WHEEL = "websockets-16.0-py3-none-any.whl"
-FILES=("README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","com_bridge.py","com_worker.ps1","mcp_server.py",
+FILES=("README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","work_cleanup.py","bsp_monitor.py","com_bridge.py","com_worker.ps1","mcp_server.py",
        "mcp_access.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_tunnel.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
-       "update_policy.py","maintenance.py","platform_ops.py","thin_archives.py","publications.py","web_server_config.py","server_profiles.py","sql_profiles.py","registry.py",
+       "update_policy.py","config_repositories.py","repository_locks.py","maintenance.py","platform_ops.py","thin_archives.py","publications.py","web_server_config.py","server_profiles.py","sql_profiles.py","registry.py",
        "releases.py","startup.py","launch.py","shadow.ps1","start.cmd","cloud-config.cmd","dispatcher.cmd","cli.py",
        "archive_storage.py","release_update.py","windows_service.py","ssh_http_relay.py")
 AGENT_WHEELS = {

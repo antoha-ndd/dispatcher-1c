@@ -1029,6 +1029,20 @@ dialog:has(.base-editor) #form-error:not([hidden]) { margin: 10px 14px 0; }
 .base-editor > .up-tabs [aria-selected="true"] { background: white; box-shadow: inset 0 0 0 1px #b6c7ea; }
 .base-editor > .up-fields { overflow: auto; min-height: 0; padding: 20px; }
 .card-fields { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; gap: 15px; }
+.repo-heading, .repo-objects > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.repo-card { border: 1px solid var(--line); border-radius: 9px; min-width: 0; overflow-wrap: anywhere; }
+.repo-card summary { background: #f4f6fb; border-radius: 9px; cursor: pointer; font-weight: 600; padding: 10px 14px; }
+.repo-card[open] summary { border-radius: 9px 9px 0 0; border-bottom: 1px solid var(--line); }
+.repo-body, .repo-extensions { display: grid; gap: 12px; min-width: 0; }
+.repo-body { padding: 14px; }
+.repo-body .actions { flex-wrap: wrap; }
+.repo-body .repo-clear { display: flex; align-items: center; font-weight: 400; color: var(--muted); }
+.repo-clear input[type="checkbox"] { margin: 0 4px 0 0; min-height: 16px; width: 16px; }
+.repo-result { display: grid; gap: 4px; background: #edf7f3; color: #15583f; border-radius: 7px; padding: 10px; font-size: .9rem; }
+.repo-result.repo-error { background: #fff1ee; color: #932d24; }
+.repo-objects { max-height: 290px; overflow: auto; margin-top: 5px; background: white; color: var(--ink); }
+.repo-objects > div { border-bottom: 1px solid var(--line); padding: 8px; }
+.repo-objects small { white-space: nowrap; }
 .base-editor .formcols { grid-template-columns: repeat(2,minmax(0,1fr)); }
 .base-editor :is(input, select, textarea) { min-width: 0; }
 .base-editor label, .base-editor .formcols > * { min-width: 0; }
@@ -1382,6 +1396,13 @@ summary {
 .registry-result { font-variant-numeric: tabular-nums; }
 .registry-tools { margin-left: auto; }
 .toolbar-menu { width: 245px; }
+#batch-more { width: 380px; overscroll-behavior: contain; }
+#batch-more .btn { white-space: normal; line-height: 1.3; padding-block: 8px; }
+#batch-more .menu-section .menu-section { border-top: 1px solid var(--line); padding: 4px 0; }
+#batch-more .maintenance-toggle .ico:last-child { margin-left: auto; }
+#batch-more .btn .ico { display: inline-block; }
+#batch-more .maintenance-toggle[aria-expanded="true"] .ico:last-child { transform: rotate(180deg); }
+#batch-maintenance { padding-left: 18px; border-left: 2px solid var(--accent); margin: 0 0 5px 16px; }
 .batch-toolbar { justify-content: space-between; background: var(--accent-soft); color: #243f7c; }
 .batch-toolbar .actions { gap: 6px; }
 .batch-toolbar .btn { padding-inline: 9px; }

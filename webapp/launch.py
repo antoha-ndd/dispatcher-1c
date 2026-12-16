@@ -39,11 +39,9 @@ if __name__=="__main__":
         root=args.data
         root.mkdir(parents=True,exist_ok=True)
         pythonw=Path(sys.executable).with_name("pythonw.exe")
-        with (root/"server.log").open("a",encoding="utf-8") as log:
-            child=subprocess.Popen([str(pythonw),"-B",str(Path(__file__).with_name("app.py")),
-                                    "--data",str(root),"--port",str(args.port)],
-                                   stdin=subprocess.DEVNULL,stdout=log,stderr=log,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
+        child=subprocess.Popen([str(pythonw),"-B",str(Path(__file__).with_name("app.py")),
+                                "--data",str(root),"--port",str(args.port),"--file-log"],
+                               stdin=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
         for _ in range(60):
             if ready(url):
                 break

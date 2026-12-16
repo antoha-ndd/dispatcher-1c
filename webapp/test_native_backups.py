@@ -102,6 +102,9 @@ class NativeBackups(unittest.TestCase):
 
         used = []
         desk.default=""
+        backup_root=self.root/"primary"
+        backup_root.mkdir()
+        desk.post("/api/settings",dict(backup_root=str(backup_root),delivery=str(backup_root)))
         added = desk.post("/api/jobs/batch",dict(action="backup",base_ids=[inherited,overridden]))["ids"]
         added.append(desk.post("/api/jobs",dict(base_id=overridden,action="sql_backup"))["id"])
         def dump(base,folder):
@@ -117,11 +120,16 @@ class NativeBackups(unittest.TestCase):
                 self.assertTrue(desk.tick())
                 report=desk.detail(job)
                 self.assertEqual(report["job"]["status"],"success",report["log"])
+                self.assertEqual(report["deliveries"],[])
             sessions.assert_not_called()
             metadata.assert_not_called()
         discovery.assert_called_once()
         self.assertEqual(used,[("primary","found_from_cluster"),("secondary","custom"),("secondary","custom")])
         self.assertEqual({row["kind"] for row in desk.state()["backups"]},{"pgdump","bak"})
+        with desk.db() as db:
+            paths=[Path(row[0]) for row in db.execute("SELECT path FROM artifacts")]
+        self.assertEqual(len(paths),3)
+        self.assertTrue(all(path.is_relative_to(backup_root) and path.read_bytes()==b"fixture" for path in paths))
 
         with desk.db() as db:
             row=db.execute("SELECT * FROM bases WHERE id=?",(file_base,)).fetchone()

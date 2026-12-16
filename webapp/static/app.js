@@ -16,6 +16,7 @@ const icons = {
   edit: '<path d="m4 15 11-11 5 5L9 20l-5 1zm9-9 5 5"/>',
   trash: '<path d="M3 6h18M9 6V3h6v3m-10 0 1.3 15h11.4L19 6M10 10v7m4-7v7"/>',
   more: '<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>',
+  dropdown: '<path d="m6 9 6 6 6-6"/>',
   report: '<path d="M5 3h10l4 4v14H5zM14 3v5h5m-11 4h8m-8 4h6"/>',
   folder: '<path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3z"/>',
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
@@ -489,6 +490,8 @@ function registryGroupRow(group,bases,expanded,filter,index,length) {
     cells:['<div class="registry-group-heading">'+heading+edit+'</div>']}
 }
 function registryBaseRow(b,index,length,ordering) {
+  const updating=b.update_from_version && b.update_to_version
+  const version=updating ? esc(b.update_from_version)+' → <wbr>'+esc(b.update_to_version) : esc(b.config_version || "—")
   const itsRelease=b.its_release_checked_at && !b.config_error ? '<span class="sub" title="'+
     esc("Проверено "+date(b.its_release_checked_at))+'">'+
     esc(b.its_release_version ? "ИТС · "+b.its_release_version : "Актуально")+'</span>' : ""
@@ -513,8 +516,9 @@ function registryBaseRow(b,index,length,ordering) {
         esc(baseKinds[b.kind] || b.kind) +
         "</span>",
         esc(b.config_name || "—").replace(/([а-яёa-z])([А-ЯЁA-Z])/g,"$1<wbr>$2"),
-        '<span class="version"'+(b.config_error ? ' title="'+esc(b.config_error)+'"' : "")+'>'+
-        esc(b.config_version || "—")+'</span>'+(b.config_error ? '<span class="sub status-note">Ошибка чтения</span>' : itsRelease),
+        '<span class="version"'+(updating ? ' title="Текущий переход обновления"' :
+          b.config_error ? ' title="'+esc(b.config_error)+'"' : "")+'>'+version+'</span>'+
+        (updating ? "" : b.config_error ? '<span class="sub status-note">Ошибка чтения</span>' : itsRelease),
         '<span class="steps" title="'+esc(b.config_error || routeHint)+'">'+esc(b.config_error ? "—" : b.its_release_steps ?? "—")+'</span>',
         baseStatus(b),
         '<div class="rowtools">' +
@@ -601,6 +605,10 @@ function placeBaseMenu(menu) {
   const gap=6
   const edge=8
   const below=anchor.bottom+gap
+  if (menu.id==="batch-more") {
+    const available=Math.max(innerHeight-below-edge,anchor.top-gap-edge)
+    menu.style.maxHeight=Math.max(160,available)+"px"
+  }
   const top=below+menu.offsetHeight<=innerHeight-edge ? below : anchor.top-gap-menu.offsetHeight
   menu.style.left=Math.max(edge,Math.min(anchor.right-menu.offsetWidth,innerWidth-menu.offsetWidth-edge))+"px"
   menu.style.top=Math.max(edge,Math.min(top,innerHeight-menu.offsetHeight-edge))+"px"
@@ -608,14 +616,15 @@ function placeBaseMenu(menu) {
 }
 document.addEventListener("keydown",event=>{
   const trigger=event.target.closest(".base-menu-toggle")
-  const menu=trigger?.popoverTargetElement || event.target.closest(".base-action-list")
+  const menu=trigger?.popoverTargetElement || event.target.closest(".base-menu")
   if (!menu || !["ArrowDown","ArrowUp","Home","End"].includes(event.key)) return
   event.preventDefault()
   if (!menu.matches(":popover-open")) {
     menu.showPopover({source:trigger})
     placeBaseMenu(menu)
   }
-  const items=[...menu.querySelectorAll("button:enabled,a[href]")]
+  const items=[...menu.querySelectorAll("button:enabled,a[href]")].filter(item=>item.getClientRects().length)
+  if (!items.length) return
   const index=items.indexOf(document.activeElement)
   const next=event.key==="Home" ? 0 : event.key==="End" ? items.length-1 :
     event.key==="ArrowDown" ? (index+1)%items.length : (index<=0 ? items.length-1 : index-1)
@@ -624,8 +633,18 @@ document.addEventListener("keydown",event=>{
 document.addEventListener("toggle",(event)=>{
   const menu=event.target
   if (!menu.classList.contains("base-menu")) return
-  if (event.newState==="open") placeBaseMenu(menu)
-  else delete menu.dataset.positioned
+  if (event.newState==="open") {
+    if (menu.id==="batch-more") menu.scrollTop=0
+    placeBaseMenu(menu)
+  }
+  else {
+    delete menu.dataset.positioned
+    const maintenance=$(".maintenance-toggle",menu)
+    if (maintenance) {
+      maintenance.setAttribute("aria-expanded","false")
+      $("#batch-maintenance",menu).hidden=true
+    }
+  }
 },true)
 function updateOpenBaseMenu(event) {
   const menu=$(".base-menu:popover-open")
@@ -655,21 +674,50 @@ function syncSelectVisibleBases() {
   if ($("#registry-visible").textContent!==message) $("#registry-visible").textContent=message
 }
 function toolbarMenu(id,label,contents) {
-  return '<button type="button" id="toggle-'+id+'" class="btn" popovertarget="'+id+'" aria-label="'+label+'" title="'+label+'">'+
-    ico(id==="batch-more" ? "more" : "settings")+'<span>'+label+'</span></button>'+
-    '<div class="base-menu toolbar-menu" popover id="'+id+'" role="group" aria-label="'+label+'">'+contents+'</div>'
+  return '<button type="button" id="toggle-'+id+'" class="btn base-menu-toggle" popovertarget="'+id+'" aria-label="'+label+'" title="'+label+'">'+
+    (id==="batch-more" ? '<span>'+label+'</span>'+ico("dropdown") : ico("settings")+'<span>'+label+'</span>')+'</button>'+
+    '<div class="base-menu base-action-list toolbar-menu" popover id="'+id+'" role="group" aria-label="'+label+'">'+
+    '<div class="menu-section">'+contents+'</div></div>'
+}
+function batchMenu(bases) {
+  const kinds=new Set(bases.map(base=>base.kind))
+  const available=state.actions.filter(action=>action.batch && action.kinds.some(kind=>kinds.has(kind)))
+  const remaining=new Map(available.map(action=>[action.id,action]))
+  function commands(ids) {
+    return ids.map(id=>{
+      const action=remaining.get(id)
+      if (!action) return ""
+      remaining.delete(id)
+      return btn(action.label,"batch-action","","",id)
+    }).join("")
+  }
+  function section(title,contents) {
+    return contents ? '<div class="menu-section"><strong>'+title+'</strong>'+contents+'</div>' : ""
+  }
+  const maintenance=commands(["check_support","restore_support","verify_db","reindex_db","repair_db"])
+  const registry=btn("Добавить расписание","schedule","schedules")+
+    (state.registry_groups?.length ? btn("Переместить в группу","registry-assign","folder") : "")
+  const publications=(bases.some(supportsBatch) ? btn("Настроить публикации","batch-publications","server") : "")+
+    commands(publicationActions)
+  return registry+
+    (maintenance ? '<button type="button" class="btn maintenance-toggle" aria-expanded="false" aria-controls="batch-maintenance">'+
+      ico("settings")+'Обслуживание'+ico("dropdown")+'</button><div id="batch-maintenance" hidden>'+maintenance+'</div>' : "")+
+    section("Диагностика",commands(["check","inspect"]))+
+    section("Резервные копии и восстановление",commands(["backup","backup_zip","legacy_zip","sql_backup","vss_backup",
+      "send_archives","import_backup","restore","restore_new"]))+
+    section("Обновление и конфигурация",commands(["update_latest","plan_update","find","download_updates","download_test",
+      "auto_update","update_chain","update","export_cf","load_cf","commit_config","update_repository","update_rib"]))+
+    section("Исправления и расширения",commands(["maintain_patches","apply_patch","revoke_patch","refresh_extensions"]))+
+    section("Веб-публикации",publications)+section("Другие операции",commands([...remaining.keys()]))
 }
 function basesPage() {
   const selected = selectedBaseIds.size
   if (!selected && registryScope==="selected") registryScope="all"
-  const modernSelected=state.bases.some(base=>selectedBaseIds.has(base.id) && supportsBatch(base))
+  const selectedBases=state.bases.filter(base=>selectedBaseIds.has(base.id))
+  const modernSelected=selectedBases.some(supportsBatch)
   const organize=btn("Новая группа","registry-group-add","folder")+
     btn("Порядок","registry-order","sort")+
     btn("Архив карточек","registry-archive","folder")
-  const bulkMore=btn("Операции с выбранными","batch-operations","more")+
-    btn("Добавить расписание","schedule","schedules")+
-    (modernSelected ? btn("Настроить публикации","batch-publications","server") : "")+
-    (state.registry_groups?.length ? btn("Переместить в группу","registry-assign","folder") : "")
   return (
     head(
       "Информационные базы",
@@ -698,7 +746,7 @@ function basesPage() {
           '</button><small id="selection-scope" role="status"></small></div><div class="actions">' +
           (modernSelected ? btn("Обновить выбранные", "batch-update", "refresh") +
             btn("Архивировать выбранные", "batch-backup", "download") : "")+
-          toolbarMenu("batch-more","Ещё действия",bulkMore)+btn("Снять отметки","clear-base-selection","","subtle")+
+          toolbarMenu("batch-more","Ещё действия",batchMenu(selectedBases))+btn("Снять отметки","clear-base-selection","","subtle")+
           '</div></div>'
         : "") +
       '<div id="base-rows">' +
@@ -852,7 +900,10 @@ function settingsPage() {
     '<label class="risk-check neutral"><input type="checkbox" name="autostart"'+
     (state.autostart ? " checked" : "")+'><span>Запускать диспетчер при входе в Windows</span></label>'
   const copies =
-    '<div class="form"><label>Папка для второй копии'+pathControl('<input name="delivery" value="' +
+    '<div class="form"><label>Основной каталог резервных копий'+
+    pathControl('<input name="backup_root" value="'+esc(state.backup_root || "")+'" placeholder="D:\\Резервные копии">')+
+    '<small>Пустое поле оставляет копии в папке данных Диспетчера.</small></label>'+
+    '<label>Папка для второй копии'+pathControl('<input name="delivery" value="' +
     esc(state.delivery) +
     '" placeholder="D:\\Архивы">')+'<small>Укажите папку на диске или rclone:remote:folder. Подключение к облаку настраивается через cloud-config.cmd из комплекта диспетчера. Пустое поле отключает доставку.</small></label>' +
     '<label>Количество обычных копий на базу<input type="number" inputmode="numeric" name="retain_count" min="0" max="999" step="1" required value="' +
@@ -2226,6 +2277,136 @@ function selectOptions(items, selected, label) {
     )
     .join("")
 }
+function repositoryCard(profile, main, savedBase) {
+  const field=(key,value,placeholder="")=>'<input data-repo="'+key+'" maxlength="2048" autocomplete="off" spellcheck="false" value="'+
+    esc(value)+'" placeholder="'+esc(placeholder)+'">'
+  const button=(key,title,icon)=>'<button type="button" class="btn" data-repo-action="'+key+'">'+ico(icon)+title+'</button>'
+  const remote=/^https?:\/\/|^tcp:\/\//i.test(profile.path)
+  return '<details class="repo-card" data-repo-type="'+(main ? "main" : "extension")+'"'+
+    (main || !profile.extension ? " open" : "")+'><summary><span>'+
+    esc(main ? "Основная конфигурация" : profile.extension || "Новое расширение")+'</span></summary><div class="repo-body">'+
+    (main ? "" : '<label>Имя расширения'+field("extension",profile.extension,"Имя из Конфигуратора без .cfe")+'</label>')+
+    '<label>Путь к хранилищу'+pathControl(field("path",profile.path,"tcp://server:1542/repo или папка хранилища"))+'</label>'+
+    '<div class="formcols"><label>Логин хранилища'+field("user",profile.user)+'</label>'+
+    '<label>Пароль хранилища<input type="password" maxlength="2048" data-repo="password" autocomplete="new-password" placeholder="'+
+    (profile.path ? "Оставить прежний" : "Необязательно")+'"></label></div>'+
+    (profile.path ? '<label class="repo-clear"><input type="checkbox" data-repo="clear">Удалить сохранённый пароль</label>' : "")+
+    '<label data-repo-folder'+(remote ? "" : " hidden")+'>Папка хранилища для чтения захватов'+
+    pathControl(field("directory",profile.directory,"\\\\server\\share\\repo"))+
+    '<small>Укажите папку этого хранилища с 1cv8ddb.1CD. Для проверки доступа она не нужна.</small></label>'+
+    '<div class="actions">'+(savedBase ? button("check","Проверить доступ","run")+button("locks","Захваченные объекты","report") : "")+
+    button("remove",main ? "Очистить" : "Удалить","trash")+'</div>'+
+    '<div class="repo-result" role="status" hidden></div></div></details>'
+}
+
+function repositoryFields(base, saved) {
+  const main={path:saved.repo_path,user:saved.repo_user,directory:saved.repo_directory}
+  return '<fieldset class="card-fields" id="base-repositories"><small>'+
+    (base ? "Проверка использует сохранённое подключение к базе и введённые параметры хранилища. Захваты читаются из файла с правами Диспетчера." :
+      "Проверка доступа и просмотр захватов станут доступны после добавления базы.")+
+    ' При смене пути, логина или имени расширения введите пароль заново.</small>'+
+    repositoryCard(main,true,base)+
+    '<div class="repo-heading"><strong>Расширения</strong><button type="button" class="btn" data-repo-action="add">'+
+    ico("add")+'Добавить расширение</button></div><div class="repo-extensions">'+
+    (state.extension_repositories?.[base?.id] || []).map(item=>repositoryCard(item,false,base)).join("")+'</div></fieldset>'
+}
+
+function repositoryValues(card) {
+  const field=key=>$('[data-repo="'+key+'"]',card)
+  const extension=field("extension")?.value.trim()
+  if (extension==="") throw new Error("Укажите имя расширения.")
+  return {extension:extension || "",path:field("path").value.trim(),user:field("user").value.trim(),
+    password:field("password").value, clear_password:!!field("clear")?.checked,
+    directory: $("[data-repo-folder]",card).hidden ? "" : field("directory").value.trim()}
+}
+
+function repositoryChanges(form) {
+  const editor=$("#base-repositories",form), changes={}
+  if (editor.dataset.main) {
+    const row=repositoryValues($(".repo-card",editor))
+    changes.main=row.path || row.user || row.password ? row : null
+  }
+  if (editor.dataset.extension)
+    changes.extensions=[...editor.querySelectorAll(".repo-extensions .repo-card")].map(repositoryValues)
+  return Object.keys(changes).length ? changes : undefined
+}
+
+function showLocks(result, response) {
+  const objects=response.objects
+  result.innerHTML='<strong>'+esc(response.user)+' · '+(objects.length ? 'Захвачено объектов — '+objects.length :
+    'Нет захваченных объектов')+'</strong><small>'+esc(response.folder)+'</small>'
+  if (!objects.length) return
+  const list=document.createElement("div")
+  list.className="repo-objects"
+  for (const item of objects) {
+    const row=document.createElement("div")
+    const [day,time]=item.captured_at.split("T")
+    row.innerHTML='<span title="'+esc(item.id)+'">'+esc(item.name)+'</span><small>'+
+      (day ? esc(day.split("-").reverse().join(".")+" "+time) : "Дата неизвестна")+'</small>'
+    list.append(row)
+  }
+  result.append(list)
+}
+
+function bindRepositories(base) {
+  const editor=$("#base-repositories",modal)
+  editor.oninput=event=>{
+    const card=event.target.closest(".repo-card")
+    if (!card) return
+    editor.dataset[card.dataset.repoType]="1"
+    const key=event.target.dataset.repo
+    if (key==="extension") $("summary span",card).textContent=event.target.value.trim() || "Новое расширение"
+    if (key==="path") {
+      const remote=/^(https?|tcp):\/\//i.test(event.target.value.trim())
+      $("[data-repo-folder]",card).hidden=!remote
+      if (event.target.value!==event.target.defaultValue) $('[data-repo="directory"]',card).value=""
+    }
+    if (key==="clear") {
+      const input=$('[data-repo="password"]',card)
+      input.disabled=event.target.checked
+      if (input.disabled) input.value=""
+    }
+    $(".repo-result",card).hidden=true
+  }
+  editor.onclick=async event=>{
+    const action=event.target.closest("[data-repo-action]")?.dataset.repoAction
+    if (!action) return
+    if (action==="add") {
+      const list=$(".repo-extensions",editor)
+      list.insertAdjacentHTML("afterbegin",repositoryCard({},false,base))
+      editor.dataset.extension="1"
+      $("input",list).focus()
+      return
+    }
+    const card=event.target.closest(".repo-card")
+    if (action==="remove") {
+      editor.dataset[card.dataset.repoType]="1"
+      if (card.dataset.repoType==="main") card.outerHTML=repositoryCard({},true,base)
+      else card.remove()
+      return
+    }
+    const result=$(".repo-result",card)
+    result.hidden=false
+    result.classList.remove("repo-error")
+    result.textContent=action==="check" ? "Проверяем вход через Конфигуратор…" : "Читаем захваты…"
+    const controls=[...card.querySelectorAll("button,input:not(:disabled)")]
+    controls.forEach(control=>control.disabled=true)
+    try {
+      const repository=repositoryValues(card)
+      if (action==="locks") delete repository.password
+      const response=await api("/api/repositories/"+action,{base_id:base.id,repository})
+      if (action==="check") result.textContent="Доступ подтверждён. Получен отчёт по последней версии."
+      else showLocks(result,response)
+    } catch (error) {
+      result.classList.add("repo-error")
+      result.textContent=error.message
+    } finally {
+      controls.forEach(control=>control.disabled=false)
+      result.scrollIntoView({block:"nearest"})
+    }
+  }
+}
+
 function baseForm(b = null) {
   const platforms = [...new Set([...(state.platforms || []), ...(b?.platform ? [b.platform] : [])])]
   const saved = state.update_policies?.["base:"+b?.id] || {}
@@ -2266,13 +2447,15 @@ function baseForm(b = null) {
       '><span>Освобождать базу перед работами<br><small>В режиме завершения сеансов диспетчер отключает пользователей серверной базы. Для файловой базы он блокирует вход и ожидает выхода клиентов.</small></span></label>' +
       '<label class="risk-check"><input type="checkbox" name="run_bsp" ' +
       (!b || !supportsBatch(b) || b.run_bsp ? "checked" : "") +
-      "><span>Выполнять обработчики БСП после обновления<br><small>По умолчанию диспетчер ожидает завершения обработки. Способ запуска задаётся на вкладке «Дополнительно».</small></span></label></fieldset>"
+      "><span>Выполнять обработчики БСП после последнего релиза<br><small>По умолчанию диспетчер запускает БСП через COM. Способ запуска задаётся на вкладке «Дополнительно».</small></span></label></fieldset>"
   const tabs=[["Основное",basic],["Доступ и платформа",access],["Обновление",updates],
     ["Дополнительно",'<fieldset class="card-fields" id="base-advanced">'+policyFields("base",b?.id)+'</fieldset>'],
+    ["Хранилища",repositoryFields(b,saved)],
     ["Резервирование",'<fieldset class="card-fields" id="sql-options">'+backupFields(b)+'</fieldset>']]
   openModal(b ? "Настройки базы · "+b.name : "Добавить базу",
     '<form class="form base-editor" data-form="'+(b ? "edit-base" : "base")+'" data-id="'+esc(b?.id)+'">'+
     window.updateSettings.tabs("base-card",tabs,"Параметры базы")+actions(b ? "Сохранить" : "Добавить")+'</form>')
+  bindRepositories(b)
   updateConnectionHint()
   syncPolicyInheritance($('[data-update-settings="base"]',modal),b?.update_group)
 }
@@ -2448,7 +2631,8 @@ function baseTools(base,section) {
     ["apply_patch","Установить исправление EF"],["revoke_patch","Снять исправление EF"],
   ]
   const diagnostics=[
-    ["check","Проверить подключение"],["inspect","Версия и расширения"],["verify_db","Тестирование ИБ"],["reindex_db","Реиндексация ИБ"],["repair_db","Тестирование и исправление ИБ"],
+    ["check","Проверить подключение"],["inspect","Версия и расширения"],
+    ["verify_db","Тестирование ИБ"],["reindex_db","Реиндексация ИБ"],["repair_db","Тестирование и исправление ИБ"],
   ]
   const buttons=tools=>'<div class="actions">'+tools.map(([action,label])=>
     '<button class="btn" type="button" data-cmd="base-operation" data-id="'+esc(base.id)+
@@ -2456,19 +2640,27 @@ function baseTools(base,section) {
   openModal(section+" · "+base.name,section==="Диагностика" ? '<div class="form"><h3>Чтение без завершения сеансов</h3>'+buttons(diagnostics.slice(0,2))+adminLinks(base)+
     '<h3>Обслуживание базы</h3><p>Потребуется монопольный доступ. Реиндексация и исправление изменяют базу. Перед началом проверьте резервную копию.</p>'+buttons(diagnostics.slice(2))+'</div>' :
     '<div class="form"><section class="light-section"><h3>Обновить из файла</h3>'+updateFileForm(base.id,"update")+
+    '</section><section class="light-section"><h3>Поддержка конфигурации</h3>'+
+    buttons([["check_support","Проверить поддержку конфигурации"],["restore_support","Восстановить полную поддержку"]])+
     '</section><section class="light-section"><h3>Операции с конфигурацией</h3>'+buttons(maintenance)+'</section></div>')
 }
 function manualUpdateForm(baseId,action="update") {
   const base = idOf(state.bases,baseId)
   if (!base) return
-  openModal((action==="apply_patch" ? "Установить исправление · " : "Обновить из файла · ")+base.name,
+  const title=action==="apply_patch" ? "Установить исправление" :
+    action==="restore_support" ? "Восстановить полную поддержку" : "Обновить из файла"
+  openModal(title+" · "+base.name,
     updateFileForm(baseId,action))
 }
 function updateFileForm(baseId,action) {
   const patch=action==="apply_patch"
+  const support=action==="restore_support"
+  const fileLabel=patch ? "файлу EF_*.cfe" : support ? "полному CF поставщика текущего релиза" : "файлу CFU или CF"
+  const placeholder=patch ? "EF_00_00000000.cfe" : support ? "1Cv8.cf" : "1Cv8.cfu"
+  const filePattern=support ? ' pattern=".+[.][cC][fF]" title="Укажите путь к полному файлу CF поставщика"' : ""
   return '<form class="form" data-form="update-file"><input type="hidden" name="base_id" value="'+esc(baseId)+'">'+
-    '<input type="hidden" name="action" value="'+action+'"><label>Полный путь к '+(patch ? "файлу EF_*.cfe" : "файлу CFU или CF")+
-    pathControl('<input name="path" required placeholder="'+(patch ? "D:\\Шаблоны\\EF_00_00000000.cfe" : "D:\\Шаблоны\\1Cv8.cfu")+'">',"file")+'</label>'+
+    '<input type="hidden" name="action" value="'+action+'"><label>Полный путь к '+fileLabel+
+    pathControl('<input name="path" required'+filePattern+' placeholder="D:\\Шаблоны\\'+placeholder+'">',"file")+'</label>'+
     actions("Проверить файл")+'</form>'
 }
 const updateResetNotice = '<p class="sub">Если основная конфигурация отличается от конфигурации БД, Диспетчер сохранит её в CF и начнёт обновление с конфигурации БД.</p>'
@@ -2479,14 +2671,14 @@ function resolvedBackupMethod(base) {
 function preUpdateCopy(base, policy, planned) {
   const before=planned?.before ?? policy.backup_before
   const rollback=planned?.rollback ?? policy.rollback
-  const sql=before && (planned?.method || resolvedBackupMethod(base))==="sql"
+  const sql=before && !rollback && (planned?.method || resolvedBackupMethod(base))==="sql"
   const profile=idOf(state.sql_profiles || [],base.sql_profile_id)
   const kind=planned?.sql_kind || profile?.kind
   const type=kind==="mssql" ? "BAK" : kind==="postgres" ? "PGDUMP" : ""
   if (sql) {
     const text=type ? "Копия средствами СУБД ("+type+") перед обновлением" :
       "Копия средствами СУБД перед обновлением"
-    return {text:text+(rollback ? " и DT для автоотката" : ""),
+    return {text,
             warning:!base.sql_profile_id,missing:!base.sql_profile_id ? "в карточке не выбрано подключение к СУБД" : ""}
   }
   return {text:before ? "Одна копия DT перед цепочкой" : rollback ? "Копия DT для автоотката" : "Без копии перед обновлением",
@@ -2553,7 +2745,7 @@ async function prepareUpdates(baseIds) {
         (plan ? '<p class="sub">'+esc(plan.source)+(plan.target ? ' Цель ИТС '+esc(plan.target)+'.' : "")+'</p>'+
           (plan.route.length ? '<p class="sub">Платформа '+esc(plan.platform)+
             (plan.requirements.length ? " · Требования поставок "+esc(plan.requirements.join(", ")) : "")+
-            " · БСП "+(plan.bsp ? "после обновления" : "вручную или не требуется")+".</p>" :
+            " · БСП "+(plan.bsp ? "после последнего релиза" : "вручную или не требуется")+".</p>" :
             '<p class="sub">'+esc(job.message)+'</p>') : "")+(base && included ? updateImpact(base,plan.backup) : "")+'</li>'
     }).join("")
     const form = ready.length ? '<form class="form" data-form="apply-plan">'+ready.map(({job})=>
@@ -2577,7 +2769,7 @@ function updateConnectionHint() {
   $("#connection-title").textContent = kind==="web" ? "Адрес веб-публикации" : server ? "Сервер и имя базы" : kind==="auto" ? "Папка базы или сервер и имя базы" : "Каталог файловой базы"
   connection.placeholder = kind==="web" ? "https://server/accounting/" : server ? "server1c\\accounting" : "D:\\Базы\\Бухгалтерия"
   $("[data-pick]",connection.parentElement).hidden=server || kind==="web"
-  for (const [id,available] of [["base-access",modern],["base-update-options",modern],["base-advanced",modern],["sql-options",server]]) {
+  for (const [id,available] of [["base-access",modern],["base-update-options",modern],["base-advanced",modern],["base-repositories",modern],["sql-options",server]]) {
     const fields=document.getElementById(id)
     const panel=fields.closest('[role="tabpanel"]')
     document.getElementById(panel.getAttribute("aria-labelledby")).hidden=!available
@@ -2609,7 +2801,8 @@ function operationImpact(base,action) {
   const policy={...state.update_defaults,...p["group:"+base.update_group],...p["base:"+base.id]}
   const terminate=base.kind==="server" && base.force_terminate_sessions && policy.session_mode==="terminate"
   const copy=action.advanced ? preUpdateCopy(base,policy) : null
-  const backup=copy ? " · "+copy.text+(copy.missing ? " · "+copy.missing : "") : ""
+  const backup=action.id==="restore_support" ? " · Резервная копия DT перед заменой" :
+    copy ? " · "+copy.text+(copy.missing ? " · "+copy.missing : "") : ""
   return '<small class="notice-inline">'+(terminate ? "Возможно принудительное завершение сеансов" : "Возможна временная блокировка работы")+esc(backup)+'</small>'
 }
 function operationForm(baseId,actionId,packageId="",extension="") {
@@ -2618,22 +2811,27 @@ function operationForm(baseId,actionId,packageId="",extension="") {
   if (!base || !action) return
   const byName=actionId==="revoke_patch"
   const patch=actionId==="apply_patch"
+  const support=actionId==="restore_support"
   const packages=action.package && !byName ? state.packages.filter(p=>
     patch ? /^EF_.+\.cfe$/i.test(p.name) :
-      actionId==="load_cf" ? /\.cf$/i.test(p.name) : /\.cfu?$/i.test(p.name)) : []
+      ["load_cf","restore_support"].includes(actionId) ? /\.cf$/i.test(p.name) : /\.cfu?$/i.test(p.name)) : []
   const packageField=action.package && !byName ?
-    '<label>Пакет<select name="package_id" required>'+selectOptions(packages,packageId,p=>p.name+" · "+p.path)+'</select></label>' : ""
+    '<label>Пакет<select name="package_id" required>'+(support && !idOf(packages,packageId) ?
+      '<option value="">Выберите полный CF поставщика</option>' : "")+
+    selectOptions(packages,packageId,p=>p.name+" · "+p.path)+'</select></label>' : ""
   const extensionField=byName ?
     '<label>Имя установленного исправления<input name="extension" value="'+esc(extension)+'" required placeholder="EF_00_00000000" pattern="[Ee][Ff]_[A-Za-z0-9_]+" maxlength="128"></label>' : ""
-  const checkInfo=actionId==="check" ? '<p>Диспетчер проверит доступ к базе и прочитает название и версию конфигурации.</p>' : ""
+  const checkInfo=actionId==="check" ? '<p>Диспетчер проверит доступ к базе и прочитает название и версию конфигурации.</p>' :
+    actionId==="check_support" ? '<p>Диспетчер проверит режим поддержки основной конфигурации и конфигурации БД на временных копиях.</p>' : ""
   const publication=publicationActions.includes(actionId) ? publicationOf(base) : null
   const approval=actionId==="update_latest" ? '<input type="hidden" name="confirm" value="true">' : action.mutation ?
     '<label class="risk-check"><input type="checkbox" name="confirm" required><span>'+
-    esc((actionId==="load_cf" ? "Подтверждаю полную замену конфигурации" : "Подтверждаю операцию «"+action.label+"»")+
+    esc((["load_cf","restore_support"].includes(actionId) ? "Подтверждаю полную замену конфигурации" : "Подтверждаю операцию «"+action.label+"»")+
       " для базы «"+base.name+"».")+'</span></label>' : ""
   openModal(action.label+" · "+base.name,
     '<form class="form" data-form="run"><input name="base_id" type="hidden" value="'+esc(baseId)+'">'+
     '<input name="action" type="hidden" value="'+esc(actionId)+'">'+checkInfo+operationImpact(base,action)+
+    (support ? '<p>Диспетчер сначала проверит режим поддержки. Если потребуется восстановление, основная конфигурация будет заменена поставкой того же релиза. Доработки основной конфигурации будут отменены.</p>' : "")+
     (publication ? publicationSummary(publication) : "")+packageField+extensionField+
     (actionId==="send_archives" ? archiveSendFields() : "")+
     (actionId==="update_latest" ? '<div class="update-target"><strong>'+esc(base.connection)+'</strong>'+updateSummary(base)+'</div>'+updateChoices() :
@@ -2679,21 +2877,32 @@ function batchUnavailable(action,base) {
   if (publicationActions.includes(action.id) && !publicationOf(base)) return "Публикация не настроена."
   return ""
 }
-function batchOperationsForm() {
+async function batchOperationsForm(actionId) {
   const bases=state.bases.filter(base=>selectedBaseIds.has(base.id))
-  if (!bases.length) return
-  const actionsForSelection=state.actions.filter(action=>action.batch && bases.some(base=>action.kinds.includes(base.kind)))
-  openModal("Операции с выбранными базами",
+  const action=idOf(state.actions,actionId)
+  if (!action?.batch || !bases.some(base=>action.kinds.includes(base.kind))) return
+  openModal(action.label+" · Выбранные базы",
     '<form class="form" data-form="batch-operation">'+
     bases.map(base=>'<input type="hidden" name="selected_base" value="'+esc(base.id)+'">').join("")+
-    '<label>Операция<select name="action" required><option value="">Выберите операцию</option>'+
-    selectOptions(actionsForSelection,"",action=>action.label)+'</select></label>'+
+    '<input type="hidden" name="action" value="'+esc(action.id)+'">'+
     '<div class="form" data-batch-fields></div>'+actions("Поставить в очередь")+'</form>')
-  renderBatchFields($('[data-form="batch-operation"]',modal))
+  const form=$('[data-form="batch-operation"]',modal)
+  if (["restore","restore_new"].includes(actionId)) {
+    $('[type="submit"]',form).disabled=true
+    $("[data-batch-fields]",form).textContent="Загружаются копии баз…"
+    try {
+      await loadBatchBackups(form)
+    } catch (error) {
+      $("[data-batch-fields]",form).textContent=error.message
+      return
+    }
+    if (!form.isConnected) return
+  }
+  renderBatchFields(form)
 }
 function batchPackageField(action,suffix) {
   const packages=state.packages.filter(p=>action==="apply_patch" ? /^EF_.+\.cfe$/i.test(p.name) :
-    action==="load_cf" ? p.kind==="CF" : ["CF","CFU"].includes(p.kind))
+    ["load_cf","restore_support"].includes(action) ? p.kind==="CF" : ["CF","CFU"].includes(p.kind))
   return '<label>Пакет<select name="package_id'+suffix+'" required data-batch-package><option value="">Выберите пакет</option>'+
     selectOptions(packages,"",p=>[p.product,p.version,p.path].filter(Boolean).join(" · "))+
     '<option value="file">Выбрать файл на диске…</option></select></label>'+
@@ -2701,7 +2910,7 @@ function batchPackageField(action,suffix) {
 }
 function batchOperationFields(action,suffix,base) {
   if (action==="send_archives") return archiveSendFields(suffix)
-  if (["update","load_cf","apply_patch"].includes(action)) return batchPackageField(action,suffix)
+  if (["update","load_cf","apply_patch","restore_support"].includes(action)) return batchPackageField(action,suffix)
   if (action==="revoke_patch")
     return '<label>Имя исправления<input name="extension'+suffix+'" required placeholder="EF_00_00000000" pattern="[Ee][Ff]_[A-Za-z0-9_]+" maxlength="128"></label>'
   if (action==="import_backup")
@@ -2721,7 +2930,7 @@ function renderBatchFields(form,individual=false) {
   if (!action) { target.innerHTML=""; return }
   const bases=new FormData(form).getAll("selected_base").map(id=>idOf(state.bases,id)).filter(Boolean)
   const eligible=bases.filter(base=>!batchUnavailable(action,base))
-  const shared=["update","load_cf","apply_patch","revoke_patch","send_archives"].includes(action.id)
+  const shared=["update","load_cf","apply_patch","revoke_patch","restore_support","send_archives"].includes(action.id)
   target.innerHTML=(shared && eligible.length ?
     '<label>Параметры<select name="batch_parameter_mode"><option value="common">Общие для выбранных баз</option>'+
     '<option value="individual"'+(individual ? ' selected' : '')+'>Отдельно для каждой базы</option></select></label>'+
@@ -2741,6 +2950,7 @@ function renderBatchFields(form,individual=false) {
     (eligible.length && action.mutation && action.id!=="update_latest" ?
       '<label class="risk-check"><input type="checkbox" name="confirm" required><span>'+
       (action.id==="restore" ? "Подтверждаю замену данных выбранных баз из копий DT." :
+        action.id==="restore_support" ? "Подтверждаю замену конфигураций выбранных баз поставками того же релиза с отменой доработок основной конфигурации." :
         action.id==="load_cf" ? "Подтверждаю полную замену конфигураций выбранных баз." :
         esc("Подтверждаю операцию «"+action.label+"» для указанных баз."))+'</span></label>' : "")
   button.disabled=!eligible.length
@@ -2779,7 +2989,7 @@ function policyFields(scope,owner="") {
   if (!state.update_schema || !window.updateSettings) return ""
   const saved=state.update_policies?.[scope+":"+owner] || {}
   const values=scope==="global" ? state.update_defaults : saved
-  const hidden=new Set(["paused","paused_to"])
+  const hidden=new Set(["paused","paused_to","repo_path","repo_user","repo_password","repo_directory"])
   const schema=state.update_schema.filter(field=>!hidden.has(field.key))
   return window.updateSettings.render(schema,values || {},scope)
 }
@@ -3132,6 +3342,7 @@ async function getReport(id, auto = false) {
     }
     if (
       !jobActive(response.job) &&
+      !response.bsp_monitoring &&
       !response.deliveries.some((d) => jobActive(d) || d.status === "sending" || d.retry_at)
     )
       modalReport = null
@@ -3186,6 +3397,14 @@ async function immediate(path, message, body = {}) {
   }
 }
 document.addEventListener("click", async (ev) => {
+  const maintenance=ev.target.closest(".maintenance-toggle")
+  if (maintenance) {
+    const panel=$("#batch-maintenance")
+    panel.hidden=!panel.hidden
+    maintenance.setAttribute("aria-expanded",String(!panel.hidden))
+    placeBaseMenu(maintenance.closest(".base-menu"))
+    return
+  }
   const b = ev.target.closest("[data-cmd]")
   if (!b) {
     const row = ev.target.closest("[data-report-id]")
@@ -3586,7 +3805,7 @@ document.addEventListener("click", async (ev) => {
       operationForm(id,"send_archives")
       break
     case "base-operation":
-      if (b.dataset.action==="apply_patch") manualUpdateForm(id,"apply_patch")
+      if (["apply_patch","restore_support"].includes(b.dataset.action)) manualUpdateForm(id,b.dataset.action)
       else operationForm(id,b.dataset.action)
       break
     case "read-base":
@@ -3608,8 +3827,8 @@ document.addEventListener("click", async (ev) => {
     case "batch-update":
       batchOperationForm("update_latest",selectedBaseIds)
       break
-    case "batch-operations":
-      batchOperationsForm()
+    case "batch-action":
+      await batchOperationsForm(id)
       break
     case "manual-update":
       manualUpdateForm(id)
@@ -3755,21 +3974,8 @@ document.addEventListener("change", (ev) => {
   if (target.name==="kind" && ["add-publication-server","edit-publication-server"].includes(target.form?.dataset.form))
     syncPublicationServer(target.form)
   if (target.form?.dataset.form==="batch-operation") {
-    if (target.name==="action" || target.name==="batch_parameter_mode") {
-      const form=target.form
-      const action=form.elements.action.value
-      if (target.name==="action" && ["restore","restore_new"].includes(action)) {
-        const button=$('[type="submit"]',form)
-        button.disabled=true
-        $("[data-batch-fields]",form).textContent="Загружаются копии баз…"
-        loadBatchBackups(form).then(()=>{
-          if (form.isConnected && form.elements.action.value===action) renderBatchFields(form)
-        }).catch(error=>{
-          if (form.isConnected && form.elements.action.value===action) $("[data-batch-fields]",form).textContent=error.message
-        })
-      } else {
-        renderBatchFields(form,target.name==="batch_parameter_mode" && target.value==="individual")
-      }
+    if (target.name==="batch_parameter_mode") {
+      renderBatchFields(target.form,target.value==="individual")
     }
     else if (target.hasAttribute("data-batch-package")) {
       const field=target.closest("label").nextElementSibling
@@ -4002,6 +4208,7 @@ document.addEventListener("submit", async (ev) => {
     if (window.updateSettings) {
       if ((name==="base" || name==="edit-base") && supportsBatch(body)) {
         body.update_policy=window.updateSettings.read(form,"base")
+        body.repositories=repositoryChanges(form)
         const old=idOf(state.bases,id), saved=state.update_policies?.["base:"+id] || {}
         const oldDate=saved.paused_to?.slice(0,10) || old?.pause_until || ""
         const oldMode=saved.paused ? "paused" : oldDate ? "until" : "active"

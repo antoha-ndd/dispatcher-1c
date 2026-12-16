@@ -495,6 +495,68 @@ function Run-ScheduledJob($connection) {
               begin=Query-Cell $connection (Property $background 'Begin') }
 }
 
+function Get-BspStatus($module) {
+    $required = Method $module 'НеобходимоОбновлениеИнформационнойБазы'
+    $deferred = $null
+    if ($required -is [bool] -and !$required) {
+        try { $deferred = Method $module 'ОтложенноеОбновлениеЗавершено' }
+        catch { if (!(Missing-DispatchMember $_)) { throw } }
+    }
+    return @{ update_required=$required; deferred_complete=$deferred }
+}
+
+function Update-Bsp($connection) {
+    $metadata = Property $connection 'Metadata'
+    $version = [string](Property $metadata 'Version')
+    if (!$version -or ($request.expected_version -and $version -ne $request.expected_version)) {
+        $script:failure = 'error'
+        throw "Версия конфигурации БД для запуска БСП не совпадает с ожидаемой ($version / $($request.expected_version))."
+    }
+
+    $module = Property $connection 'ОбновлениеИнформационнойБазы'
+    $runner = Property $connection 'ОбновлениеИнформационнойБазыВызовСервера'
+    $configuration = Property $connection 'ОбновлениеКонфигурации'
+    $service = Property $connection 'ОбновлениеИнформационнойБазыСлужебный'
+    if (!$module -or !$runner -or !$configuration -or !$service) {
+        throw 'Штатный сценарий обновления БСП недоступен во внешнем соединении.'
+    }
+    $allowed = Method $configuration 'ЕстьПраваНаУстановкуОбновления'
+    if ($allowed -isnot [bool] -or !$allowed) {
+        $script:failure = 'error'
+        throw 'Пользователь 1С не имеет права завершать обновление конфигурации.'
+    }
+
+    # Check that confirmation can be verified before starting a modifying call.
+    $confirmationRequired = Method $service 'ТребуетсяПроверитьЛегальностьПолученияОбновления'
+    if ($confirmationRequired -isnot [bool]) {
+        throw 'БСП не вернула состояние подтверждения получения обновления.'
+    }
+    Start-Modification
+    $result = Method $runner 'ВыполнитьОбновлениеИнформационнойБазы' @([bool]$request.server_database)
+    if ($result -cnotin @('Успешно','НеТребуется')) {
+        throw "БСП не завершила обновление данных. Результат: $result."
+    }
+    $state = Get-BspStatus $module
+    if ($state.update_required -isnot [bool] -or $state.update_required -or
+        $state.deferred_complete -isnot [bool] -or !$state.deferred_complete) {
+        throw 'БСП не подтвердила завершение основных и отложенных обработчиков.'
+    }
+
+    $confirmationRequired = Method $service 'ТребуетсяПроверитьЛегальностьПолученияОбновления'
+    if ($confirmationRequired -isnot [bool]) {
+        throw 'БСП не вернула состояние подтверждения после выполнения обработчиков.'
+    }
+    if ($confirmationRequired) {
+        [void](Method $configuration 'ЗавершитьОбновление' @($true,'',[string]$request.admin_name))
+        $verification = Method $service 'ТребуетсяПроверитьЛегальностьПолученияОбновления'
+        if ($verification -isnot [bool] -or $verification) {
+            throw 'После завершения обновления БСП по-прежнему требует подтверждения.'
+        }
+    }
+    return @{ version=$version; update_result=$result; confirmation_written=$confirmationRequired
+              update_required=$false; deferred_complete=$true; confirmation_required=$false }
+}
+
 function Run-Infobase($connector) {
     $connection = Method $connector 'Connect' @([string]$request.connection)
     if (!$connection) { throw 'Платформа не открыла COM-соединение.' }
@@ -506,6 +568,12 @@ function Run-Infobase($connector) {
         'list_infobase_scheduled_jobs' { $script:failure = 'error'; return (List-ScheduledJobs $connection) }
         'list_infobase_background_jobs' { $script:failure = 'error'; return (List-BackgroundJobs $connection) }
         'read_infobase_event_log' { $script:failure = 'error'; return (Read-EventLog $connection) }
+        'bsp_status' {
+            $module = Property $connection 'ОбновлениеИнформационнойБазы'
+            if (!$module) { throw 'Программный интерфейс БСП недоступен во внешнем соединении.' }
+            return (Get-BspStatus $module)
+        }
+        'bsp_update' { return (Update-Bsp $connection) }
         'update_infobase_scheduled_job' { $script:failure = 'error'; return (Update-ScheduledJob $connection) }
         'run_infobase_scheduled_job' { $script:failure = 'error'; return (Run-ScheduledJob $connection) }
         'pending' { return [bool](Method $connection 'ConfigurationChanged') }
@@ -706,6 +774,8 @@ try {
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using ComTypeKind = System.Runtime.InteropServices.ComTypes.TYPEKIND;
@@ -715,6 +785,8 @@ public static class DispatcherConnector {
     // connection, including COM objects returned in arrays by the cluster.
     private static readonly Stack<object> objects = new Stack<object>();
     private static readonly HashSet<object> seen = new HashSet<object>();
+    private static IntPtr activationContext;
+    private static UIntPtr activationCookie;
 
     public static void Track(object value) {
         if (value == null) return;
@@ -726,13 +798,42 @@ public static class DispatcherConnector {
     }
 
     public static void Close() {
-        seen.Clear();
-        while (objects.Count != 0) {
-            try { Marshal.FinalReleaseComObject(objects.Pop()); }
-            catch (InvalidComObjectException) { } // Already disconnected.
+        try {
+            seen.Clear();
+            while (objects.Count != 0) {
+                try { Marshal.FinalReleaseComObject(objects.Pop()); }
+                catch (InvalidComObjectException) { } // Already disconnected.
+            }
+        } finally {
+            if (activationContext != IntPtr.Zero) {
+                DeactivateActCtx(0, activationCookie);
+                ReleaseActCtx(activationContext);
+                activationContext = IntPtr.Zero;
+            }
         }
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ActCtx {
+        public int size;
+        public uint flags;
+        public string source;
+        public ushort architecture;
+        public ushort language;
+        public string directory;
+        public IntPtr resource;
+        public string application;
+        public IntPtr module;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateActCtxW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateActCtx(ref ActCtx context);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ActivateActCtx(IntPtr context, out UIntPtr cookie);
+    [DllImport("kernel32.dll")]
+    private static extern bool DeactivateActCtx(uint flags, UIntPtr cookie);
+    [DllImport("kernel32.dll")]
+    private static extern void ReleaseActCtx(IntPtr context);
     [DllImport("oleaut32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
     private static extern void LoadTypeLibEx(string path, int registration, out ITypeLib library);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -746,8 +847,12 @@ public static class DispatcherConnector {
         [PreserveSig] int CreateInstance(IntPtr outer, ref Guid iid, out IntPtr instance);
     }
 
-    public static object Open(string path) {
-        Guid clsid = ConnectorClass(path);
+    public static object Open(string path, string manifest) {
+        ITypeLib library;
+        LoadTypeLibEx(path, 2, out library); // REGKIND_NONE
+        Track(library);
+        Guid clsid = ConnectorClass(library);
+        ActivateLibrary(manifest, library, clsid);
         IntPtr module = LoadLibraryEx(path, IntPtr.Zero, 8);
         if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         IntPtr entry = GetProcAddress(module, "DllGetClassObject");
@@ -767,10 +872,36 @@ public static class DispatcherConnector {
         } finally { Marshal.Release(factory); }
     }
 
-    private static Guid ConnectorClass(string path) {
-        ITypeLib library;
-        LoadTypeLibEx(path, 2, out library); // REGKIND_NONE
-        Track(library);
+    private static void ActivateLibrary(string manifest, ITypeLib library, Guid clsid) {
+        IntPtr attr;
+        library.GetLibAttr(out attr);
+        System.Runtime.InteropServices.ComTypes.TYPELIBATTR info;
+        try {
+            info = (System.Runtime.InteropServices.ComTypes.TYPELIBATTR)Marshal.PtrToStructure(
+                attr, typeof(System.Runtime.InteropServices.ComTypes.TYPELIBATTR));
+        } finally { library.ReleaseTLibAttr(attr); }
+
+        string architecture = IntPtr.Size == 8 ? "amd64" : "x86";
+        string xml = String.Format(CultureInfo.InvariantCulture,
+            "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>" +
+            "<assemblyIdentity type='win32' name='Dispatcher1C.COMConnector' version='1.0.0.0' processorArchitecture='{0}'/>" +
+            "<file name='comcntr.dll'><comClass clsid='{1:B}' tlbid='{2:B}'/>" +
+            "<typelib tlbid='{2:B}' version='{3}.{4}' helpdir='.' resourceid='1'/></file></assembly>",
+            architecture, clsid, info.guid, info.wMajorVerNum, info.wMinorVerNum);
+        File.WriteAllText(manifest, xml);
+
+        var context = new ActCtx { size = Marshal.SizeOf(typeof(ActCtx)), source = manifest };
+        IntPtr handle = CreateActCtx(ref context);
+        if (handle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (!ActivateActCtx(handle, out activationCookie)) {
+            int error = Marshal.GetLastWin32Error();
+            ReleaseActCtx(handle);
+            throw new Win32Exception(error);
+        }
+        activationContext = handle;
+    }
+
+    private static Guid ConnectorClass(ITypeLib library) {
         for (int i = 0; i < library.GetTypeInfoCount(); i++) {
             ComTypeKind kind;
             library.GetTypeInfoType(i, out kind);
@@ -791,7 +922,7 @@ public static class DispatcherConnector {
     }
 }
 '@
-    $connector = [DispatcherConnector]::Open([string]$request.dll)
+    $connector = [DispatcherConnector]::Open([string]$request.dll, [string]$request.manifest)
     [DispatcherConnector]::Track($connector)
     if ($request.operation.StartsWith('cluster_')) { $value = Run-Cluster $connector }
     else { $value = Run-Infobase $connector }

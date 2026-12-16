@@ -145,9 +145,9 @@ def process_tree(args, options, *, kill_on_close=False):
 
 
 def run(args, *, input=None, capture_output=False, timeout=None, check=False, kill_on_close=False,
-        on_poll=None, **options):
+        on_poll=None, on_start=None, **options):
     request=current.get()
-    if request is None and on_poll is None:
+    if request is None and on_poll is None and on_start is None:
         return subprocess.run(args,input=input,capture_output=capture_output,timeout=timeout,check=check,**options)
     if request is not None and request.requested.is_set():
         raise Interrupted("Запрошена принудительная остановка операции.")
@@ -162,6 +162,13 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False, ki
 
     deadline=None if timeout is None else time.monotonic()+timeout
     with process_tree(args,options,kill_on_close=kill_on_close) as (process,kill):
+        if on_start is not None:
+            try:
+                on_start(process)
+            except BaseException:
+                kill()
+                process.communicate()
+                raise
         while True:
             if request is not None and request.requested.is_set():
                 kill()

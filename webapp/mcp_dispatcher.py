@@ -58,7 +58,7 @@ SCHEDULE = dict(
 STORAGE = fields(strings="name url host username folder security auth fingerprint client_public_key password private_key key_passphrase",
                  flags="clear_password", ids="id", numbers="port", objects="retention")
 STORAGE["kind"] = choice("sftp", "ftp", "webdav")
-GENERAL = fields(strings="release_source delivery", flags="autostart",
+GENERAL = fields(strings="release_source backup_root delivery", flags="autostart",
                  numbers="job_workers retain_count retain_weeks retain_months retain_quarters retain_years")
 PROFILES = {
     "cluster": ("/api/servers", fields(strings="name host agent_host ras_host cluster_user cluster_password",
@@ -128,7 +128,7 @@ TOOLS = {
                                     "Для следующей страницы передайте id последнего задания как before.",
                                     dict(base_id=ID, before=ID, status=choice("active", "failed", "warning")),
                                     ("base_id",), (access.JOB_READ,)),
-    "get_operation_status": Tool("operations", "Показать состояние, этапы, результат и дочерние шаги задания по job_id.",
+    "get_operation_status": Tool("operations", "Показать состояние, этапы, мониторинг БСП, результат и дочерние шаги задания по job_id.",
                                  dict(job_id=ID), ("job_id",), (access.JOB_READ,)),
     "control_infobase_operation": Tool("operations", "Отменить ожидающее задание, остановить выполняющееся, "
                                        "повторить задание или доставку. Причина прерывания видна в get_operation_status.",

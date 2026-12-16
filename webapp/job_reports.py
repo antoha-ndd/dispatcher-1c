@@ -6,6 +6,7 @@ from html import escape
 import json
 import sys
 import threading
+import time
 from time import perf_counter
 from uuid import uuid4
 import job_control
@@ -83,8 +84,8 @@ def event(folder, kind, **data):
 
 
 @contextmanager
-def step(folder, title, *, method="", code="", **details):
-    step_id = uuid4().hex
+def step(folder, title, *, method="", code="", step_id=None, **details):
+    step_id = step_id or uuid4().hex
     result = {}
     start = perf_counter()
     event(folder, "step", id=step_id, title=title, method=method, code=code, **details)
@@ -127,6 +128,32 @@ def elapsed(start, end):
     return max(0, round((end_time-start_time).total_seconds(), 3))
 
 
+def write_bsp_monitor(folder, monitor):
+    temporary = folder / "bsp-monitor.partial"
+    try:
+        with _lock:
+            temporary.write_text(json.dumps(monitor, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(folder / "bsp-monitor.json")
+    except OSError as exc:
+        print(f"Не удалось сохранить состояние монитора БСП: {exc}", file=sys.stderr)
+
+
+def read_bsp_monitor(folder, status):
+    try:
+        with _lock:
+            monitor = json.loads((folder / "bsp-monitor.json").read_text(encoding="utf-8"))
+        state = monitor["state"]
+        if monitor["live"]:
+            max_age = 150 if state == "verifying" else 60
+            last_check = datetime.fromisoformat(monitor["checked_at"]).timestamp()
+            synchronous = monitor["mode"] in ("client", "com")
+            if time.time() - last_check > max_age or (status == "interrupted" and synchronous):
+                monitor.update(state="stale", live=False)
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+    return monitor
+
+
 def progress(folder, job, delivery_attempt=None):
     context, facts, stages = {}, {}, {}
     started = finished = None
@@ -159,6 +186,9 @@ def progress(folder, job, delivery_attempt=None):
             delivering = stage["code"] == "delivery" and stage.get("attempt") == delivery_attempt
             if stage["status"] == "running" and not delivering:
                 stage["status"] = "interrupted"
+    monitor = read_bsp_monitor(folder, job["status"])
+    if monitor and monitor["step_id"] in stages:
+        stages[monitor["step_id"]]["bsp_monitor"] = monitor
     queue_seconds = None if context.get("trigger") == "import" else elapsed(job["created"], started)
     return dict(context=context, facts=facts, steps=list(stages.values()),
                 timing=dict(started=started, finished=finished,
@@ -186,6 +216,8 @@ FACTS = {
     "its_target": "Целевой релиз по данным ИТС",
     "its_route": "Маршрут по данным ИТС",
     "verified_version": "Подтверждённая версия БД после перехода",
+    "bsp_applied_version": "Версия, проверенная при обновлении БСП",
+    "bsp_handler_result": "Результат обработчиков БСП", "bsp_confirmation": "Подтверждение получения обновления",
     "package": "Пакет обновления", "package_kind": "Формат пакета", "supplier": "Поставщик",
     "input_file": "Входной файл", "input_sha256": "SHA-256 входного файла",
     "archive_storage": "Внешнее хранилище", "archive_source": "База-источник",
@@ -236,6 +268,53 @@ def section(title, content):
     return f'<section class="report-block"><h3>{title}</h3>{content}</section>' if content else ""
 
 
+BSP_APPLICATION = {
+    "unverified": "Прикладной результат не подтверждён",
+    "unavailable": "Штатная проверка БСП недоступна",
+    "pending": "По данным БСП требуется обновление ИБ",
+    "deferred_pending": "Оперативное обновление подтверждено, отложенные обработчики ещё не завершены",
+    "deferred_unknown": "Оперативное обновление подтверждено. Статус отложенных обработчиков недоступен",
+    "confirmed": "БСП подтверждает завершение обновления ИБ и отложенных обработчиков",
+}
+
+
+def bsp_monitor_content(monitor):
+    if not monitor:
+        return ""
+    labels = {
+        "starting": "Процесс запущен", "observing": "Ожидаются изменения в счётчиках процесса",
+        "activity": "Зафиксирована активность процесса", "quiet": "Нет наблюдаемой активности процесса",
+        "unavailable": "Счётчики процесса недоступны", "stale": "Замеры монитора устарели",
+        "verifying": "Процесс завершился, проверяется состояние БСП", "exited": "Процесс завершился",
+        "exit_error": "Процесс завершился с ошибкой", "interrupted": "Процесс остановлен по запросу",
+        "exit_unknown": "Исход процесса неизвестен",
+    }
+    cluster = monitor.get("cluster", {})
+    counters = monitor.get("client_counters", {})
+    cpu = counters.get("cpu_100ns")
+    activity = fields((
+        ("Состояние процесса", labels[monitor["state"]]),
+        ("Результат по данным БСП", BSP_APPLICATION[monitor["application"]["state"]]),
+        ("Процесс", "Внешнее соединение COM" if monitor["mode"] == "com" else "Клиент 1С"),
+        ("PID", monitor.get("pid")), ("Последняя проверка монитора", formatted_time(monitor["checked_at"])),
+        ("Замер счётчиков процесса", formatted_time(monitor.get("client_checked_at"))),
+        ("Изменение счётчиков процесса", formatted_time(monitor.get("last_client_activity_at"))),
+        ("Последний вывод клиента", formatted_time(monitor.get("last_client_output_at"))),
+        ("Без изменений в процессе", duration(monitor.get("quiet_seconds")) if monitor["live"] and monitor["state"] != "verifying" else ""),
+        ("Процессорное время", f"{cpu / 10_000_000:.2f} с" if cpu is not None else None),
+        ("Операции чтения / записи", f"{counters['read_operations']} / {counters['write_operations']}"
+         if "read_operations" in counters else None),
+        ("Размер bsp.log, байт", monitor.get("log_bytes")), ("Код выхода процесса", monitor.get("exit_code")),
+        ("Данные RAS", "Недоступны" if cluster.get("state") == "unavailable" else None),
+        ("Замер RAS", formatted_time(cluster.get("checked_at"))),
+        ("Изменение рабочих счётчиков сеансов базы", formatted_time(monitor.get("last_cluster_activity_at"))),
+        ("Сеансы базы", cluster.get("sessions")), ("Сеансы базы с активным вызовом", cluster.get("busy")),
+        ("Сеансы базы с блокировками СУБД", cluster.get("blocked_dbms")),
+        ("Сеансы базы с блокировками 1С", cluster.get("blocked_1c")),
+    ))
+    return f'<div><h4>Мониторинг БСП</h4>{activity}</div>'
+
+
 def content(report, *, journal=False):
     job, timing, context = (report[key] for key in ("job", "timing", "context"))
     operation = f'<div class="row-meta">{badge(job["status"])}<strong>{escape(job["label"])}</strong></div>'
@@ -275,7 +354,8 @@ def content(report, *, journal=False):
         link = job_link(child["id"], versions or child["label"])
         message = f'<p>{escape(child["message"])}</p>' if child["message"] else ""
         related.append(f'<li>{badge(child["status"])} {link}'
-                       f' <span class="sub">{formatted_time(child["created"])}</span>{message}</li>')
+                       f' <span class="sub">{formatted_time(child["created"])}</span>{message}'
+                       f'{bsp_monitor_content(child.get("bsp_monitor"))}</li>')
 
     stages = []
     for stage in report["steps"]:
@@ -285,6 +365,7 @@ def content(report, *, journal=False):
             ("Код процесса", stage.get("exit_code")), ("Результат платформы", stage.get("platform_result")),
             ("Попытка", stage.get("attempt")), ("Тип ошибки", stage.get("error_type")),
         ))
+        diagnostics += bsp_monitor_content(stage.get("bsp_monitor"))
         if stage.get("output"):
             diagnostics += f'<pre class="log">{escape(stage["output"])}</pre>'
         if diagnostics and stage["status"] != "running":

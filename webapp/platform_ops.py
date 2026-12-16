@@ -399,4 +399,5 @@ def open_installer(root,distribution_id):
         creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         raise ValueError("Windows не подтвердила цифровую подпись установщика 1С.")
+    meta.touch()
     os.startfile(path,cwd=str(path.parent))

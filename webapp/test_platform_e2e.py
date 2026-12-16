@@ -77,6 +77,63 @@ def add_client_probe(source, marker):
 ''', encoding="utf-8-sig")
 
 
+def add_bsp_probe(source, handlers_marker, confirmation_marker):
+    """Provide deterministic BSP API responses through the real COM connector."""
+    markers = [str(path).replace('"', '""') for path in (handlers_marker, confirmation_marker)]
+    modules = {
+        "ОбновлениеИнформационнойБазы": f'''
+Функция НеобходимоОбновлениеИнформационнойБазы() Экспорт
+    Возврат Ложь;
+КонецФункции
+
+Функция ОтложенноеОбновлениеЗавершено() Экспорт
+    Возврат Метаданные.Версия = "{THIRD}";
+КонецФункции
+''',
+        "ОбновлениеИнформационнойБазыВызовСервера": f'''
+Функция ВыполнитьОбновлениеИнформационнойБазы(ВыполнятьОтложенныеОбработчики = Ложь) Экспорт
+    Текст = Новый ЗаписьТекста("{markers[0]}", КодировкаТекста.UTF8, , Истина);
+    Текст.ЗаписатьСтроку(Метаданные.Версия);
+    Текст.Закрыть();
+    Возврат "Успешно";
+КонецФункции
+''',
+        "ОбновлениеИнформационнойБазыСлужебный": f'''
+Функция ТребуетсяПроверитьЛегальностьПолученияОбновления() Экспорт
+    ФайлПодтверждения = Новый Файл("{markers[1]}");
+    Возврат Не ФайлПодтверждения.Существует();
+КонецФункции
+''',
+        "ОбновлениеКонфигурации": f'''
+Функция ЕстьПраваНаУстановкуОбновления() Экспорт
+    Возврат Истина;
+КонецФункции
+
+Процедура ЗавершитьОбновление(Результат, Почта, Администратор) Экспорт
+    Текст = Новый ЗаписьТекста("{markers[1]}", КодировкаТекста.UTF8, , Истина);
+    Текст.ЗаписатьСтроку(Метаданные.Версия);
+    Текст.Закрыть();
+КонецПроцедуры
+''',
+    }
+    configuration = source / "Configuration.xml"
+    doc = minidom.parse(str(configuration))
+    children = doc.getElementsByTagName("ChildObjects")[0]
+    attrs = " ".join(f'{key}="{doc.documentElement.getAttribute(key)}"' for key in doc.documentElement.attributes.keys())
+    for name,bsl in modules.items():
+        child = doc.createElement("CommonModule")
+        child.appendChild(doc.createTextNode(name))
+        children.appendChild(child)
+        module = source / "CommonModules" / name / "Ext" / "Module.bsl"
+        module.parent.mkdir(parents=True)
+        module.parent.parent.with_suffix(".xml").write_text(
+            f'<MetaDataObject {attrs}><CommonModule uuid="{uuid.uuid4()}"><Properties><Name>{name}</Name>'
+            '<Server>true</Server><ExternalConnection>true</ExternalConnection><ReturnValuesReuse>DontUse</ReturnValuesReuse>'
+            '</Properties></CommonModule></MetaDataObject>', encoding="utf-8")
+        module.write_text(bsl, encoding="utf-8-sig")
+    configuration.write_bytes(doc.toxml(encoding="UTF-8"))
+
+
 def make_extension(clean_xml, dest):
     """Generate an independent patch with fresh object IDs and no borrowed objects."""
     doc = minidom.parse(str(clean_xml))
@@ -102,6 +159,56 @@ def make_extension(clean_xml, dest):
     (dest / "Configuration.xml").write_bytes(doc.toxml(encoding="UTF-8"))
 
 
+def check_support_restore(desk, root, platform, baseline, different_release):
+    customer=create_database(root,"support-customer",platform)
+    engine.designer(customer,platform,["/LoadCfg",baseline,"/UpdateDBCfg"],root,"support-install")
+    base_id=desk.post("/api/bases",customer)["id"]
+
+    def audit(main,applied,automatic):
+        job_id=desk.post("/api/jobs",dict(base_id=base_id,action="check_support"))["id"]
+        check(desk.tick(),"Support diagnosis was not admitted")
+        detail=desk.detail(job_id)
+        facts=detail["facts"]
+        check(detail["job"]["status"]=="success",detail["log"])
+        check((facts["main_support"],facts["database_support"],facts["automatic_update"])==(main,applied,automatic),detail["log"])
+        check(not detail["artifacts"],detail["log"])
+
+    audit("full","full",True)
+    engine.designer(customer,platform,["/ManageCfgSupport","-disableSupport","-force"],root,"support-disable")
+    audit("unsupported","full",False)
+    engine.designer(customer,platform,["/UpdateDBCfg"],root,"support-apply-unsupported")
+    audit("unsupported","unsupported",False)
+    settings=root/"support-merge.xml"
+    settings.write_text('''<Settings xmlns="http://v8.1c.ru/8.3/config/merge/settings" version="1.1">
+  <Objects><Configuration><MergeRule>DoNotMerge</MergeRule></Configuration></Objects>
+</Settings>''',encoding="utf-8")
+    engine.designer(customer,platform,["/MergeCfg",baseline,"-Settings",settings,"-EnableSupport"],root,"support-enable-editing")
+    engine.designer(customer,platform,["/UpdateDBCfg"],root,"support-apply-editable")
+    editable=root/"editable.cf"
+    engine.designer(customer,platform,["/DumpDBCfg",editable],root,"support-export-editable")
+    audit("editable","editable",False)
+
+    def restore(package, expected_status):
+        package_id=desk.post("/api/packages",{"path":str(package)})["id"]
+        job_id=desk.post("/api/jobs",dict(base_id=base_id,action="restore_support",package_id=package_id,confirm=True))["id"]
+        check(desk.tick(),"Support restoration was not admitted")
+        detail=desk.detail(job_id)
+        check(detail["job"]["status"]==expected_status,detail["log"])
+        return detail
+
+    rejected=restore(editable,"error")
+    check("Файл не устанавливает режим полной поддержки" in rejected["job"]["message"] and not rejected["artifacts"],rejected["log"])
+    rejected=restore(different_release,"error")
+    check("Требуется полная поставка конфигурации" in rejected["job"]["message"] and not rejected["artifacts"],rejected["log"])
+    restored=restore(baseline,"success")
+    check(restored["facts"]["verified_version"]==FIRST,restored["log"])
+    check([entry["kind"] for entry in restored["artifacts"]]==["dt"],restored["log"])
+    with patch("maintenance.session_guard",side_effect=AssertionError("No session changes expected on an already supported base")):
+        skipped=restore(different_release,"success")
+    check("Восстановление не требуется" in skipped["job"]["message"],skipped["log"])
+    check(not skipped["artifacts"] and not any(step["code"]=="support-restore" for step in skipped["steps"]),skipped["log"])
+
+
 def run(root, platform):
     supplier = create_database(root, "supplier", platform)
     customer = create_database(root, "customer", platform)
@@ -123,11 +230,14 @@ def run(root, platform):
     extension_source = root / "extension"
     make_extension(source / "Configuration.xml", extension_source)
     client_marker = root / "client-observed.txt"
+    handlers_marker = root / "bsp-handlers.txt"
+    confirmation_marker = root / "bsp-confirmation.txt"
     previous_version = ""
     previous_cf = None
     for version in (FIRST, SECOND, THIRD):
         if version == SECOND:
             add_client_probe(source, client_marker)
+            add_bsp_probe(source, handlers_marker, confirmation_marker)
         fixture_version(source, version)
         build(["/LoadConfigFromFiles", source, "/UpdateDBCfg"], f"build-{version}")
         distribution = baseline if version == FIRST else root / (version + ".cf")
@@ -145,6 +255,7 @@ def run(root, platform):
     # Redirect the initial catalog scan, keeping the real user template tree out of this run.
     with patch("engine.template_root", return_value=str(catalog)):
         desk = Desk(root / "dispatcher")
+    check_support_restore(desk,root,platform,baseline,root/(SECOND+".cf"))
     base_id = desk.post("/api/bases", dict(customer, run_bsp=True, after_update_backup=True))["id"]
 
     def job(action, card=base_id, **options):
@@ -190,12 +301,24 @@ def run(root, platform):
         kwargs.setdefault("startupinfo", ui)
         return actual_run(*args, **kwargs)
 
-    with patch.object(subprocess, "run", bounded_run):
-        applied = job("auto_update", confirm=True)
+    actual_designer=engine.designer
+    transitions=[]
+    def observe_transition(base,platform,options,folder,step,**kwargs):
+        if step=="update":
+            card=next(row for row in desk.state(live=True)["bases"] if row["id"]==base_id)
+            transitions.append((card["update_from_version"],card["update_to_version"]))
+        return actual_designer(base,platform,options,folder,step,**kwargs)
+
+    with patch.object(subprocess, "run", bounded_run), patch.object(engine,"designer",side_effect=observe_transition):
+        applied = job("auto_update", confirm=True, override={"bsp_mode":"client"})
+    check(transitions==[(FIRST,SECOND)],f"Unexpected running transition: {transitions}")
     artifact_file(applied, "dt", "before-change")
     expected_args = "ЗапуститьОбновлениеИнформационнойБазы;ВыполнитьОбновлениеИЗавершитьРаботу"
     check(client_marker.is_file() and engine.read_text(client_marker).splitlines() ==
           [SECOND, expected_args], "1C did not observe the released DB version and /C argument")
+    monitor = next(stage["bsp_monitor"] for stage in applied["steps"] if stage["code"] == "bsp-client")
+    check(monitor["state"] == "exited" and monitor["exit_code"] == 0
+          and monitor["application"]["state"] == "deferred_pending", str(monitor))
     current(SECOND, "after-update")
     listed(SECOND)
     _, backup_path = artifact_file(job("backup"), "dt", "backup")
@@ -260,13 +383,15 @@ def run(root, platform):
         preview=job("plan_update",prepare=True)
         check(preview["facts"]["update_preview"]["route"]==[SECOND,THIRD],preview["log"])
     current(THIRD,"after-preview")
+    client_marker.unlink()
     with patch.object(subprocess,"run",bounded_run), patch("releases.latest",side_effect=AssertionError("Approval recomputed its route")):
         chain=job("update_latest",confirm=True,preview_id=preview["job"]["id"])
     check("Используются локальные пакеты" in chain["job"]["message"],chain["log"])
     current(THIRD, "after-chain")
     listed(THIRD)
-    check(engine.read_text(client_marker).splitlines() == [THIRD, expected_args],
-          "The final chain step did not open the expected release")
+    check(not client_marker.exists(), "The COM chain started the client")
+    check(engine.read_text(handlers_marker).splitlines() == [THIRD], "Expected one COM handler call on the final release")
+    check(engine.read_text(confirmation_marker).splitlines() == [THIRD], "Expected one COM confirmation on the final release")
     with desk.db() as db:
         children = [row["id"] for row in db.execute(
             "SELECT id, args FROM jobs WHERE action='update' ORDER BY rowid")
@@ -275,6 +400,11 @@ def run(root, platform):
     for step, (child_id, before, after) in enumerate(zip(children, (FIRST, SECOND), (SECOND, THIRD)), 1):
         child = desk.detail(child_id)
         check(child["job"]["status"] == "success", child["log"])
+        bsp_steps = [stage for stage in child["steps"] if stage["method"] == "Клиент 1С" or stage["code"] == "bsp-update"]
+        check(len(bsp_steps) == int(step==2), f"Unexpected BSP stages: {bsp_steps}")
+        if bsp_steps:
+            monitor = bsp_steps[0]["bsp_monitor"]
+            check(monitor["state"] == "exited" and monitor["application"]["state"] == "confirmed", str(monitor))
         check(child["facts"]["source_version"] == before and child["facts"]["verified_version"] == after,
               "The transition report is missing the verified versions")
         check(f"{before} → {after}" in chain["log"], chain["log"])

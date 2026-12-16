@@ -16,9 +16,11 @@ import tempfile
 import threading
 import urllib.request
 import urllib.parse
+from uuid import uuid4
 import zipfile
 from xml.etree import ElementTree
 
+import bsp_monitor
 import com_bridge
 import job_control
 import job_reports
@@ -41,6 +43,7 @@ DESIGNER_OPERATIONS = {
 COM_OPERATIONS = {
     "ping": "Проверка подключения", "metadata": "Чтение метаданных конфигурации",
     "pending": "Проверка подготовленных изменений", "application_procedure": "Прикладная процедура 1С",
+    "bsp_update": "Выполнение обработчиков БСП и подтверждение обновления",
     "extensions": "Чтение списка расширений", "write_extension": "Запись расширения",
     "delete_extension": "Удаление расширения", "set_extensions_active": "Изменение активности расширений",
 }
@@ -146,7 +149,7 @@ def follow_platform_output(path, source, secrets=()):
     observer.start()
     background = False
 
-    def finish_with(child):
+    def finish_with(child, after_exit):
         nonlocal background
 
         def finish():
@@ -156,7 +159,8 @@ def follow_platform_output(path, source, secrets=()):
                 stop.set()
                 observer.join()
             job_reports.log(path.parent, f"Клиент завершился · код процесса {code}", source=source,
-                            level="ОШИБКА" if code else "ГОТОВО")
+                            level="ОШИБКА" if code else "ИНФО")
+            after_exit(code)
 
         threading.Thread(target=finish, daemon=True).start()
         background = True
@@ -384,43 +388,60 @@ def platform_login(base,platform,mode):
 
 
 def bsp_session(base,platform,folder,mode="client",minimum=0):
-    with job_reports.step(folder,"Выполнение прикладных обработчиков БСП",method="Клиент 1С") as stage:
-        return _bsp_session(base,platform,folder,mode,minimum,stage)
+    step_id = uuid4().hex
+    with job_reports.step(folder,"Выполнение прикладных обработчиков БСП",method="Клиент 1С",
+                          code="bsp-client",step_id=step_id) as stage:
+        monitor = bsp_monitor.Monitor(folder, step_id, mode, base.get("bsp_sessions"))
+        return _bsp_session(base,platform,folder,mode,minimum,stage,monitor)
 
 
-def _bsp_session(base,platform,folder,mode,minimum,stage):
+def _bsp_session(base,platform,folder,mode,minimum,stage,monitor):
     cmd,password=platform_login(base,platform,"ENTERPRISE")
     log=folder/"bsp.log"
     secrets=output_secrets(password,base.get("permission_code"))
     cmd+=["/C","ЗапуститьОбновлениеИнформационнойБазы;ВыполнитьОбновлениеИЗавершитьРаботу",
           "/DisableStartupDialogs","/DisableStartupMessages","/Out",str(log)]
-    with follow_platform_output(log,"Клиент 1С",secrets) as finish_with:
-        if mode in ("client_nowait","client_min"):
-            child=subprocess.Popen(cmd,cwd=folder,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            if mode=="client_nowait":
-                finish_with(child)
-                stage.update(status="warning",output="Клиент 1С запущен. Прикладные результаты проверяются в 1С.")
-                return stage["output"]
-            try:
-                code=child.wait(timeout=minimum)
-            except subprocess.TimeoutExpired:
-                finish_with(child)
-                stage.update(status="warning",output="Минимальное время ожидания истекло. Клиент 1С продолжает работу.")
-                return stage["output"]
-        else:
-            try:
-                code=job_control.run(cmd,cwd=folder,stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode
-            except job_control.Interrupted:
-                if secrets and log.is_file():
-                    log.write_text(redact_output(read_text(log),secrets),encoding="utf-8")
-                raise
+    detached = interrupted = False
+    code = None
+    options = dict(cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with follow_platform_output(log,"Клиент 1С",secrets) as finish_with:
+            if mode in ("client_nowait","client_min"):
+                child = subprocess.Popen(cmd, **options)
+                monitor.start(child)
+                try:
+                    if mode == "client_min":
+                        code = child.wait(timeout=minimum)
+                except subprocess.TimeoutExpired:
+                    pass
+                if code is None:
+                    finish_with(child, monitor.finish)
+                    detached = True
+                    message = ("Минимальное время ожидания истекло. Клиент 1С продолжает работу."
+                               if mode == "client_min" else "Клиент 1С запущен.")
+                    stage.update(status="warning", output=message + " Мониторинг доступен в отчёте.")
+                    return stage["output"]
+            else:
+                code = job_control.run(cmd, on_start=monitor.start, **options).returncode
+    except job_control.Interrupted:
+        interrupted = True
+        if monitor.process is not None:
+            code = monitor.process.returncode
+        if secrets and log.is_file():
+            log.write_text(redact_output(read_text(log),secrets),encoding="utf-8")
+        raise
+    finally:
+        if not detached:
+            verify = (lambda: bsp_application_status(base, platform, folder)) if code == 0 and not interrupted else None
+            monitor.finish(code, interrupted=interrupted, verify=verify)
     output=redact_output(read_text(log),secrets) if log.is_file() else ""
     if log.is_file() and secrets:
         log.write_text(output,encoding="utf-8")
     stage.update(exit_code=code,output=output[-1000:],output_logged=True)
     if code:
         raise ValueError(f"Клиент 1С завершился с кодом {code}. {output[-1000:]}")
+    if monitor.snapshot["application"]["state"] != "confirmed":
+        stage["status"] = "warning"
     return output[-1000:]
 
 
@@ -522,24 +543,91 @@ def infobase_com_timeout(base, timeout):
     return max(120, timeout) if base["kind"] == "server" else timeout
 
 
+def bsp_application_status(base, platform, folder):
+    try:
+        credentials = com_credentials(base)
+        result = com_bridge.call(platform, "bsp_status", timeout=infobase_com_timeout(base, 30),
+                                 **credentials) if credentials else None
+    except (OSError, ValueError):
+        result = None
+    state = "unavailable"
+    if isinstance(result, dict):
+        if result.get("update_required") is True:
+            state = "pending"
+        elif result.get("update_required") is False:
+            deferred = result.get("deferred_complete")
+            state = "confirmed" if deferred is True else "deferred_pending" if deferred is False else "deferred_unknown"
+    job_reports.log(folder, job_reports.BSP_APPLICATION[state], source="БСП",
+                    level="ГОТОВО" if state == "confirmed" else "ВНИМАНИЕ")
+    return {"state": state}
+
+
 def try_com(base, platform, folder, step, operation, *, timeout=60, **options):
+    bsp_update = operation == "bsp_update"
     credentials = com_credentials(base)
     if credentials is None:
+        if bsp_update:
+            raise ValueError("Для штатного обновления БСП требуется внешнее соединение с базой 1С.")
         return None
-    with job_reports.step(folder,COM_OPERATIONS.get(operation,"Внешнее соединение с 1С"),method="COM",code=step) as stage:
+    monitor = None
+    step_id = None
+    if bsp_update or (step == "bsp-update" and operation == "application_procedure"):
+        step_id = uuid4().hex
+        monitor = bsp_monitor.Monitor(folder, step_id, "com", base.get("bsp_sessions"))
+        options["on_start"] = monitor.start
+    with job_reports.step(folder,COM_OPERATIONS.get(operation,"Внешнее соединение с 1С"),
+                          method="COM",code=step,step_id=step_id) as stage:
+        result = None
+        interrupted = False
         try:
             result = com_bridge.call(platform, operation, timeout=infobase_com_timeout(base, timeout),
                                      **credentials, **options)
+            if bsp_update and not (isinstance(result, dict) and result.get("version")
+                    and result.get("update_result") in ("Успешно", "НеТребуется")
+                    and result.get("update_required") is False and result.get("deferred_complete") is True
+                    and result.get("confirmation_required") is False
+                    and type(result.get("confirmation_written")) is bool):
+                result = None
+                raise com_bridge.OutcomeUnknown("COM не подтвердил завершение обработчиков БСП и подтверждение обновления.")
         except com_bridge.Unavailable as exc:
+            if bsp_update:
+                stage["output"] = f"Штатное обновление БСП через COM недоступно. {exc}"
+                raise ValueError(stage["output"]) from exc
             stage.update(status="fallback",output=f"COM недоступен. {exc}")
             return None
         except com_bridge.OutcomeUnknown as exc:
+            interrupted = True
             stage.update(status="interrupted",output=str(exc))
             raise
         except com_bridge.OperationError as exc:
             stage["output"]=str(exc)
             raise
+        except job_control.Interrupted:
+            interrupted = True
+            raise
+        finally:
+            if monitor and monitor.process is not None:
+                verify = None
+                if bsp_update and result:
+                    verify = lambda: {"state": "confirmed"}
+                elif result is True:
+                    verify = lambda: bsp_application_status(base, platform, folder)
+                monitor.finish(monitor.process.returncode, interrupted=interrupted, verify=verify)
+        if monitor and not bsp_update and monitor.snapshot["application"]["state"] != "confirmed":
+            stage["status"] = "warning"
         return result
+
+
+def bsp_com_update(base, platform, folder, expected_version):
+    result = try_com(base, platform, folder, "bsp-update", "bsp_update", timeout=3600,
+                     expected_version=expected_version, server_database=base["kind"] == "server",
+                     admin_name=base.get("user", ""))
+    confirmation = ("Подтверждение записано" if result["confirmation_written"]
+                    else "Подтверждение уже зарегистрировано или не требуется")
+    job_reports.event(folder, "facts", bsp_applied_version=result["version"],
+                      bsp_handler_result=result["update_result"], bsp_confirmation=confirmation)
+    job_reports.log(folder, f"БСП {result['version']}: {result['update_result']}. {confirmation}.",
+                    source="COM", level="ГОТОВО")
 
 
 def call_application_procedure(base, platform, folder, step, procedure):
@@ -551,20 +639,73 @@ def call_application_procedure(base, platform, folder, step, procedure):
     return try_com(base, platform, folder, step, "application_procedure", module=module, method=method, timeout=600) is True
 
 
-def configuration_from_files(base,platform,folder,step,*,timeout=None):
-    dest=folder/step
-    dest.mkdir()
-    selection=dest/"selected.txt"
-    selection.write_text("Configuration\n",encoding="utf-8-sig")
-    designer(base,platform,["/DumpConfigToFiles",dest,"-listFile",selection],folder,step,timeout=timeout)
-    try:
-        xml=ElementTree.parse(dest/"Configuration.xml")
-    except (OSError, ElementTree.ParseError) as exc:
-        raise ValueError("Не удалось прочитать выгруженные метаданные конфигурации.") from exc
-    props=xml.find(".//{*}Configuration/{*}Properties")
+def configuration_from_files(base,platform,folder,step,*,timeout=None,include_uuid=False):
+    with tempfile.TemporaryDirectory(prefix="metadata-",dir=folder,ignore_cleanup_errors=True) as temp:
+        dest=Path(temp)
+        selection=dest/"selected.txt"
+        selection.write_text("Configuration\n",encoding="utf-8-sig")
+        designer(base,platform,["/DumpConfigToFiles",dest,"-listFile",selection],folder,step,timeout=timeout)
+        try:
+            xml=ElementTree.parse(dest/"Configuration.xml")
+        except (OSError, ElementTree.ParseError) as exc:
+            raise ValueError("Не удалось прочитать выгруженные метаданные конфигурации.") from exc
+    config=xml.find(".//{*}Configuration")
+    props=config.find("{*}Properties") if config is not None else None
     if props is None:
         raise ValueError("Выгрузка не содержит свойств конфигурации.")
-    return {key:props.findtext("{*}"+key,default="") for key in ("Name","Version","Vendor")}
+    metadata={key:props.findtext("{*}"+key,default="") for key in ("Name","Version","Vendor")}
+    if include_uuid:
+        metadata["UUID"]=config.get("uuid", "")
+    return metadata
+
+
+def full_support_file_metadata(platform, source, folder, step):
+    state,metadata=support_file_state(platform,source,folder,step,read_metadata=True)
+    if state!="full":
+        raise ValueError("Файл не устанавливает режим полной поддержки. Укажите полный CF поставщика.")
+    return metadata
+
+
+def support_file_state(platform, source, folder, step, *, read_metadata=False):
+    """Probe a disposable copy because disabling support can change the loaded configuration."""
+    with tempfile.TemporaryDirectory(prefix="support-check-", dir=folder, ignore_cleanup_errors=True) as temp:
+        location=Path(temp)
+        create_empty(platform,location,folder/(step+"-create.log"))
+        scratch=dict(kind="file",connection=str(location),user="",secret=b"")
+        designer(scratch,platform,["/LoadCfg",source],folder,step+"-load")
+        with job_reports.step(folder,"Определение режима поддержки",method="Конфигуратор",code=step) as stage:
+            try:
+                output=_designer(scratch,platform,["/ManageCfgSupport","-disableSupport","/Lru"],folder,step,stage,None)
+            except DesignerFailure as exc:
+                # Without -force, 1C refuses to disable full support. Other failures are inconclusive.
+                if (exc.result!="1" or "Невозможно снять конфигурацию с поддержки" not in exc.output
+                        or "-force" not in exc.output):
+                    raise
+                state="full"
+            else:
+                if "Снятие конфигурации с поддержки успешно завершено" in output:
+                    state="editable"
+                elif not output.strip():
+                    state="unsupported"
+                else:
+                    raise ValueError(f"Не удалось определить режим поддержки по ответу Конфигуратора. {output}")
+        metadata=configuration_from_files(scratch,platform,folder,step+"-metadata",include_uuid=True) if read_metadata and state=="full" else None
+        return state,metadata
+
+
+def configuration_support_states(base,platform,folder):
+    with tempfile.TemporaryDirectory(prefix="support-snapshot-",dir=folder,ignore_cleanup_errors=True) as temp:
+        main=Path(temp)/"main.cf"
+        applied=Path(temp)/"applied.cf"
+        designer(base,platform,["/DumpCfg",main],folder,"support-snapshot-main")
+        designer(base,platform,["/DumpDBCfg",applied],folder,"support-snapshot-db")
+        main_state,_=support_file_state(platform,main,folder,"support-mode-main")
+        same=main.stat().st_size==applied.stat().st_size and sha(main)==sha(applied)
+        if same:
+            return main_state,main_state,False
+        applied_state,_=support_file_state(platform,applied,folder,"support-mode-db")
+        pending=main_state==applied_state=="full" and pending_changes(base,platform,folder,"support-pending")
+        return main_state,applied_state,pending
 
 
 def configuration(base, platform, folder, step):
@@ -575,12 +716,13 @@ def configuration(base, platform, folder, step):
 
 
 def configuration_difference(base,platform,folder,step,*,timeout=None):
-    report=folder/(step+".txt")
-    designer(base,platform,["/CompareCfg","-FirstConfigurationType","MainConfiguration",
-        "-SecondConfigurationType","DBConfiguration","-ReportType","Brief","-IncludeChangedObjects",
-        "-IncludeDeletedObjects","-IncludeAddedObjects","-ReportFormat","txt","-ReportFile",report],
-        folder,step,timeout=timeout)
-    result=read_text(report)
+    with tempfile.TemporaryDirectory(prefix="metadata-",dir=folder,ignore_cleanup_errors=True) as temp:
+        report=Path(temp)/"comparison.txt"
+        designer(base,platform,["/CompareCfg","-FirstConfigurationType","MainConfiguration",
+            "-SecondConfigurationType","DBConfiguration","-ReportType","Brief","-IncludeChangedObjects",
+            "-IncludeDeletedObjects","-IncludeAddedObjects","-ReportFormat","txt","-ReportFile",report],
+            folder,step,timeout=timeout)
+        result=read_text(report)
     if not result.strip():
         raise ValueError("Платформа вернула пустой отчёт сравнения конфигураций.")
     return bool(re.search(r"^\s*[-+]\s+\S",result,re.M))
@@ -635,8 +777,6 @@ def backup_location(base_name, base_id, job_id, purpose, extension, *, created=N
 
 
 def backup_relative_path(path, job_id):
-    if path.parent.parent.parent.name != "backups":
-        return None
     base, day = path.parent.parent.name, path.parent.name
     if not re.fullmatch(r".+ \[[a-f0-9]{8}\]", base) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         return None
@@ -718,4 +858,8 @@ def download(url, folder):
         return package_info(path)
     except Exception:
         path.unlink(missing_ok=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
         raise

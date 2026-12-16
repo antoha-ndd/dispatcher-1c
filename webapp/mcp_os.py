@@ -560,7 +560,7 @@ def system_events(channel, limit=25, minutes=60, level=0):
     query=f"TimeCreated[timediff(@SystemTime) <= {minutes*60000}]"
     if level:
         query+=f" and Level={level}"
-    output=execute("wevtutil.exe","qe",channel,"/rd:true",f"/c:{limit}",f"/q:*[System[{query}]]","/f:xml","/e:Events")
+    output=execute("wevtutil.exe","qe",channel,"/rd:true",f"/c:{limit}",f"/q:*[System[{query}]]","/f:xml","/e:Events","/uni:true")
     import xml.etree.ElementTree as xml
     from io import BytesIO
     data=xml.parse(BytesIO(output)).getroot() if output.strip() else None

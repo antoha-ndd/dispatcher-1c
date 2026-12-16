@@ -19,6 +19,7 @@ import com_bridge
 import engine
 import job_control
 import job_reports
+import work_cleanup
 import server_profiles
 from legacy import hold_readonly
 
@@ -281,21 +282,24 @@ def script(path,folder,stage,base,extra=None):
     if file.drive.startswith("\\"):
         raise ValueError(f"{stage}: для события требуется локальный сценарий.")
     context=folder/(stage+"-context.json")
-    context.write_text(json.dumps(dict(stage=stage,base={key:base[key] for key in ("id","name","kind","connection")},
-                                       artifacts=[p.name for p in folder.iterdir() if p.suffix.lower() in (".dt",".cf",".zip")],
-                                       **(extra or {})),ensure_ascii=False),encoding="utf-8")
     env={**os.environ,"DISPATCHER_CONTEXT":str(context)}
     if stage=="rib-exchange" and base.get("permission_code"):
         env["DISPATCHER_PERMISSION_CODE"]=base["permission_code"]
     command=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
-    with job_reports.step(folder,"Выполнение сценария обслуживания",method="PowerShell",code=stage) as report:
-        with (folder/(stage+".log")).open("wb") as stream:
-            result=job_control.run([command,"-NoLogo","-NoProfile","-NonInteractive","-File",file],
-                                  stdin=subprocess.DEVNULL,stdout=stream,stderr=subprocess.STDOUT,env=env,cwd=folder,
-                                  timeout=600,creationflags=subprocess.CREATE_NO_WINDOW)
-        report["exit_code"]=result.returncode
-        if result.returncode:
-            raise ValueError(f"Сценарий «{stage}» завершился с кодом {result.returncode}.")
+    try:
+        context.write_text(json.dumps(dict(stage=stage,base={key:base[key] for key in ("id","name","kind","connection")},
+                                           artifacts=[p.name for p in folder.iterdir() if p.suffix.lower() in (".dt",".cf",".zip")],
+                                           **(extra or {})),ensure_ascii=False),encoding="utf-8")
+        with job_reports.step(folder,"Выполнение сценария обслуживания",method="PowerShell",code=stage) as report:
+            with (folder/(stage+".log")).open("wb") as stream:
+                result=job_control.run([command,"-NoLogo","-NoProfile","-NonInteractive","-File",file],
+                                      stdin=subprocess.DEVNULL,stdout=stream,stderr=subprocess.STDOUT,env=env,cwd=folder,
+                                      timeout=600,creationflags=subprocess.CREATE_NO_WINDOW)
+            report["exit_code"]=result.returncode
+            if result.returncode:
+                raise ValueError(f"Сценарий «{stage}» завершился с кодом {result.returncode}.")
+    finally:
+        work_cleanup.unlink_temporary(context)
 
 
 def rac(platform,access,entity,action,*parameters,timeout=45,base=None):
@@ -333,16 +337,26 @@ def rac(platform,access,entity,action,*parameters,timeout=45,base=None):
             for part in re.split(r"\r?\n[ \t]*\r?\n",decode(result.stdout).strip()) if part.strip()]
 
 
-def cluster_target(base,platform,access):
+def cluster_target(base,platform,access, *, timeout=None):
     requested=base["connection"].split("\\",1)[1]
     candidates=[]
-    for cluster in rac(platform,access,"cluster","list"):
+    deadline = None if timeout is None else time.monotonic() + timeout
+
+    def list_rows(entity, *options):
+        if deadline is None:
+            return rac(platform, access, entity, *options)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("RAS не ответил за отведённое время.")
+        return rac(platform, access, entity, *options, timeout=remaining)
+
+    for cluster in list_rows("cluster", "list"):
         item=cluster.get("cluster")
         port=cluster.get("port")
         if not item or (port and port!=str(access["port"])):
             continue
         cluster_arg="--cluster="+item
-        for info in rac(platform,access,"infobase","summary","list",cluster_arg):
+        for info in list_rows("infobase", "summary", "list", cluster_arg):
             if info.get("name","").casefold()==requested.casefold() and info.get("infobase"):
                 candidates.append((cluster_arg,"--infobase="+info["infobase"]))
     if len(candidates)!=1:
@@ -564,8 +578,8 @@ def _prepare_cluster_sessions(active, terminate, policy, log, *, interrupt=None)
                         interrupt=(lambda session:interrupt(session,message)) if interrupt else None)
 
 
-def _ras_session_rows(platform,access,cluster,infobase):
-    rows=rac(platform,access,"session","list",cluster,infobase,timeout=12)
+def _ras_session_rows(platform,access,cluster,infobase, *, timeout=12):
+    rows=rac(platform,access,"session","list",cluster,infobase,timeout=timeout)
     for row in rows:
         try:
             UUID(row["session"])
@@ -574,6 +588,40 @@ def _ras_session_rows(platform,access,cluster,infobase):
         except (KeyError,ValueError) as exc:
             raise ValueError("RAS вернул неполные данные или сеанс другой базы.") from exc
     return rows
+
+
+def bsp_cluster_probe(base, platform, policy):
+    if base["kind"] != "server":
+        return None
+    access = session_ras_access(base, policy["server_1c"])
+    target = base.get("bsp_ras_target")
+    previous = {}
+    work_fields = ("cpu-time-total", "duration-all-dbms", "read-total", "write-total")
+
+    def sample():
+        nonlocal target, previous
+        try:
+            if target is None:
+                target = cluster_target(base, platform, access, timeout=5)
+            rows = _ras_session_rows(platform, access, *target, timeout=5)
+        except (OSError, ValueError):
+            target = None
+            previous = {}
+            raise
+
+        def count(field):
+            values = [row.get(field, "") for row in rows]
+            return sum(int(value) > 0 for value in values) if all(value.isdecimal() for value in values) else None
+
+        current = {row["session"]: {key: int(row[key]) for key in work_fields if row.get(key, "").isdecimal()}
+                   for row in rows}
+        changed = any(value > previous.get(session, {}).get(field, value)
+                      for session, counters in current.items() for field, value in counters.items())
+        previous = current
+        return dict(state="observed", sessions=len(rows), busy=count("duration-current"), changed=changed,
+                    blocked_dbms=count("blocked-by-dbms"), blocked_1c=count("blocked-by-ls"))
+
+    return sample
 
 
 def _ras_lock_state(base,platform,access,target):
@@ -778,7 +826,7 @@ def _ras_session_lock(base,platform,access,policy,folder,log,target,previous,*,b
         log("Ограничены новые сеансы и регламентные задания через RAS.")
         if not block_only:
             drain(policy,log)
-        yield dict(base,permission_code=token,drain_sessions=drain)
+        yield dict(base,permission_code=token,drain_sessions=drain,bsp_ras_target=target)
     finally:
         cleanup_sessions(base,platform,access,recovery,log)
 

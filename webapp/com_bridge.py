@@ -2,13 +2,15 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
+import tempfile
 import job_control
 
 
 WORKER = Path(__file__).with_name("com_worker.ps1")
-MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "application_procedure", "cluster_lock",
+MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "application_procedure", "bsp_update", "cluster_lock",
              "cluster_restore", "cluster_terminate", "mcp_write_catalog",
              "update_infobase_scheduled_job", "run_infobase_scheduled_job"}
 
@@ -44,7 +46,7 @@ def _powershell(dll):
     return system / directory / "WindowsPowerShell" / "v1.0" / "powershell.exe"
 
 
-def call(platform, operation, *, timeout=60, **fields):
+def call(platform, operation, *, timeout=60, on_start=None, **fields):
     if os.name != "nt" or not platform:
         raise Unavailable("Для внешнего соединения нужна установленная платформа 1С в Windows.")
     dll = Path(platform).resolve().with_name("comcntr.dll")
@@ -52,13 +54,19 @@ def call(platform, operation, *, timeout=60, **fields):
         executable = _powershell(dll)
         # A fixed local script reads credentials from a private stdin pipe.
         command = "& ([ScriptBlock]::Create([IO.File]::ReadAllText('" + str(WORKER).replace("'", "''") + "')))"
-        payload = json.dumps(dict(fields, dll=str(dll), operation=operation), ensure_ascii=True).encode("ascii")
     except (OSError, KeyError, struct.error) as exc:
         raise Unavailable("COM-библиотека выбранной платформы недоступна.") from exc
     try:
-        proc = job_control.run([str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
-                              input=payload, capture_output=True, timeout=timeout,
-                              creationflags=subprocess.CREATE_NO_WINDOW)
+        with tempfile.TemporaryDirectory(prefix="dispatcher-com-", ignore_cleanup_errors=True) as directory:
+            manifest = Path(directory) / "connector.manifest"
+            # Windows resolves the manifest's type library relative to the manifest.
+            shutil.copyfile(dll, manifest.with_name(dll.name))
+            payload = json.dumps(
+                dict(fields, dll=str(dll), manifest=str(manifest), operation=operation), ensure_ascii=True
+            ).encode("ascii")
+            proc = job_control.run([str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+                                  input=payload, capture_output=True, timeout=timeout,
+                                  creationflags=subprocess.CREATE_NO_WINDOW, on_start=on_start)
     except subprocess.TimeoutExpired as exc:
         _failed(operation, exc.stdout or b"", "Истекло время ожидания COM.")
     except OSError as exc:
