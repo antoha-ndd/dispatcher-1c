@@ -24,6 +24,7 @@ import bsp_monitor
 import com_bridge
 import job_control
 import job_reports
+import work_cleanup
 
 
 DESIGNER_OPERATIONS = {
@@ -344,10 +345,10 @@ def staged_input(path, expected, folder):
 
 def create_empty(platform,location,log,*,timeout=None,locale=None):
     with job_reports.step(log.parent,"Создание пустой файловой базы",method="1С",code="CREATEINFOBASE") as stage:
-        with follow_platform_output(log,"1С"):
+        with work_cleanup.platform_temp("designer") as (_,env), follow_platform_output(log,"1С"):
             connection="File=.;"+(f"Locale={locale};" if locale else "")
             result=job_control.run([platform,"CREATEINFOBASE",connection,"/Out",str(log),
-                                   "/DisableStartupDialogs","/DisableStartupMessages"],cwd=location,
+                                   "/DisableStartupDialogs","/DisableStartupMessages"],cwd=location,env=env,
                                   stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                   creationflags=subprocess.CREATE_NO_WINDOW,
                                   **({"timeout":timeout} if timeout is not None else {}))
@@ -422,7 +423,8 @@ def _bsp_session(base,platform,folder,mode,minimum,stage,monitor):
                     stage.update(status="warning", output=message + " Мониторинг доступен в отчёте.")
                     return stage["output"]
             else:
-                code = job_control.run(cmd, on_start=monitor.start, **options).returncode
+                with work_cleanup.platform_temp("client") as (_,env):
+                    code = job_control.run(cmd, on_start=monitor.start, env=env, **options).returncode
     except job_control.Interrupted:
         interrupted = True
         if monitor.process is not None:
@@ -461,6 +463,8 @@ class DesignerFailure(ValueError):
 
 
 def _designer(base, platform, args, folder, step, stage, timeout, *, full_output=False):
+    if "/CompareCfg" in args:
+        work_cleanup.check_compare_space()
     if not platform or not Path(platform).is_file():
         raise ValueError("Не найдена выбранная платформа 1С.")
     if base["kind"] == "file" and not (Path(base["connection"]) / "1Cv8.1CD").is_file():
@@ -473,8 +477,8 @@ def _designer(base, platform, args, folder, step, stage, timeout, *, full_output
     cmd += [*map(str, args), "/DisableStartupDialogs", "/DisableStartupMessages",
             "/Out", str(log), "/DumpResult", str(result)]
     try:
-        with follow_platform_output(log,"Конфигуратор",secrets):
-            process = job_control.run(cmd, cwd=folder, stdin=subprocess.DEVNULL,
+        with work_cleanup.platform_temp("designer") as (_,env), follow_platform_output(log,"Конфигуратор",secrets):
+            process = job_control.run(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      creationflags=subprocess.CREATE_NO_WINDOW,
                                      **({"timeout":timeout} if timeout is not None else {}))
@@ -733,6 +737,18 @@ def pending_changes(base, platform, folder, step):
     return configuration_difference(base, platform, folder, step) if changed is None else changed
 
 
+def background_configuration(base, platform):
+    # A periodic Designer /CompareCfg can grow ConfigCacheStorage on every attempt,
+    # even when Designer times out. Only explicit jobs may request that fallback.
+    credentials = com_credentials(base)
+    if credentials is None:
+        raise ValueError("Нет подключения для фонового чтения версии через COM.")
+    metadata = com_bridge.call(platform, "metadata", timeout=infobase_com_timeout(base, 15), **credentials)
+    if not isinstance(metadata, dict) or not all(isinstance(metadata.get(k), str) for k in ("Name", "Version")):
+        raise ValueError("COM не вернул сведения о конфигурации.")
+    return metadata
+
+
 def applied_configuration(base,platform,folder,step,*,timeout=None):
     meta = try_com(base, platform, folder, step, "metadata", timeout=60 if timeout is None else timeout)
     if meta is not None:
@@ -788,6 +804,31 @@ def backup_relative_path(path, job_id):
     return None
 
 
+# SQL staging and local publication must not spend the same free space twice.
+_backup_writer = threading.RLock()
+
+
+@contextmanager
+def backup_writer():
+    while not _backup_writer.acquire(timeout=.5):
+        job_control.check()
+    try:
+        job_control.check()
+        yield
+    finally:
+        _backup_writer.release()
+
+
+def backup_capacity(directory, needed=0):
+    usage = shutil.disk_usage(directory)
+    reserve = min(64 * 1024**3, usage.total // 10)
+    available = usage.free - reserve
+    if available <= 0 or available < needed:
+        raise ValueError(f"Недостаточно места в {directory}. Свободно {usage.free / 1024**3:.2f} ГиБ, "
+                         f"резерв {reserve / 1024**3:.2f} ГиБ, для записи нужно {needed / 1024**3:.2f} ГиБ.")
+    return available
+
+
 def deliver(path, destination, job_id, *, relative=None):
     relative = relative or Path(job_id + "-" + path.name)
     if destination.startswith("rclone:"):
@@ -804,7 +845,11 @@ def deliver(path, destination, job_id, *, relative=None):
         if outcome.returncode:
             raise ValueError(f"rclone завершился с кодом {outcome.returncode}.")
         return dest
-    target = Path(destination)
+    with backup_writer():
+        return deliver_local(path, Path(destination), relative)
+
+
+def deliver_local(path, target, relative):
     if not target.is_absolute() or not target.is_dir():
         raise ValueError("Каталог доставки недоступен.")
     final = target / relative
@@ -813,6 +858,7 @@ def deliver(path, destination, job_id, *, relative=None):
         if sha(path) == sha(final):
             return str(final)
         raise ValueError("Файл назначения уже существует с другой контрольной суммой.")
+    backup_capacity(final.parent, path.stat().st_size)
     with tempfile.NamedTemporaryFile(dir=final.parent, delete=False) as tmp:
         partial = Path(tmp.name)
     try:

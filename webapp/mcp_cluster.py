@@ -222,12 +222,12 @@ def cluster_call(desk, name, args):
         raise ValueError("RAS не подтвердил идентификатор рабочего процесса в выбранном кластере.")
     if name == PROCESSES:
         return dict(cluster_id=cluster_id, process=rows[0])
-    if rows[0].get("is-enable") != "no":
+    if rows[0].get("turned-on", rows[0].get("is-enable")) != "no":
         ras(platform, access, "process", "turn-off", *target)
     remaining = ras(platform, access, "process", "list", cluster)
     current = next((row for row in remaining if row.get("process", "").lower() == process_id), None)
     return dict(cluster_id=cluster_id, process_id=process_id, process=current,
-                disabled=current is None or current.get("is-enable") == "no")
+                disabled=current is None or current.get("turned-on", current.get("is-enable")) == "no")
 
 
 def agent_services():

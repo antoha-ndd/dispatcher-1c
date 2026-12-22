@@ -120,6 +120,53 @@ class AuditRegressions(unittest.TestCase):
             self.assertCountEqual([row[0] for row in db.execute("SELECT base_id FROM jobs WHERE action='backup'")],
                                   [self.base,other])
 
+    def test_configuration_review_and_separate_commit(self):
+        exe=self.root/"8.3.27.2074"/"bin"/"1cv8.exe"
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        self.desk.default=str(exe)
+        (self.root/"A").mkdir()
+        (self.root/"A"/"1Cv8.1CD").touch()
+        package=self.root/"demo.cf"
+        package.write_bytes(b"fixture")
+        ident=self.desk.post("/api/packages",dict(path=str(package)))["id"]
+        data=dict(base_id=self.base,action="load_cf",package_id=ident,override={"modified":"review"})
+        with self.assertRaises(ValueError):
+            self.desk.post("/api/jobs",data)
+        calls=[]
+        def designer(base,platform,options,folder,step,**kwargs):
+            calls.append(options)
+            if options[0]=="/CompareCfg":
+                Path(options[options.index("-ReportFile")+1]).write_text("difference")
+        def dump(base,platform,folder,tag):
+            path=folder/(tag+".dt")
+            path.write_bytes(b"fixture")
+            return path
+        def run(**args):
+            jid=self.desk.post("/api/jobs",args)["id"]
+            self.assertTrue(self.desk.tick())
+            return self.desk.detail(jid)
+        current=dict(Name="Demo",Vendor="Vendor",Version="1.0")
+        with (patch("engine.applied_configuration",return_value=current),
+              patch("engine.pending_changes",side_effect=[False, True, False, False]),
+              patch("engine.designer",side_effect=designer),patch("engine.make_dump",side_effect=dump)):
+            result=run(**data,confirm=True)
+            self.assertEqual(result["job"]["status"],"warning",result["log"])
+            self.assertEqual(self.desk.state()["bases"][0]["pending_config"],result["job"]["id"])
+            self.assertEqual([x[0] for x in calls],["/LoadCfg","/CompareCfg"])
+            self.assertNotIn("/UpdateDBCfg",calls[0])
+            report=run(action="compare_config",base_id=self.base)
+            self.assertEqual(report["job"]["status"],"success")
+            self.assertTrue(any(f["name"]=="configuration-differences.txt" for f in report["artifacts"]))
+            with self.assertRaises(ValueError):
+                self.desk.post("/api/jobs",dict(base_id=self.base,action="commit_config"))
+            applied=run(action="commit_config",base_id=self.base,confirm=True)
+            self.assertEqual(applied["job"]["status"],"success",applied["log"])
+            self.assertIsNone(self.desk.state()["bases"][0]["pending_config"])
+            empty=run(action="commit_config",base_id=self.base,confirm=True)
+            self.assertEqual(empty["job"]["status"],"warning")
+            self.assertEqual(sum("/UpdateDBCfg" in cmd for cmd in calls),1)
+
     def test_manual_update_fails_when_actual_version_remains_unchanged(self):
         exe=self.root/"8.3.27.2074"/"bin"/"1cv8.exe"
         exe.parent.mkdir(parents=True)

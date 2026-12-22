@@ -27,11 +27,11 @@
   padding: .48rem .6rem;
   font: inherit;
   color: var(--ink, #172e31);
-  border: 1px solid #bac6d6;
+  border: 1px solid var(--control);
   border-radius: 6px;
-  background: #fff;
+  background: var(--paper);
 }
-.update-settings .up-control:disabled {background: #f0f3f1}
+.update-settings .up-control:disabled {background: var(--canvas)}
 .update-settings textarea.up-control {resize: vertical}
 .up-searchbar { position: relative; }
 .up-searchbar input.up-control { padding-inline-end: 44px; }
@@ -40,10 +40,10 @@
   position: absolute; inset: 3px 3px 3px auto; width: 38px; border: 0; border-radius: 4px;
   background: transparent; color: var(--muted); font: inherit; font-size: 1.3rem; cursor: pointer;
 }
-.up-searchbar button:hover { background: #eef3fb; color: var(--accent); }
+.up-searchbar button:hover { background: var(--accent-soft); color: var(--accent); }
 .up-note:empty { display: none; }
 .up-sections { display: grid; gap: 6px; min-width: 0; }
-.up-section { min-width: 0; border: 1px solid var(--line); border-radius: 7px; background: white; }
+.up-section { min-width: 0; border-top: 1px solid var(--line); }
 .up-section > summary {
   display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 14px;
   cursor: pointer; list-style: none; font-weight: 600; border-radius: 6px;
@@ -54,8 +54,8 @@
   border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg);
 }
 .up-section[open] > summary::before { transform: rotate(45deg); }
-.up-section[open] > summary { background: #eef3fb; color: #233e72; border-radius: 6px 6px 0 0; }
-.up-section > summary:hover { background: #f0f4fa; }
+.up-section[open] > summary { background: var(--accent-soft); color: var(--ink); border-radius: 6px 6px 0 0; }
+.up-section > summary:hover { background: var(--canvas); }
 .up-count { margin-inline-start: auto; font-size: .82rem; font-variant-numeric: tabular-nums; color: var(--muted); }
 .up-rows { padding-inline: 14px; }
 .update-settings .up-field {
@@ -81,11 +81,11 @@
   min-height: 0;
   height: 1rem;
   margin: .14rem 0 0;
-  accent-color: var(--accent, #284fbd);
+  accent-color: var(--accent, var(--accent));
   flex: none;
 }
 .update-settings :is(.up-control, summary, input[type="checkbox"]):focus-visible {
-  outline: 3px solid #4273d8;
+  outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
 @container (max-width: 510px) {

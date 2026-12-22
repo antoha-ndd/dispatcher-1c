@@ -2,6 +2,7 @@ from contextlib import nullcontext
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -55,6 +56,7 @@ class NativeBackups(unittest.TestCase):
         def sqlcmd(args, env=None, **options):
             self.assertIn("BACKUP DATABASE [bracket]]test]", args[-1])
             self.assertIn("WITH COPY_ONLY,CHECKSUM", args[-1])
+            self.assertNotIn(",COMPRESSION",args[-1])
             self.assertIn("RESTORE VERIFYONLY", args[-1])
             self.assertIn("-E", args)
             self.assertIn("-C", args)
@@ -74,6 +76,35 @@ class NativeBackups(unittest.TestCase):
     def test_sql_rejects_non_unc_path(self):
         with self.assertRaisesRegex(ValueError,"UNC"):
             sql_share_directory(self.root)
+
+    def test_sql_same_share_publishes_verified_file_without_working_copy(self):
+        share=self.root/"backup"
+        share.mkdir()
+        rel=Path("base","date","archive.bak")
+        def sqlcmd(args,env=None,**kwargs):
+            batch=args[-1]
+            self.assertLess(batch.index("sys.database_files"),batch.index("BACKUP DATABASE"))
+            self.assertIn("RETURN",batch)
+            self.assertIn("WITH COPY_ONLY,CHECKSUM,COMPRESSION;",batch)
+            (share/"dispatcher-job.bak").write_bytes(b"verified")
+        with (patch("native_backups.utility",return_value="sqlcmd.exe"),
+              patch("native_backups.sql_share_directory",return_value=share),
+              patch("native_backups.run",side_effect=sqlcmd),
+              patch("job_control.copy_stream",side_effect=AssertionError("unexpected copy"))):
+            saved=database_backup(server_base("mssql",sql_compression=True),self.job,destination=share,relative=rel)
+        self.assertEqual(saved,share/rel)
+        self.assertEqual(saved.read_bytes(),b"verified")
+        self.assertFalse((share/"dispatcher-job.bak").exists())
+        self.assertFalse((self.job/"database.bak").exists())
+
+    def test_full_sql_share_stops_before_sqlcmd(self):
+        usage=shutil.disk_usage(self.root)._replace(total=1000,free=99)
+        with (patch("native_backups.sql_share_directory",return_value=self.root),
+              patch("engine.shutil.disk_usage",return_value=usage),
+              patch("native_backups.run") as run,
+              self.assertRaisesRegex(ValueError,"Недостаточно места")):
+            database_backup(server_base("mssql"),self.job)
+        run.assert_not_called()
 
     def test_backup_inherits_only_the_method_and_uses_local_connections(self):
         desk = Desk(self.root / "desk")
@@ -107,9 +138,10 @@ class NativeBackups(unittest.TestCase):
         desk.post("/api/settings",dict(backup_root=str(backup_root),delivery=str(backup_root)))
         added = desk.post("/api/jobs/batch",dict(action="backup",base_ids=[inherited,overridden]))["ids"]
         added.append(desk.post("/api/jobs",dict(base_id=overridden,action="sql_backup"))["id"])
-        def dump(base,folder):
+        def dump(base,folder,*,destination=None,relative=None):
             used.append((base["sql_host"],base["sql_database"]))
-            path=folder/("database.pgdump" if base["sql_kind"]=="postgres" else "database.bak")
+            path=folder/"database.pgdump" if base["sql_kind"]=="postgres" else destination/relative
+            path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(b"fixture")
             return path
         with (patch.object(desk,"read_job_configuration") as metadata,

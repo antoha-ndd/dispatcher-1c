@@ -320,15 +320,20 @@ foreach ($item in @($drive, $folder, $entry, $connector)) {
                 reply = json.loads(result.stdout)
                 self.assertEqual(reply.get("error") if error else reply.get("value"), "probe error" if error else True)
 
-    def test_failed_background_refresh_retains_designer_limit_and_avoids_login_loop(self):
+    def test_failed_background_refresh_never_starts_designer_and_preserves_last_version(self):
         desk = app.Desk(self.root / "profile")
         desk.default = self.platform
         ident = desk.post("/api/bases", self.base)["id"]
+        desk.remember_configuration(ident, self.metadata)
+        with desk.db() as db:
+            db.execute("UPDATE base_configurations SET checked_at=1")
         with (patch.object(com_bridge, "call", side_effect=com_bridge.Unavailable("timeout")) as com,
-              patch.object(engine, "configuration_difference", side_effect=ValueError("busy")) as native):
+              patch.object(engine, "designer", side_effect=AssertionError("unexpected Designer")) as native):
             self.assertTrue(desk.refresh_configuration())
-            self.assertEqual(native.call_args.kwargs["timeout"], 15)
             with desk.db() as db:
+                self.assertIn("timeout", db.execute("SELECT error FROM configuration_attempts").fetchone()[0])
+                self.assertEqual(tuple(db.execute("SELECT version,checked_at FROM base_configurations").fetchone()),
+                                 (self.metadata["Version"], 1))
                 self.assertIsNone(db.execute("SELECT 1 FROM designer_reservations").fetchone())
                 db.execute("UPDATE configuration_attempts SET attempted=? WHERE base_id=?", (time.time()-301, ident))
             self.assertFalse(desk.refresh_configuration())
@@ -336,6 +341,15 @@ foreach ($item in @($drive, $folder, $entry, $connector)) {
             with desk.db() as db:
                 db.execute("UPDATE configuration_attempts SET attempted=0 WHERE base_id=?", (ident,))
             self.assertTrue(desk.refresh_configuration())
+            native.assert_not_called()
+            with desk.db() as db:
+                db.execute("UPDATE configuration_attempts SET attempted=0")
+            com.side_effect = None
+            com.return_value = self.metadata
+            self.assertTrue(desk.refresh_configuration())
+            with desk.db() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM configuration_attempts").fetchone())
+            native.assert_not_called()
 
     def test_slow_refresh_reserves_one_base_without_blocking_another(self):
         desk = app.Desk(self.root / "profile")

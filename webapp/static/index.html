@@ -7,6 +7,9 @@
     <title>Диспетчер 1С</title>
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/update-settings.css" />
+    <link rel="stylesheet" href="/workspace.css" />
+    <link rel="stylesheet" href="/server.css" />
+    <link rel="stylesheet" href="/cluster.css" />
   </head>
   <body>
     <a class="skip" href="#main">К содержанию</a>
@@ -16,6 +19,7 @@
           ><span class="brandmark" aria-hidden="true">1С</span><span>Диспетчер</span></a
         >
         <nav id="nav" aria-label="Основная навигация"></nav>
+        <button id="collapse-sidebar" type="button" class="navlink" aria-controls="nav"></button>
         <div class="side-foot" id="app-version"></div>
       </aside>
       <div class="workarea">
@@ -36,6 +40,7 @@
           <span id="crumb">Базы</span>
           <time id="today" class="top-date"></time>
           <a id="queue-link" href="#jobs?status=active" hidden></a>
+          <button type="button" class="iconbtn" id="toggle-theme" aria-label="Тёмная тема"></button>
           <span class="connection" role="status"><span class="lamp" id="connection-light"></span><span id="connection-label">Подключение…</span></span>
         </header>
         <main id="main" tabindex="-1">
@@ -50,6 +55,10 @@
     <script src="/update-settings.js" defer></script>
     <script src="/mcp-tunnel.js" defer></script>
     <script src="/admin.js" defer></script>
+    <script src="/workspace.js" defer></script>
+    <script src="/commander.js" defer></script>
+    <script src="/server.js" defer></script>
+    <script src="/cluster.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

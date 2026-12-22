@@ -104,6 +104,104 @@ class MCPOS(unittest.TestCase):
         self.assertEqual(self.call("os_service",name="EventLog")["state"],4)
         self.call("os_service",name="EventLog",action="stop",confirm=True,denied=True)
 
+    def program_token(self, **profile):
+        self.profiles["profiles"]["runner"]=dict(allow_any_program=True,**profile)
+        self.save_profiles()
+        names=["os_capabilities","os_program_start","os_process_stdin","os_process_wait",
+               "os_process_status","os_process_output","os_process_stop"]
+        return self.access(self.desk.post("/api/mcp/tokens",dict(owner="Runner",os_profile="runner",tools=names)))
+
+    def test_program_grant_requires_profile_and_tool(self):
+        run="os_program_start"
+        self.assertFalse(self.call("os_capabilities")["allow_any_program"])
+        self.call(run,program="python",confirm=True,denied=True)
+        with self.assertRaises(ValueError):
+            self.desk.post("/api/mcp/tokens",dict(owner="Operator",os_profile="operator",tools=[run]))
+        with self.assertRaises(ValueError):
+            mcp_os.validate_policy(self.desk.root,{"allow_any_program":"true"})
+        runner=self.program_token()
+        limited=self.access(self.desk.post("/api/mcp/tokens",dict(
+            owner="No program",os_profile="runner",tools=["os_capabilities"])))
+        self.assertFalse(self.call("os_capabilities",limited)["allow_any_program"])
+        self.call(run,limited,program="python",confirm=True,denied=True)
+        self.call(run,dict(runner,via_tunnel=True),program="python",confirm=True,denied=True)
+        tools={t["name"]:t for t in self.rpc("tools/list",runner)["tools"]}
+        self.assertNotIn("os_process_start",tools)
+        self.assertEqual(tools[run]["annotations"],dict(readOnlyHint=False,destructiveHint=True,openWorldHint=True))
+        self.assertTrue(self.call("os_capabilities",runner)["allow_any_program"])
+        for invalid in ({},{"confirm":False},{"confirm":1},{"confirm":True,"timeout":0},
+                        {"confirm":True,"arguments":"-V"},{"confirm":True,"arguments":[None]},
+                        {"confirm":True,"arguments":["\0"]},{"confirm":True,"arguments":["x"*33000]},
+                        {"confirm":True,"cwd":"relative"},{"confirm":True,"sha256":"0"*64}):
+            with self.subTest(keys=list(invalid)):
+                self.call(run,runner,denied=True,program="python",**invalid)
+        self.assertFalse(self.desk.os_management.processes)
+        self.profiles["profiles"]["runner"]["allow_any_program"]=False
+        self.save_profiles()
+        self.call(run,runner,program="python",confirm=True,denied=True)
+
+    def test_program_workspace_arguments_input_and_owner(self):
+        runner=self.program_token(roots={"jobs":{"rights":["read"]}},tunnel=True)
+        runner["via_tunnel"]=True
+        folder=self.desk.root/"mcp-os"/"workspaces"/"jobs"/"папка с пробелами"
+        folder.mkdir(parents=True)
+        path=folder/"check file.py"
+        path.write_text(
+            "import json, os, sys\n"
+            "print(json.dumps([os.getcwd(), sys.argv[1:], sys.stdin.read()]))\n"
+            "print('message',file=sys.stderr)\n"
+            "sys.exit(7)\n",encoding="utf-8")
+        args=dict(root="jobs",cwd=folder.name,program=folder.name+"/"+path.name,
+                  arguments=['Привет мир','a"b',r'a&b|c','', 'private-value'],stdin=True,confirm=True)
+        self.call("os_program_start",runner,denied=True,**args,sha256="0"*64)
+        proc=self.call("os_program_start",runner,**args,sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        key=proc["id"]
+        other=self.access(self.desk.post("/api/mcp/tokens",dict(owner="Admin",super_access=True)))
+        self.call("os_process_status",other,id=key,denied=True)
+        self.call("os_process_stdin",runner,id=key,data=base64.b64encode(b"hello").decode(),close=True)
+        status=self.call("os_process_wait",runner,id=key,seconds=10)
+        self.assertEqual(status["exit_code"],7,status)
+        def output(stream):
+            return base64.b64decode(self.call("os_process_output",runner,id=key,stream=stream)["data"])
+        self.assertEqual(json.loads(output("stdout")),[str(folder),args["arguments"],"hello"])
+        self.assertEqual(output("stderr").strip(),b"message")
+        with self.desk.db() as db:
+            targets=[x[0] for x in db.execute("SELECT target FROM mcp_journal WHERE action='os_program_start'")]
+        self.assertIn(path.name,targets[-1])
+        self.assertNotIn("private-value",str(targets))
+
+    def test_program_super_token_and_cli(self):
+        admin=self.access(self.desk.post("/api/mcp/tokens",dict(owner="Admin",super_access=True)))
+        self.assertTrue(self.call("os_capabilities",admin)["allow_any_program"])
+        self.program_token()
+        cli=self.access(mcp_os.configure_token(self.desk.root,"runner","Runner"))
+        for who,program in ((admin,"whoami.exe"),(cli,mcp_os.system_executable("whoami.exe"))):
+            job=self.call("os_program_start",who,program=program,confirm=True)
+            status=self.call("os_process_wait",who,id=job["id"],seconds=8)
+            self.assertEqual(status["exit_code"],0,status)
+        for suffix in (".cmd",".bat"):
+            batch=self.desk.root/("test args"+suffix)
+            batch.write_bytes(b"@echo off\r\necho %1\r\n")
+            job=self.call("os_program_start",admin,program=str(batch),arguments=["a & b"],confirm=True)
+            status=self.call("os_process_wait",admin,id=job["id"],seconds=8)
+            self.assertEqual(status["exit_code"],0,status)
+            output=self.call("os_process_output",admin,id=job["id"],stream="stdout")
+            self.assertEqual(base64.b64decode(output["data"]).strip(),b'"a & b"')
+        job=self.call("os_program_start",admin,program="python",arguments=["-c","import time; time.sleep(20)"],
+                      timeout=1,confirm=True)
+        self.assertEqual(self.call("os_process_wait",admin,id=job["id"],seconds=10)["state"],"timeout")
+
+    def test_program_revocation_stops_running_process(self):
+        runner=self.program_token()
+        job=self.call("os_program_start",runner,program="python",arguments=["-c","import time; time.sleep(20)"],
+                      confirm=True)
+        process=self.desk.os_management.processes[job["id"]]
+        self.desk.post("/api/mcp/tokens/revoke",dict(id=runner["id"]))
+        self.desk.os_management.reap()
+        self.assertTrue(process.done.wait(8))
+        self.assertEqual(process.state,"cancelled")
+        self.call("os_program_start",runner,program="python",confirm=True,denied=True)
+
     def test_powershell_scripts_source_permissions_and_execution(self):
         self.profiles["profiles"]["operator"]["roots"]["exchange"]["run_scripts"]=True
         self.profiles["profiles"]["operator"]["roots"]["drafts"]={"rights":["read","write","replace","delete"]}

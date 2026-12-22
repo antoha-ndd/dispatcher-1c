@@ -151,3 +151,46 @@ class WorkCleanupTests(unittest.TestCase):
         self.assertEqual(len(files), 3)
         self.assertTrue(all(file.stat().st_size <= 128 for file in files))
         self.assertIn("line 099", path.read_text(encoding="utf-8"))
+
+    def test_platform_temp_is_private_and_sweeps_only_orphans(self):
+        with patch.object(work_cleanup, "_platform_root", None):
+            work_cleanup.configure_platform_temp(self.desk.root)
+            root = self.desk.root / "platform-temp"
+            stale = self.file(root / "com-abcde123" / "aborted.tmp")
+            os.utime(stale.parent, (self.old, self.old))
+            other = self.file(root / "unknown" / "user.dt")
+            with self.assertRaisesRegex(RuntimeError, "cancel"):
+                with work_cleanup.platform_temp("designer") as (active, env):
+                    self.assertEqual(env["TMP"], str(active))
+                    self.assertEqual(env["TEMP"], str(active))
+                    self.file(active / "v8.tmp")
+                    os.utime(active, (self.old, self.old))
+                    self.desk.cleanup_work_files(self.current)
+                    self.assertTrue(active.is_dir())
+                    self.assertFalse(stale.exists())
+                    raise RuntimeError("cancel")
+            self.assertFalse(active.exists())
+            self.assertTrue(other.is_file())
+
+    def test_platform_reserve_stops_before_creating_scratch(self):
+        with (patch.object(work_cleanup, "_platform_root", None),
+              patch("work_cleanup.shutil.disk_usage") as usage):
+            work_cleanup.configure_platform_temp(self.desk.root)
+            usage.return_value.free = 1024
+            with self.assertRaisesRegex(ValueError, "резерв"):
+                with work_cleanup.platform_temp("com"):
+                    self.fail("unexpected launch")
+            self.assertEqual(list((self.desk.root / "platform-temp").iterdir()), [])
+
+    def test_compare_reserves_cache_growth_without_removing_shared_cache(self):
+        cache = self.file(self.root / "1C" / "1cv8" / ("a"*36) / "Config" / "ConfigCacheStorage", text="D"*500)
+        with (patch.dict(os.environ, LOCALAPPDATA=str(self.root)),
+              patch("work_cleanup.shutil.disk_usage") as usage,
+              patch("engine.job_control.run") as process):
+            usage.return_value.free = work_cleanup.PLATFORM_RESERVE + 99
+            with self.assertRaisesRegex(ValueError, "Кэш 1С"):
+                engine.designer({}, "", ["/CompareCfg"], self.root, "compare")
+            process.assert_not_called()
+            usage.return_value.free += 1
+            work_cleanup.check_compare_space()
+        self.assertEqual(cache.read_bytes(), b"D"*500)

@@ -5,7 +5,7 @@ $script:failure = 'unavailable'
 $script:clusterStage = ''
 
 function Property($object, [string]$name) {
-    $value = $object.GetType().InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $object, @())
+    $value = [DispatcherConnector]::TypeOf($object).InvokeMember($name, [Reflection.BindingFlags]::GetProperty, $null, $object, @())
     [DispatcherConnector]::Track($value)
     ,$value
 }
@@ -17,14 +17,14 @@ function Method($object, [string]$name, [object[]]$arguments = @()) {
             $arguments[$i] = $arguments[$i].PSObject.BaseObject
         }
     }
-    $value = $object.GetType().InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $object, $arguments)
+    $value = [DispatcherConnector]::TypeOf($object).InvokeMember($name, [Reflection.BindingFlags]::InvokeMethod, $null, $object, $arguments)
     [DispatcherConnector]::Track($value)
     ,$value
 }
 
 function Set-Property($object, [string]$name, $value) {
     if ($null -ne $value) { $value = $value.PSObject.BaseObject }
-    [void]$object.GetType().InvokeMember($name, [Reflection.BindingFlags]::SetProperty, $null, $object, (,$value))
+    [void][DispatcherConnector]::TypeOf($object).InvokeMember($name, [Reflection.BindingFlags]::SetProperty, $null, $object, (,$value))
 }
 
 function Start-Modification {
@@ -91,15 +91,20 @@ function Metadata-Names($collection) {
     }
 }
 
-function Describe-Infobase($connection) {
-    $metadata = Property $connection 'Metadata'
-    $groups = [ordered]@{
+function Data-Groups {
+    [ordered]@{
         'Справочник' = 'Catalogs'; 'Документ' = 'Documents'; 'РегистрСведений' = 'InformationRegisters'
         'РегистрНакопления' = 'AccumulationRegisters'; 'РегистрБухгалтерии' = 'AccountingRegisters'
         'РегистрРасчета' = 'CalculationRegisters'; 'ПланСчетов' = 'ChartsOfAccounts'
         'ПланВидовХарактеристик' = 'ChartsOfCharacteristicTypes'; 'ПланВидовРасчета' = 'ChartsOfCalculationTypes'
         'ПланОбмена' = 'ExchangePlans'; 'БизнесПроцесс' = 'BusinessProcesses'; 'Задача' = 'Tasks'
+        'Последовательность' = 'Sequences'; 'Константа' = 'Constants'; 'Перечисление' = 'Enums'
     }
+}
+
+function Describe-Infobase($connection) {
+    $metadata = Property $connection 'Metadata'
+    $groups = Data-Groups
     $result = @{
         name = [string](Property $metadata 'Name'); version = [string](Property $metadata 'Version')
         vendor = [string](Property $metadata 'Vendor')
@@ -117,9 +122,22 @@ function Describe-Infobase($connection) {
         if (!$object) { throw 'Объект метаданных не найден.' }
         $result.source = $request.source
         $result.fields = @{}
-        foreach ($member in @('StandardAttributes', 'Attributes', 'Dimensions', 'Resources', 'TabularSections')) {
+        foreach ($member in @('StandardAttributes', 'Attributes', 'Dimensions', 'Resources', 'TabularSections',
+                              'EnumValues', 'AddressingAttributes', 'AccountingFlags', 'Recalculations')) {
             try { $result.fields[$member] = @(Metadata-Names (Property $object $member)) }
             catch { if (Missing-DispatchMember $_) { continue }; throw }
+        }
+        if ($result.fields.TabularSections) {
+            $result.tables = @{}
+            $sections = Property $object 'TabularSections'
+            foreach ($section in $result.fields.TabularSections) {
+                $table = Method $sections 'Find' @($section)
+                $result.tables[$section] = @(Metadata-Names (Property $table 'Attributes'))
+            }
+        }
+        if ($category -eq 'РегистрСведений') {
+            $result.independent = Test-MetadataOption $connection $object 'WriteMode' 'RegisterWriteMode' 'Independent'
+            $result.periodic = !(Test-MetadataOption $connection $object 'InformationRegisterPeriodicity' 'InformationRegisterPeriodicity' 'Nonperiodical')
         }
         # A query with a false predicate includes the table's built-in fields without reading rows.
         try {
@@ -164,7 +182,7 @@ function Read-Query($connection) {
     $query = Method $connection 'NewObject' @('Query')
     Set-Property $query 'Text' ([string]$request.query)
     foreach ($item in $request.parameters) {
-        [void](Method $query 'SetParameter' @([string]$item.name, $item.value))
+        [void](Method $query 'SetParameter' @([string]$item.name, (Data-Value $connection $item.value)))
     }
     $result = Method $query 'Execute'
     $columns = Property $result 'Columns'
@@ -233,6 +251,247 @@ function Has-Value($value) {
 
 function Optional-Property($object, [string]$name) {
     try { Property $object $name } catch { if (!(Missing-DispatchMember $_)) { throw } }
+}
+
+function Test-MetadataOption($connection, $metadata, $field, $group, $option) {
+    $properties = Property (Property $connection 'Metadata') 'ObjectProperties'
+    (Property $metadata $field) -eq (Property (Property $properties $group) $option)
+}
+
+function Data-Target($connection, [string]$source) {
+    $kind, $name = $source -split '\.', 2
+    $group = (Data-Groups)[$kind]
+    if (!$group) { throw 'Неизвестный вид объекта 1С.' }
+    $metadata = Method (Property (Property $connection 'Metadata') $group) 'Find' @($name)
+    if (!(Has-Value $metadata)) { throw "Объект метаданных $source не найден." }
+    $manager = Property (Property $connection $group) (Property $metadata 'Name')
+    return @{ kind=$kind; metadata=$metadata; manager=$manager }
+}
+
+function Data-Ref($connection, $manager, $id) {
+    $uuid = Method $connection 'NewObject' @('UUID', [string]$id)
+    Method $manager 'GetRef' @($uuid)
+}
+
+function Data-Value($connection, $value) {
+    if ($value -is [string] -or $value -is [ValueType]) { return $value }
+    if ($value.ref) {
+        $target = Data-Target $connection $value.ref
+        return (Data-Ref $connection $target.manager $value.id)
+    }
+    if ($value.enum) {
+        $target = Data-Target $connection $value.enum
+        $member = Method (Property $target.metadata 'EnumValues') 'Find' @($value.member)
+        if (!(Has-Value $member)) { throw 'Значение перечисления не найдено.' }
+        return (Property $target.manager (Property $member 'Name'))
+    }
+    if ($value.system) {
+        $group, $member = $value.system -split '\.', 2
+        return (Property (Property $connection $group) $member)
+    }
+    if ($value.date) {
+        return [datetime]::ParseExact($value.date, 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($value.uuid) { return (Method $connection 'NewObject' @('UUID', $value.uuid)) }
+    if ($value.types) { return (Method $connection 'NewObject' @('TypeDescription', $value.types)) }
+    throw 'Неизвестное значение 1С.'
+}
+
+# Include only writable data fields. Never expose arbitrary properties of the COM object.
+function Data-Fields($metadata, $kind) {
+    $names = @{}
+    $members = @('Attributes')
+    if ($kind -eq 'Задача') { $members += 'AddressingAttributes' }
+    if ($kind -eq 'ПланСчетов') { $members += 'AccountingFlags' }
+    if ($kind -like 'Регистр*' -or $kind -in @('Последовательность','Перерасчет')) {
+        $members += @('Dimensions','Resources')
+    }
+    foreach ($member in $members) {
+        $collection = Optional-Property $metadata $member
+        if (!(Has-Value $collection)) { continue }
+        foreach ($name in (Metadata-Names $collection)) {
+            $names[$name] = $name
+            if ($kind -eq 'РегистрБухгалтерии' -and $member -in @('Dimensions','Resources')) {
+                $names[$name+'Дт'] = $names[$name+'Dr'] = $name+'Dr'
+                $names[$name+'Кт'] = $names[$name+'Cr'] = $name+'Cr'
+            }
+        }
+    }
+    $standard = switch ($kind) {
+        'Справочник' { 'Код Code','Наименование Description','Родитель Parent','Владелец Owner' }
+        'Документ' { 'Дата Date','Номер Number' }
+        'ПланВидовХарактеристик' { 'Код Code','Наименование Description','Родитель Parent','ТипЗначения ValueType' }
+        'ПланСчетов' { 'Код Code','Наименование Description','Родитель Parent','Порядок Order','Вид Type','Забалансовый OffBalance' }
+        'ПланВидовРасчета' { 'Код Code','Наименование Description','ПериодДействияБазовый ActionPeriodIsBasic' }
+        'ПланОбмена' { 'Код Code','Наименование Description' }
+        'БизнесПроцесс' { 'Дата Date','Номер Number','ВедущаяЗадача HeadTask' }
+        'Задача' { 'Дата Date','Номер Number','Наименование Description','БизнесПроцесс BusinessProcess' }
+        'РегистрСведений' { 'Период Period','Активность Active' }
+        'РегистрНакопления' { 'Период Period','Активность Active','ВидДвижения RecordType' }
+        'РегистрБухгалтерии' {
+            'Период Period','Активность Active','ВидДвижения RecordType','Счет Account',
+            'СчетДт AccountDr','СчетКт AccountCr','УточнениеПериода PeriodAdjustment'
+        }
+        'РегистрРасчета' {
+            'Активность Active','ВидРасчета CalculationType','Сторно ReversingEntry','ПериодРегистрации RegistrationPeriod',
+            'ПериодДействияНачало BegOfActionPeriod','ПериодДействияКонец EndOfActionPeriod',
+            'БазовыйПериодНачало BegOfBasePeriod','БазовыйПериодКонец EndOfBasePeriod'
+        }
+        'Последовательность' { 'Период Period' }
+        'Перерасчет' { 'ВидРасчета CalculationType' }
+    }
+    foreach ($pair in $standard) {
+        $ru, $en = $pair.Split(' ')
+        $names[$ru] = $names[$en] = $en
+    }
+    return $names
+}
+
+function Set-DataFields($connection, $item, $names, $fields) {
+    $written = @{}
+    foreach ($field in $fields) {
+        $name = $names[$field.name]
+        if (!$name) { throw "Недоступный реквизит 1С: $($field.name)." }
+        if ($written.ContainsKey($name)) { throw "Повтор реквизита 1С: $name." }
+        Set-Property $item $name (Data-Value $connection $field.value)
+        $written[$name] = $true
+    }
+    return $written
+}
+
+function Write-DataObject($connection, $target) {
+    $methods = @{
+        'Справочник'='CreateItem'; 'Документ'='CreateDocument'; 'ПланСчетов'='CreateAccount'
+        'ПланВидовХарактеристик'='CreateItem'; 'ПланВидовРасчета'='CreateCalculationType'
+        'ПланОбмена'='CreateNode'; 'БизнесПроцесс'='CreateBusinessProcess'; 'Задача'='CreateTask'
+    }
+    $ref = Data-Ref $connection $target.manager $request.item_id
+    $item = Method $ref 'GetObject'
+    if ($request.create) {
+        if (Has-Value $item) { throw 'Объект с этим UUID уже существует.' }
+        $method = if ($request.folder) { 'CreateFolder' } else { $methods[$target.kind] }
+        $item = Method $target.manager $method
+        [void](Method $item 'SetNewObjectRef' @($ref))
+    } elseif (!(Has-Value $item)) { throw 'Объект с этим UUID не найден.' }
+    if ($target.kind -eq 'Документ' -and (Property $item 'Posted')) {
+        throw 'Документ проведён. Перед изменением отмените проведение.'
+    }
+    $names = Data-Fields $target.metadata $target.kind
+    [void](Set-DataFields $connection $item $names $request.fields)
+    foreach ($section in $request.tables) {
+        $metadata = Method (Property $target.metadata 'TabularSections') 'Find' @($section.name)
+        if (!(Has-Value $metadata)) { throw "Табличная часть $($section.name) не найдена." }
+        $table = Property $item (Property $metadata 'Name')
+        $columns = Data-Fields $metadata 'ТабличнаяЧасть'
+        [void](Method $table 'Clear')
+        foreach ($row in $section.rows) {
+            [void](Set-DataFields $connection (Method $table 'Add') $columns $row.fields)
+        }
+    }
+    Start-Modification
+    [void](Method $item 'Write')
+    $result = @{ ok=$true; source=$request.source; item_id=$request.item_id; created=$request.create }
+    if ($target.kind -eq 'Документ') { $result.posted = [bool](Property $item 'Posted') }
+    return $result
+}
+
+function Set-DocumentPosting($connection, $target) {
+    if ($target.kind -ne 'Документ') { throw 'Ожидается документ.' }
+    $ref = Data-Ref $connection $target.manager $request.item_id
+    $item = Method $ref 'GetObject'
+    if (!(Has-Value $item)) { throw 'Документ с этим UUID не найден.' }
+    $post = $request.operation -eq 'mcp_post_document'
+    if ($post -and (Property $item 'DeletionMark')) { throw 'Документ помечен на удаление.' }
+    $result = @{ ok=$true; source=$request.source; item_id=$request.item_id; posted=$post; changed=$false }
+    if ([bool](Property $item 'Posted') -eq $post) { return $result }
+
+    $modes = Property $connection 'РежимЗаписиДокумента'
+    if ($post) {
+        $posting = Property $connection 'РежимПроведенияДокумента'
+        $mode = switch ($request.posting_mode) {
+            'non_operational' { Property $posting 'Неоперативный' }
+            'operational'     { Property $posting 'Оперативный' }
+            default { throw 'Неизвестный режим проведения.' }
+        }
+        $writeArgs = @((Property $modes 'Проведение'), $mode)
+    } else {
+        $writeArgs = @((Property $modes 'ОтменаПроведения'))
+    }
+    Start-Modification
+    [void](Method $item 'Write' $writeArgs)
+    $stored = Method $ref 'GetObject'
+    if (!(Has-Value $stored) -or [bool](Property $stored 'Posted') -ne $post) {
+        throw 'Не удалось подтвердить состояние проведения документа.'
+    }
+    $result.changed = $true
+    return $result
+}
+
+function Write-DataRecords($connection, $target) {
+    $metadata = $target.metadata
+    $manager = $target.manager
+    $kind = $target.kind
+    $filterName = 'Recorder'
+    if ($request.recalculation) {
+        $metadata = Method (Property $metadata 'Recalculations') 'Find' @($request.recalculation)
+        if (!(Has-Value $metadata)) { throw 'Перерасчёт не найден.' }
+        $manager = Property (Property $manager 'Recalculations') (Property $metadata 'Name')
+        $filterName = 'RecalculationObject'
+        $kind = 'Перерасчет'
+    }
+    $independent = $kind -eq 'РегистрСведений' -and
+        (Test-MetadataOption $connection $metadata 'WriteMode' 'RegisterWriteMode' 'Independent')
+    if ($independent -eq [bool]$request.recorder) { throw 'Проверьте режим записи регистра и регистратор.' }
+    $names = Data-Fields $metadata $kind
+    if ($request.mode -eq 'upsert') {
+        if (!$independent) { throw 'Нужен независимый регистр сведений.' }
+        $record = Method $manager 'CreateRecordManager'
+        $written = Set-DataFields $connection $record $names $request.rows[0].fields
+        $keys = @(Metadata-Names (Property $metadata 'Dimensions'))
+        if (!(Test-MetadataOption $connection $metadata 'InformationRegisterPeriodicity' 'InformationRegisterPeriodicity' 'Nonperiodical')) {
+            $keys += 'Period'
+        }
+        foreach ($key in $keys) {
+            if (!$written.ContainsKey($key)) { throw "Пропущено поле ключа: $key." }
+        }
+        Start-Modification
+        [void](Method $record 'Write' @($true))
+    } else {
+        $records = Method $manager 'CreateRecordSet'
+        $replace = $request.mode -eq 'replace'
+        if ($request.recorder) {
+            $ref = Data-Value $connection $request.recorder
+            if (!(Has-Value (Method $ref 'GetObject'))) { throw 'Документ-регистратор не найден.' }
+            $filter = Property (Property $records 'Filter') $filterName
+            [void](Method $filter 'Set' @($ref))
+        } elseif ($replace) { throw 'Замена записей без отбора запрещена.' }
+        foreach ($row in $request.rows) {
+            $record = Method $records 'Add'
+            if ($request.recorder) { Set-Property $record $filterName $ref }
+            [void](Set-DataFields $connection $record $names $row.fields)
+        }
+        Start-Modification
+        [void](Method $records 'Write' @($replace))
+    }
+    return @{ ok=$true; source=$request.source; mode=$request.mode; count=$request.rows.Count }
+}
+
+function Write-Data($connection) {
+    $script:failure = 'error'
+    $target = Data-Target $connection $request.source
+    switch ($request.operation) {
+        { $_ -in @('mcp_write_infobase_object','mcp_create_document','mcp_update_document','mcp_write_tabular_section') } {
+            return (Write-DataObject $connection $target)
+        }
+        { $_ -in @('mcp_post_document','mcp_unpost_document') } { return (Set-DocumentPosting $connection $target) }
+        'mcp_write_register_records' { return (Write-DataRecords $connection $target) }
+        'mcp_set_infobase_constant' {
+            $value = Data-Value $connection $request.value
+            Start-Modification
+            [void](Method $target.manager 'Set' @($value))
+            return @{ ok=$true; source=$request.source }
+        }
+    }
 }
 
 function Schedule-Fields {
@@ -565,6 +824,10 @@ function Run-Infobase($connector) {
         'mcp_describe' { $script:failure = 'error'; return (Describe-Infobase $connection) }
         'mcp_query' { $script:failure = 'error'; return (Read-Query $connection) }
         'mcp_write_catalog' { return (Write-CatalogItem $connection) }
+        { $_ -in @('mcp_write_infobase_object','mcp_write_register_records','mcp_set_infobase_constant',
+                   'mcp_create_document','mcp_update_document','mcp_write_tabular_section','mcp_post_document','mcp_unpost_document') } {
+            return (Write-Data $connection)
+        }
         'list_infobase_scheduled_jobs' { $script:failure = 'error'; return (List-ScheduledJobs $connection) }
         'list_infobase_background_jobs' { $script:failure = 'error'; return (List-BackgroundJobs $connection) }
         'read_infobase_event_log' { $script:failure = 'error'; return (Read-EventLog $connection) }
@@ -787,6 +1050,9 @@ public static class DispatcherConnector {
     private static readonly HashSet<object> seen = new HashSet<object>();
     private static IntPtr activationContext;
     private static UIntPtr activationCookie;
+
+    // PowerShell's dynamic GetType() scans IDispatch and fails on overloaded Write methods.
+    public static Type TypeOf(object value) { return value.GetType(); }
 
     public static void Track(object value) {
         if (value == null) return;

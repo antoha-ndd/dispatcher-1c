@@ -5,13 +5,16 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
-import tempfile
 import job_control
+import work_cleanup
 
 
 WORKER = Path(__file__).with_name("com_worker.ps1")
 MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "application_procedure", "bsp_update", "cluster_lock",
              "cluster_restore", "cluster_terminate", "mcp_write_catalog",
+             "mcp_write_infobase_object", "mcp_write_register_records", "mcp_set_infobase_constant",
+             "mcp_create_document", "mcp_update_document", "mcp_post_document", "mcp_unpost_document",
+             "mcp_write_tabular_section",
              "update_infobase_scheduled_job", "run_infobase_scheduled_job"}
 
 
@@ -57,15 +60,15 @@ def call(platform, operation, *, timeout=60, on_start=None, **fields):
     except (OSError, KeyError, struct.error) as exc:
         raise Unavailable("COM-библиотека выбранной платформы недоступна.") from exc
     try:
-        with tempfile.TemporaryDirectory(prefix="dispatcher-com-", ignore_cleanup_errors=True) as directory:
-            manifest = Path(directory) / "connector.manifest"
+        with work_cleanup.platform_temp("com") as (directory, env):
+            manifest = directory / "connector.manifest"
             # Windows resolves the manifest's type library relative to the manifest.
             shutil.copyfile(dll, manifest.with_name(dll.name))
             payload = json.dumps(
                 dict(fields, dll=str(dll), manifest=str(manifest), operation=operation), ensure_ascii=True
             ).encode("ascii")
             proc = job_control.run([str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
-                                  input=payload, capture_output=True, timeout=timeout,
+                                  input=payload, capture_output=True, timeout=timeout, env=env,
                                   creationflags=subprocess.CREATE_NO_WINDOW, on_start=on_start)
     except subprocess.TimeoutExpired as exc:
         _failed(operation, exc.stdout or b"", "Истекло время ожидания COM.")

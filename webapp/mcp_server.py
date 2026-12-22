@@ -3,7 +3,6 @@ import base64
 from contextlib import closing, nullcontext
 from urllib.parse import parse_qs,urlsplit
 import json
-import math
 import re
 import sqlite3
 import subprocess
@@ -15,6 +14,7 @@ import com_bridge
 import engine
 import mcp_access
 import mcp_cluster
+import mcp_data
 import mcp_designer
 import mcp_dispatcher
 import mcp_files
@@ -65,7 +65,7 @@ TOOLS = {
              dict(base_id=BASE_ID, query=dict(type="string", maxLength=16000),
                   parameters=dict(type="object", maxProperties=50,
                                   description="Значения параметров &Имя. Ключи задаются без &.",
-                                  additionalProperties=dict(type=["string", "boolean", "number"])),
+                                  additionalProperties=mcp_data.VALUE),
                   limit=dict(type="integer", minimum=1, maximum=500, default=100)),
              ("base_id", "query")),
         tool("write_catalog_item", "Записать простые реквизиты элемента справочника 1С. "
@@ -81,6 +81,10 @@ TOOLS = {
 
 
 TOOLS["write_catalog_item"]["annotations"].update(readOnlyHint=False, destructiveHint=True)
+for name, (description, properties, required) in mcp_data.SPECS.items():
+    TOOLS[name] = tool(name, description, dict(base_id=BASE_ID, **properties, confirm=mcp_dispatcher.CONFIRM),
+                       ("base_id", *required, "confirm"))
+    TOOLS[name]["annotations"].update(readOnlyHint=False, destructiveHint=True)
 for name, (description, properties, required) in mcp_jobs.SPECS.items():
     properties = dict(base_id=BASE_ID, **properties)
     if name in mcp_jobs.WRITES:
@@ -118,6 +122,7 @@ BASIC_RIGHTS = {
     "describe_infobase": mcp_access.CONFIG_READ,
     "query_infobase": mcp_access.DATA_READ,
     "write_catalog_item": mcp_access.DATA_WRITE,
+    **dict.fromkeys(mcp_data.SPECS, mcp_access.DATA_WRITE),
     **mcp_jobs.RIGHTS,
 }
 
@@ -166,8 +171,8 @@ def _catalog(*, include_super_only):
 
 
 def explicit_tool(name):
-    return (name in mcp_dispatcher.TOOLS or name in mcp_scripts.SPECS or name in mcp_jobs.SPECS
-            or name in mcp_techlog.SPECS or name in mcp_cluster.SPECS)
+    return (name in mcp_data.SPECS or name in mcp_dispatcher.TOOLS or name in mcp_scripts.SPECS or name in mcp_jobs.SPECS
+            or name in mcp_techlog.SPECS or name in mcp_cluster.SPECS or name == mcp_os.PROGRAM_START)
 
 
 def available_tool(access, name, policy):
@@ -279,21 +284,7 @@ def read_query(text):
 
 
 def query_parameters(values):
-    if not isinstance(values, dict) or len(values) > 50:
-        raise ValueError("Передайте до 50 именованных параметров.")
-    result = []
-    seen = set()
-    for name, value in values.items():
-        if not re.fullmatch(IDENTIFIER, name) or len(name) > 128 or name.casefold() in seen:
-            raise ValueError("Недопустимое или повторяющееся имя параметра запроса.")
-        if (type(value) not in (str, bool, int, float)
-                or isinstance(value, str) and len(value) > 16000
-                or type(value) is int and not -(2**53 - 1) <= value <= 2**53 - 1
-                or type(value) is float and not math.isfinite(value)):
-            raise ValueError("Параметры запроса принимают строки, логические значения и конечные числа.")
-        seen.add(name.casefold())
-        result.append(dict(name=name, value=value))
-    return result
+    return [] if values == {} else mcp_data.fields(values, limit=50)
 
 
 def catalog_options(arguments):
@@ -304,9 +295,9 @@ def catalog_options(arguments):
             or not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", item_id)
             or not uuid.UUID(item_id).int or type(create) is not bool or arguments["confirm"] is not True):
         raise ValueError("Укажите имя справочника, UUID элемента и подтвердите запись.")
-    fields = query_parameters(arguments["fields"])
-    if not fields:
-        raise ValueError("Укажите реквизиты для записи.")
+    fields = mcp_data.fields(arguments["fields"], limit=50)
+    if any(isinstance(field["value"], dict) for field in fields):
+        raise ValueError("Для сложных значений используйте write_infobase_object.")
     return dict(catalog=catalog, item_id=item_id, create=create, fields=fields)
 
 
@@ -344,6 +335,8 @@ def call_tool(desk, access, name, arguments):
         operation = "mcp_query"
         options = dict(query=read_query(arguments["query"]), limit=limit,
                        parameters=query_parameters(arguments.get("parameters", {})))
+    elif name in mcp_data.SPECS:
+        operation, options = "mcp_" + name, mcp_data.options(name, arguments)
     elif name == "write_catalog_item":
         operation, options = "mcp_write_catalog", catalog_options(arguments)
     else:
@@ -364,14 +357,23 @@ def call_tool(desk, access, name, arguments):
     if not COM_SLOTS.acquire(blocking=False):
         raise ValueError("Оба соединения 1С заняты. Повторите вызов после завершения запросов.")
     try:
-        lease = (desk.designer.local_operation(base_id, access) if name == "write_catalog_item"
+        lease = (desk.designer.local_operation(base_id, access) if BASIC_RIGHTS[name] == mcp_access.DATA_WRITE
                  else nullcontext(dict(row)))
         with lease as base:
             credentials = engine.com_credentials(base)
             if credentials is None:
                 raise ValueError("Файл информационной базы 1С не найден.")
-            return com_bridge.call(base["platform"] or desk.default, operation,
-                                   timeout=engine.infobase_com_timeout(base, 45), **credentials, **options)
+            try:
+                return com_bridge.call(base["platform"] or desk.default, operation,
+                                       timeout=engine.infobase_com_timeout(base, 45), **credentials, **options)
+            except com_bridge.OutcomeUnknown as exc:
+                if name not in mcp_data.SPECS:
+                    raise
+                target = options["source"]
+                if "item_id" in options:
+                    target += " " + options["item_id"]
+                raise com_bridge.OutcomeUnknown(
+                    f"Запись не подтверждена. Перед повтором проверьте {target}. {exc}") from exc
     finally:
         COM_SLOTS.release()
 
@@ -471,6 +473,10 @@ def invoke_tool(desk, access, params, version, modern):
         base_id = ""
     dispatcher_tool = isinstance(name, str) and name in mcp_dispatcher.TOOLS
     target = mcp_os.audit_target(args) if os_tool else extension_target(name,args)
+    if known and name in mcp_data.SPECS and isinstance(args, dict):
+        source = args.get("source")
+        if isinstance(source, str) and re.fullmatch(rf"{IDENTIFIER}\.{IDENTIFIER}", source):
+            target = source[:250]
     if dispatcher_tool and isinstance(args, dict):
         identifier = args.get("job_id", args.get("id", ""))
         if isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{32}", identifier):
@@ -605,8 +611,8 @@ def dispatch(desk, headers, request, access):
                         entry["annotations"].update(
                             readOnlyHint=name in mcp_os.READ_ONLY,
                             destructiveHint=name in mcp_scripts.DESTRUCTIVE
-                            or name in ("os_file_delete","os_upload_commit","os_service","os_process_stop"),
-                            openWorldHint=name=="os_script_run")
+                            or name in ("os_file_delete","os_upload_commit","os_service","os_process_stop",mcp_os.PROGRAM_START),
+                            openWorldHint=name in ("os_script_run",mcp_os.PROGRAM_START))
                         available.append(entry)
         result = dict(tools=available)
     elif method == "tools/call":

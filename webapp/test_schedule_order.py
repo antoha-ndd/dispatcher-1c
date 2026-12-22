@@ -34,6 +34,28 @@ class ScheduleOrderTests(unittest.TestCase):
     def statuses(self, ids):
         return [self.desk.detail(i)["job"]["status"] for i in ids]
 
+    def test_journal_groups_runs_and_previews_only_the_selected_base(self):
+        ids = self.schedule(["backup", "repair_db"])
+        self.assertEqual(self.desk.cancellation_preview(ids[0])["actions"], ["backup", "repair_db"])
+        self.assertEqual(self.desk.cancellation_preview(ids[1])["actions"], ["repair_db"])
+        self.assertEqual(self.statuses(ids), ["queued"] * 4)
+        state = self.desk.state()
+        self.assertEqual({j["id"] for j in state["group_schedules"][0]["last_jobs"]}, set(ids))
+        self.assertEqual(len({j["run_id"] for j in state["jobs"]}), 1)
+        self.assertTrue(all(j["run_id"] and not j["started"] for j in state["jobs"]))
+        job, _ = self.desk.claim_job()
+        with self.assertRaises(ValueError):
+            self.desk.cancellation_preview(job["id"])
+        self.desk.finish_job(job, "error", "Ошибка доступа к каталогу")
+        day = state["jobs"][-1]["created"][:10]
+        result = self.desk.history(action="backup", search="ОШИБКА ДОСТУПА", since=day, until=day, status="failed")
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["jobs"][0]["id"], job["id"])
+        self.assertTrue(result["jobs"][0]["started"])
+        self.assertEqual(self.desk.history(until="2000-01-01")["total"], 0)
+        with self.assertRaises(ValueError):
+            self.desk.history(since="2026-03-01", until="2026-02-01")
+
     def release_retry(self):
         with self.desk.db() as db:
             changed = db.execute("""UPDATE jobs SET args=json_set(args,'$.retry_at','2000-01-01T00:00:00')

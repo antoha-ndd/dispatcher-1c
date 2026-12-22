@@ -170,15 +170,99 @@ def extract(archive,folder):
                 shutil.copyfileobj(source,output)
 
 
-def launch_installer(root,identifier,app,port):
+SERVICE = "Dispatcher1C"
+
+
+def service_command(action):
+    sc = Path(os.environ["SystemRoot"]) / "System32" / "sc.exe"
+    result = subprocess.run([sc, action, SERVICE], capture_output=True, timeout=15,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise OSError(f"Ошибка службы {SERVICE} ({action}, код {result.returncode}).")
+    return result.stdout
+
+
+def service_state():
+    # The number precedes the invariant SCM state name even on localized Windows.
+    match = re.search(rb"(?m)^[^\r\n:]*:\s*([1-7])\s+[A-Z_]+\s*$", service_command("queryex"))
+    if not match:
+        raise OSError("Не удалось определить состояние службы Диспетчера.")
+    return int(match[1])
+
+
+def wait_service_stopped():
+    deadline = time.monotonic() + 60
+    while service_state() != 1:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Служба не остановилась за минуту.")
+        time.sleep(.5)
+
+
+def verify_service(app):
+    import ctypes
+    from ctypes import wintypes
+    scm = ctypes.WinDLL("advapi32", use_last_error=True)
+    scm.OpenSCManagerW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+    scm.OpenSCManagerW.restype = wintypes.HANDLE
+    scm.OpenServiceW.argtypes = (wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD)
+    scm.OpenServiceW.restype = wintypes.HANDLE
+    scm.CloseServiceHandle.argtypes = (wintypes.HANDLE,)
+    manager = scm.OpenSCManagerW(None, None, 1)
+    handle = None
+    try:
+        # SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP
+        handle = manager and scm.OpenServiceW(manager, SERVICE, 0x34)
+        if not handle:
+            raise ValueError("Учётной записи службы нужны права на перезапуск Диспетчера.")
+        info = (wintypes.DWORD * 9)()
+        needed = wintypes.DWORD()
+        if not scm.QueryServiceStatusEx(wintypes.HANDLE(handle), 0, ctypes.byref(info),
+                                        ctypes.sizeof(info), ctypes.byref(needed)) or (
+                info[1] != 4 or info[7] != os.getppid()):
+            raise ValueError("Не удалось подтвердить процесс службы Dispatcher1C.")
+    finally:
+        if handle:
+            scm.CloseServiceHandle(handle)
+        if manager:
+            scm.CloseServiceHandle(manager)
+    with tempfile.NamedTemporaryFile(dir=app, prefix=".dispatcher-check-"):
+        pass
+
+
+def service_startup(app, root):
+    # The SCM launcher supplies fixed arguments. Only a live installer may hold
+    # startup behind its gate. A stale pointer takes the usual recovery path.
+    try:
+        stage = Path((app/UPDATE_POINTER).read_text(encoding="utf-8"))
+        if stage.parent != root.resolve()/"application-updates" or not re.fullmatch("[0-9a-f]{32}", stage.name):
+            return None
+        state = json.loads((stage/UPDATE_JOURNAL).read_text(encoding="utf-8"))
+        pid = int(state["service_installer"])
+        gate = stage/"start-work"
+        if state["phase"] == "verifying" and gate.is_file():
+            try:
+                wait_exit(pid, 0)
+            except TimeoutError:
+                return gate, pid
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def launch_installer(root,identifier,app,port,service=False):
     stage,info=metadata(root,identifier)
     runtime=stage/"files"/"runtime"/"python.exe"
     if not runtime.is_file() or not portable(app):
         raise ValueError("Установка из GitHub доступна в переносимой сборке.")
     if (app/UPDATE_POINTER).exists():
         raise ValueError("Предыдущее обновление ещё требует восстановления.")
+    if service:
+        verify_service(app)
+        if not (stage/"files"/"Dispatcher1C.exe").is_file() or "service_startup(" not in (
+                stage/"files"/"app.py").read_text(encoding="utf-8"):
+            raise ValueError("Этот выпуск не поддерживает обновление службы Windows.")
     subprocess.Popen([str(runtime),"-B",str(stage/"apply_release.py"),str(app),str(root),str(port),
-                      str(os.getpid()),info["version"]],cwd=stage,stdin=subprocess.DEVNULL,
+                      str(os.getpid()),info["version"],*(["--service"] if service else [])],cwd=stage,stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                      creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP)
     return info
@@ -297,11 +381,11 @@ def recover_from_stage(app,stage):
                         raise exc
                     time.sleep(.5)
             write_update_json(root/"application-update.json",
-                              {"ok":False,"error":"После прерывания обновления восстановлена прежняя версия."})
+                              {"ok":False,"stage":stage.name,"error":"После прерывания обновления восстановлена прежняя версия."})
         pointer.unlink()
 
 
-def apply_release(app,root,port,pid,expected):
+def apply_release(app,root,port,pid,expected,service=False):
     stage=Path(__file__).resolve().parent
     payload=stage/"files"
     report=root/"application-update.json"
@@ -311,6 +395,9 @@ def apply_release(app,root,port,pid,expected):
     snapshot=stage/"desk-before-update.sqlite3"
     journal=stage/UPDATE_JOURNAL
     def start(verify=False):
+        if service:
+            service_command("start")
+            return None
         extra=["--startup-gate",str(gate),"--installer-pid",str(os.getpid())] if verify else []
         return subprocess.Popen([str(app/"runtime"/"pythonw.exe"),"-B",str(app/"app.py"),
                                  "--data",str(root),"--port",str(port),*extra],cwd=app,
@@ -318,6 +405,8 @@ def apply_release(app,root,port,pid,expected):
 
     with installation_lock(stage/"install.lock"):
         wait_exit(pid)
+        if service:
+            wait_service_stopped()
         state={"root":str(root),"phase":"preparing","snapshot":False,
                "database_may_have_changed":False,"files":[]}
         process=None
@@ -348,15 +437,18 @@ def apply_release(app,root,port,pid,expected):
                 replace_file(source,target)
             gate.touch()
             state["database_may_have_changed"]=True
+            if service:
+                state.update(phase="verifying", service_installer=os.getpid())
             write_update_json(journal,state)
             process=start(verify=True)
             deadline=time.monotonic()+35
             http=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            while time.monotonic()<deadline and process.poll() is None:
+            while time.monotonic()<deadline and (service or process.poll() is None):
                 try:
                     with http.open(f"http://127.0.0.1:{port}/api/health",timeout=1) as response:
                         health=json.load(response)
-                    if health.get("application")=="dispatcher-1c" and health.get("version")==expected:
+                    if health.get("application")=="dispatcher-1c" and health.get("version")==expected and (
+                            not service or (health.get("installer_pid")==os.getpid() and service_state()==4)):
                         break
                 except (OSError,ValueError):
                     pass
@@ -366,6 +458,10 @@ def apply_release(app,root,port,pid,expected):
             state["phase"]="committed"
             write_update_json(journal,state)
         except Exception as exc:
+            if service and state["phase"]=="verifying":
+                if service_state() == 4:
+                    service_command("stop")
+                wait_service_stopped()
             if process and process.poll() is None:
                 process.terminate()
                 process.wait(timeout=15)
@@ -373,9 +469,9 @@ def apply_release(app,root,port,pid,expected):
                 rollback_files(app,stage,state)
                 pointer.unlink()
             start()
-            write_update_json(report,{"ok":False,"error":str(exc)})
+            write_update_json(report,{"ok":False,"stage":stage.name,"error":str(exc)})
         else:
-            write_update_json(report,{"ok":True,"version":expected})
+            write_update_json(report,{"ok":True,"stage":stage.name,"version":expected})
             gate.unlink(missing_ok=True)
             pointer.unlink()
 
@@ -384,8 +480,8 @@ if __name__=="__main__":
     if len(sys.argv)==3 and sys.argv[1]=="--recover":
         recover_from_stage(Path(sys.argv[2]).resolve(),Path(__file__).resolve().parent)
     else:
-        app,root,port,pid,expected=sys.argv[1:]
+        app,root,port,pid,expected=sys.argv[1:6]
         try:
-            apply_release(Path(app).resolve(),Path(root).resolve(),int(port),int(pid),expected)
+            apply_release(Path(app).resolve(),Path(root).resolve(),int(port),int(pid),expected,service=sys.argv[6:]==["--service"])
         except Exception as exc:
-            write_update_json(Path(root)/"application-update.json",{"ok":False,"error":str(exc)})
+            write_update_json(Path(root)/"application-update.json",{"ok":False,"stage":Path(__file__).parent.name,"error":str(exc)})

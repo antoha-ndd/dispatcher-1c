@@ -75,6 +75,24 @@ class ArchiveStorageTests(unittest.TestCase):
         self.assertEqual(self.desk.detail(first)["deliveries"][0]["status"],"expired")
         self.assertEqual(self.desk.detail(second)["deliveries"][0]["status"],"delivered")
 
+    def test_local_retention_resumes_after_scheduled_send_and_keeps_failed_upload(self):
+        self.desk.post("/api/settings",dict(retain_count=1))
+        storage=self.desk.post("/api/archive-storages",self.settings)["id"]
+        _,old=self.backup(self.current,purpose="backup")
+        _,failed=self.backup(self.current.replace(hour=11),purpose="backup")
+        with patch("archive_storage.Transport") as transport:
+            transport.return_value.upload.side_effect=ValueError("offline")
+            self.desk.post("/api/jobs",dict(base_id=self.base,action="send_archives",storage_id=storage,archive_mode="latest"))
+            self.assertTrue(self.desk.tick())
+        latest,current=self.backup(self.current.replace(hour=12),purpose="backup")
+        self.desk.post("/api/jobs",dict(base_id=self.base,action="send_archives",storage_id=storage,archive_mode="latest"))
+        self.desk.prune_backups(latest)
+        self.assertTrue(old.exists())
+        with patch("archive_storage.Transport"):
+            self.assertTrue(self.desk.tick())
+        self.assertFalse(old.exists())
+        self.assertTrue(failed.exists() and current.exists())
+
     def test_previous_automatic_queue_stops_after_upgrade(self):
         storage_id=self.desk.post("/api/archive-storages",self.settings)["id"]
         first,_=self.backup(self.current)

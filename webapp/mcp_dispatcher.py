@@ -58,7 +58,7 @@ SCHEDULE = dict(
 STORAGE = fields(strings="name url host username folder security auth fingerprint client_public_key password private_key key_passphrase",
                  flags="clear_password", ids="id", numbers="port", objects="retention")
 STORAGE["kind"] = choice("sftp", "ftp", "webdav")
-GENERAL = fields(strings="release_source backup_root delivery", flags="autostart",
+GENERAL = fields(strings="release_source backup_root delivery", flags="autostart mssql_compression",
                  numbers="job_workers retain_count retain_weeks retain_months retain_quarters retain_years")
 PROFILES = {
     "cluster": ("/api/servers", fields(strings="name host agent_host ras_host cluster_user cluster_password",
@@ -300,6 +300,7 @@ def global_settings(desk, db):
     settings = db.execute("SELECT key,value FROM settings WHERE key IN (SELECT value FROM json_each(?))",
                           (json.dumps(list(GENERAL)),))
     core = {key: int(value) if GENERAL[key]["type"] == "integer" else value for key, value in settings}
+    core["mssql_compression"] = core.get("mssql_compression") == "1"
     profiles = publications.snapshot(db)["servers"]
     for profile in profiles:
         profile["has_restart_script"] = bool(profile.pop("restart_script", ""))

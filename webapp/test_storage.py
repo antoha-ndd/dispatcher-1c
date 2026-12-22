@@ -4,6 +4,7 @@ import hashlib
 from datetime import date, datetime, timedelta
 from http.server import HTTPServer
 import io
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -97,6 +98,48 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.desk.detail(first)["artifacts"],[])
         self.assertIn("глубине хранения",self.desk.detail(first)["log"])
 
+    def test_update_snapshot_retention_requires_verified_replacement_and_no_recovery(self):
+        self.desk.post("/api/settings",{"retain_count":1,"release_source":str(self.root)})
+        def snapshot(status="success"):
+            job=uid()
+            old=(datetime.now()-timedelta(days=2)).isoformat()
+            folder=self.desk.root/"jobs"/job
+            folder.mkdir(parents=True)
+            with self.desk.db() as db:
+                db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
+                           (job,self.base,"Test","update_latest","running",old,None,"","{}"))
+            path=self.desk.backup_directory()/engine.backup_location("Test",self.base,job,"before-change","bak")
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(b"snapshot")
+            self.desk.record(dict(id=job,base_id=self.base),path,"bak")
+            with self.desk.db() as db:
+                db.execute("UPDATE jobs SET status=?,finished=? WHERE id=?",(status,old,job))
+            return path,folder
+        first,folder=snapshot()
+        failed,_=snapshot("error")
+        changed,_=snapshot()
+        changed.write_bytes(b"MODIFIED")
+        latest,_=snapshot()
+        trigger,artifact,regular=self.backup()
+        self.desk.prune_backups(trigger)
+        self.assertTrue(first.exists())
+        with self.desk.db() as db:
+            db.execute("INSERT INTO artifact_integrity VALUES (?,?,?,?)",
+                       (artifact,self.desk.target_generation(db,self.base),engine.sha(regular),regular.stat().st_size))
+        recovery=folder/"session-recovery.json"
+        recovery.write_text("{}")
+        self.desk.prune_backups(trigger)
+        self.assertTrue(first.exists())
+        recovery.unlink()
+        saved=regular.read_bytes()
+        regular.write_bytes(bytes(len(saved)))
+        self.desk.prune_backups(trigger)
+        self.assertTrue(first.exists())
+        regular.write_bytes(saved)
+        self.desk.prune_backups(trigger)
+        self.assertFalse(first.exists())
+        self.assertTrue(failed.exists() and changed.exists() and regular.exists() and latest.exists())
+
     def test_import_copies_file_and_cannot_be_submitted_as_a_job(self):
         src=self.root/"старая копия.dt"
         src.write_bytes(b"1CIBDmpF3"+bytes(20))
@@ -132,6 +175,16 @@ class Storage(unittest.TestCase):
         self.assertEqual([(step["attempt"],step["status"]) for step in delivered["steps"]],
                          [(1,"error"),(2,"delivered")])
         self.assertIsNone(delivered["deliveries"][0]["retry_at"])
+
+    def test_delivery_preserves_disk_reserve_and_does_not_remove_source(self):
+        job,_,source=self.backup()
+        destination=self.root/"delivery"
+        destination.mkdir()
+        usage=shutil.disk_usage(destination)._replace(total=1000,free=100+source.stat().st_size-1)
+        with patch("engine.shutil.disk_usage",return_value=usage), self.assertRaisesRegex(ValueError,"резерв"):
+            engine.deliver(source,str(destination),job)
+        self.assertTrue(source.is_file())
+        self.assertEqual(list(destination.iterdir()),[])
 
     def test_backup_zip_keeps_named_files_through_download_delivery_and_retention(self):
         destination=self.root/"delivery"

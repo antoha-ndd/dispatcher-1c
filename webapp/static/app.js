@@ -1,6 +1,11 @@
 "use strict"
 
 const icons = {
+  cluster: '<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4m-7 3v-3h14v3"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/>',
+  moon:'<path d="M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>',
+  stop:'<rect x="5" y="5" width="14" height="14" rx="2"/>',
+  columns:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16"/>',
   bases:
     '<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
   jobs: '<path d="M3 11a9 9 0 1 1 2.8 7M3 5v6h6m3-4v5l3 2"/>',
@@ -38,6 +43,8 @@ const routes = {
   jobs: "Журнал операций",
   schedules: "Расписание",
   mcp: "MCP",
+  cluster: "Кластеры 1С",
+  server: "Сервер",
   settings: "Настройки",
 }
 const statuses = {
@@ -153,7 +160,8 @@ function setConnection(on) {
   const queue=$("#queue-link")
   const active=state?.bases.filter(registryScopes.active.match).length || 0
   queue.hidden=!on || !active
-  queue.textContent="Баз в работе · "+active
+  queue.setAttribute("aria-label","Баз в работе · "+active)
+  queue.innerHTML=ico("jobs")+'<span>Баз в работе · </span>'+active
 }
 let fullStateAt = 0
 async function api(path, body, csrf = state?.token || "") {
@@ -302,8 +310,9 @@ function table(names, rows, firstHeader = "", className = "") {
   return (
     '<div class="tablewrap"><table role="table" class="'+className+'"><thead role="rowgroup"><tr role="row">' +
     firstHeader +
-    names.map(n=>'<th scope="col" role="columnheader">'+
-      (typeof n==="string" ? esc(n) : '<span aria-hidden="true" title="'+esc(n.label)+'">'+esc(n.short)+'</span><span class="sr-only">'+esc(n.label)+'</span>')+
+    names.map(n=>'<th scope="col" role="columnheader"'+(n.key ? ' data-col="'+n.key+'"'+
+      (n.width ? ' style="width:'+n.width+'px"' : "") : "")+'>'+
+      (typeof n==="string" ? esc(n) : n.short===n.label ? esc(n.label) : '<span aria-hidden="true" title="'+esc(n.label)+'">'+esc(n.short)+'</span><span class="sr-only">'+esc(n.label)+'</span>')+
       "</th>").join("") +
     '</tr></thead><tbody role="rowgroup">' +
     rows.map(({cells, attrs = "", full = false}) =>
@@ -313,7 +322,7 @@ function table(names, rows, firstHeader = "", className = "") {
         if (firstHeader && index === 0) return '<td role="cell" class="base-select">' + html + '</td>'
         const name = names[firstHeader ? index - 1 : index]
         const label = name.label || name
-        return '<td role="cell"' + (label ? ' data-label="' + esc(label) + '"' : "") + '>' + html + '</td>'
+        return '<td role="cell"' + (name.key ? ' data-col="'+name.key+'"' : '') + (label ? ' data-label="' + esc(label) + '"' : "") + '>' + html + '</td>'
       }).join("")) + '</tr>'
     ).join("") +
     "</tbody></table></div>"
@@ -385,21 +394,21 @@ function jobsTable(jobs) {
   if (!jobs.length)
     return empty("jobs", "Операций пока нет", "Здесь появятся состояние, время и результат каждого запуска.")
   return table(
-    ["Операция", "База", "Создано", "Состояние", "Действия"],
-    jobs.map(j => ({
+    ["Операция", "База", "Создано", "Начало", "Длительность", "Состояние", "Действия"],
+    jobRows(jobs,j => ({
       attrs: ' class="report-row" data-report-id="' + esc(j.id) + '"',
       cells: ['<strong>'+esc(actionName(j.action))+'</strong>'+
         (scheduleStepLabel(j) ? '<small class="sub">'+esc(scheduleStepLabel(j))+'</small>' : "")+
         (j.status==="queued" && j.retry_at ? '<small class="sub">Повтор с '+esc(date(j.retry_at,true))+'</small>' : "")+
-        ((jobFailed(j) || j.status==="warning" || j.cancelled_by) && j.message ? '<small class="job-reason">'+esc(j.message)+'</small>' : ""),
-        esc(j.base_name), esc(date(j.created)),
+        (j.source_version && j.target_version ? '<small class="sub">'+esc(j.source_version+" → "+j.target_version)+'</small>' : "")+jobReason(j),
+        esc(j.base_name), esc(date(j.created)), esc(date(j.started,true)),duration(j),
         (j.status==="running" && j.stop_requested ? '<span class="badge wait">Остановка</span>' : badge(j.status))+
         (["send_archives","download_archive","restore"].includes(j.action) ?
           '<div class="archive-progress" data-transfer-progress>'+archiveProgress(j)+'</div>' : ""),
         '<div class="rowtools">'+
-        (j.status==="queued" ? iconBtn(cancelLabel(j),"cancel-job","close",j.id) : "")+
-        (j.status==="running" && !j.stop_requested ? iconBtn("Принудительно отменить операцию","stop-job","close",j.id) : "")+
-        btn("Открыть отчёт", "report", "report", "report-link", j.id)+'</div>'],
+        (j.status==="queued" ? '<button class="btn subtle" aria-label="'+esc(cancelLabel(j))+'" data-cmd="cancel-job" data-id="'+esc(j.id)+'">Отменить</button>' : "")+
+        (j.status==="running" && !j.stop_requested ? btn("Остановить","stop-job","stop","danger",j.id) : "")+
+        iconBtn("Открыть отчёт","report","report",j.id)+'</div>'],
     })),
     "", "journal-table",
   )
@@ -467,6 +476,7 @@ function baseOverview(b) {
     (state.creating_targets?.[b.id] ? field("Создание не завершено",btn("Открыть отчёт","report","jobs","",state.creating_targets[b.id])) : "")+
     '</dl>'+adminLinks(b)+'<div class="actions">'+journal+(supportsBatch(b) ? btn("Копии и восстановление","copies","folder","",b.id) : "")+
     (selectableBase(b) ? btn("Добавить расписание","schedule-base","schedules","",b.id) : "")+
+    webClientLinks(b)+
     btn("Настройки базы","edit-base","settings","",b.id)+'</div>')
 }
 
@@ -489,12 +499,12 @@ function registryGroupRow(group,bases,expanded,filter,index,length) {
   return {attrs:' class="registry-group-row" data-registry-group="'+esc(group.id)+'"',full:true,
     cells:['<div class="registry-group-heading">'+heading+edit+'</div>']}
 }
-function registryBaseRow(b,index,length,ordering) {
+function registryBaseRow(b,index,length,ordering,columns) {
   const updating=b.update_from_version && b.update_to_version
   const version=updating ? esc(b.update_from_version)+' → <wbr>'+esc(b.update_to_version) : esc(b.config_version || "—")
   const itsRelease=b.its_release_checked_at && !b.config_error ? '<span class="sub" title="'+
     esc("Проверено "+date(b.its_release_checked_at))+'">'+
-    esc(b.its_release_version ? "ИТС · "+b.its_release_version : "Актуально")+'</span>' : ""
+    esc(b.its_release_version ? "→ ИТС "+b.its_release_version : "Актуально")+'</span>' : ""
   let routeHint="Прочитайте сведения о базе и актуальные релизы ИТС"
   if (!supportsBatch(b)) routeHint="Для этого типа базы маршрут ИТС не определяется"
   else if (b.its_release_checked_at) {
@@ -503,32 +513,36 @@ function registryBaseRow(b,index,length,ordering) {
     else routeHint="Переходы по маршруту ИТС до "+b.its_release_version
     routeHint+=" · проверено "+date(b.its_release_checked_at)
   }
-  return {attrs:' data-registry-base="'+esc(b.id)+'"',cells:[
+  const check=
         '<input type="checkbox" id="select-base-' +
         esc(b.id) + '" data-select-base="' + esc(b.id) + '" aria-label="' +
         esc("Отметить базу «" + b.name + "»") + '"' +
         (selectedBaseIds.has(b.id) ? " checked" : "") +
         (selectableBase(b) ? "" : ' disabled title="Операции с веб-публикацией недоступны"') +
-        ">",
-        '<button type="button" class="base-name" data-cmd="base-overview" data-id="'+esc(b.id)+'">' +
+        ">"
+  const cells={
+        base:'<button type="button" class="base-name" data-cmd="base-overview" title="'+esc(b.name)+'" data-id="'+esc(b.id)+'">' +
         esc(b.name) +
         '</button><span class="sub">' +
         esc(baseKinds[b.kind] || b.kind) +
         "</span>",
-        esc(b.config_name || "—").replace(/([а-яёa-z])([А-ЯЁA-Z])/g,"$1<wbr>$2"),
-        '<span class="version"'+(updating ? ' title="Текущий переход обновления"' :
+        config:configLabel(b.config_name),
+        backup:lastBackupLabel(b),
+        version:'<span class="version"'+(updating ? ' title="Текущий переход обновления"' :
           b.config_error ? ' title="'+esc(b.config_error)+'"' : "")+'>'+version+'</span>'+
         (updating ? "" : b.config_error ? '<span class="sub status-note">Ошибка чтения</span>' : itsRelease),
-        '<span class="steps" title="'+esc(b.config_error || routeHint)+'">'+esc(b.config_error ? "—" : b.its_release_steps ?? "—")+'</span>',
-        baseStatus(b),
-        '<div class="rowtools">' +
+        steps:'<span class="steps" title="'+esc(b.config_error || routeHint)+'">'+esc(b.config_error ? "—" : b.its_release_steps ?? "—")+'</span>',
+        status:baseStatus(b),
+        tools:'<div class="rowtools">' +
         (ordering ? registryMoveButtons("base",b,index,length) :
-        (supportsBatch(b) ? btn("Обновить", "update-base", "refresh", "update-action", b.id) : "") +
-        (b.kind!=="web" ? iconBtn("Архивировать", "backup-base", "download", b.id) : "")) +
+        updateAction(b) +
+        (b.kind!=="web" ? iconBtn("Создать копию", "backup-base", "download", b.id) : "")) +
         baseActions(b) + "</div>",
-      ]}
+  }
+  return {attrs:' data-registry-base="'+esc(b.id)+'"',cells:[check,...columns.map(c=>cells[c.key])]}
 }
 function baseRows() {
+  const columns=registryColumns()
   const filter=searchText.toLocaleLowerCase("ru").trim()
   const groups=state.registry_groups || []
   const sections=new Map([...groups.map(group=>[group.id,[]]),["",[]]])
@@ -547,7 +561,7 @@ function baseRows() {
     if (groups.length) rows.push(registryGroupRow(group,bases,expanded,filtered,index,groups.length))
     if (expanded) {
       canSelect ||= bases.some(selectableBase)
-      bases.forEach((base,i)=>rows.push(registryBaseRow(base,i,bases.length,registryOrdering && !filtered)))
+      bases.forEach((base,i)=>rows.push(registryBaseRow(base,i,bases.length,registryOrdering && !filtered,columns)))
     }
   }
   if (!rows.length)
@@ -555,27 +569,40 @@ function baseRows() {
       ? empty("search","По этим условиям баз нет","Измените запрос или вернитесь к полному реестру.",btn("Сбросить фильтры","registry-reset",""))
       : empty("bases","Реестр баз пуст","Добавьте базу вручную или импортируйте записи из списка запуска 1С.")
   return table(
-    ["База","Конфигурация","Версия",{label:"Переходов до актуальной",short:"Шагов"},"Состояние","Действия"],rows,
+    columns,rows,
     '<th scope="col" role="columnheader" class="base-select"><input type="checkbox" id="select-visible-bases" ' +
       'aria-label="Отметить все доступные базы в текущем списке" title="Отметить все доступные базы в текущем списке"' +
       (canSelect ? "" : " disabled") + "></th>", "registry-table",
   )
 }
 function baseActions(base) {
-  const popup="base-actions-"+esc(base.id)
   const label=esc("Действия базы «"+base.name+"»")
-  return '<button type="button" id="toggle-'+popup+'" class="iconbtn base-menu-toggle" popovertarget="'+popup+
-    '" aria-label="'+label+'" title="'+label+'">'+ico("more")+'</button>'+
-    '<div class="base-menu base-action-list" id="'+popup+'" popover role="group" aria-label="'+label+'">'+
+  return '<button type="button" class="iconbtn base-menu-toggle" data-menu-base="'+esc(base.id)+
+    '" id="toggle-base-actions-'+esc(base.id)+'" popovertarget="row-menu" aria-label="'+label+'" title="'+label+'">'+ico("more")+'</button>'
+}
+function webClientLinks(base) {
+  const publication=publicationOf(base)
+  const address=base.kind==="web" ? base.connection :
+    publication?.clients!==false && publication?.status!=="disabled" && publication?.url
+  if (!address || !/^https?:\/\//i.test(address)) return ""
+  const link='class="btn" target="_blank" rel="noopener noreferrer"'
+  return '<a '+link+' href="'+esc(address)+'">'+ico("server")+'Открыть 1С напрямую</a>'+
+    '<a '+link+' href="/client/'+encodeURIComponent(base.id)+'/">'+ico("server")+'Открыть через Диспетчер</a>'
+}
+function baseActionMenu(base) {
+  return '<div class="base-menu base-action-list" id="row-menu" popover role="group" aria-label="'+esc("Действия базы «"+base.name+"»")+'">'+
     '<div class="base-menu-heading">'+ico(base.kind==="server" ? "server" : "bases")+
-    '<strong>'+esc(base.name)+'</strong></div><div class="menu-section">'+
+    '<strong>'+esc(base.name)+'</strong></div><div class="menu-section"><strong>Управление</strong>'+
+    webClientLinks(base)+
     btn("Настройки базы","edit-base","settings","",base.id)+
+    (supportsBatch(base) && base.active_job_status ? btn("Обновить","update-base","refresh","",base.id) : "")+
     (selectableBase(base) ? btn("Отправить архивы","send-archives","upload","",base.id) : "")+
     '<a class="btn" href="#jobs?base='+encodeURIComponent(base.id)+'">'+ico("jobs")+'История операций</a>'+
     (supportsBatch(base) ? btn("Копии и восстановление","copies","folder","",base.id) : "")+'</div>'+
     (supportsBatch(base) ? '<div class="menu-section"><strong>Диагностика без остановки</strong>'+btn("Считать сведения из 1С","read-base","refresh","",base.id)+
-      btn("Диагностика","base-diagnostics","check","",base.id)+'</div><div class="menu-section">'+adminLinks(base)+
-      '<strong>Обслуживание · возможна остановка</strong>'+btn("Обслуживание","base-maintenance","packages","",base.id)+
+      btn("Диагностика","base-diagnostics","check","",base.id)+'</div><div class="menu-section"><strong>Администрирование</strong>'+adminLinks(base)+'</div><div class="menu-section">'+
+      '<strong>Обслуживание · возможна остановка</strong>'+btn("Конфигурация","base-config","packages","",base.id)+
+      btn("Обслуживание","base-maintenance","packages","",base.id)+
       btn("Веб-публикация","base-publication","server","",base.id)+'</div>' : "")+
     '<div class="menu-section">'+(state.registry_groups?.length ? btn("Переместить в группу","registry-assign","folder","",base.id) : "")+
     btn("Удалить из реестра","remove-base","trash","danger",base.id)+'</div></div>'
@@ -601,6 +628,10 @@ function registryAssignForm(baseId) {
     registryGroupField("group_id",group)+actions("Переместить")+'</form>')
 }
 function placeBaseMenu(menu) {
+  if (menu.id==="row-menu" && innerWidth<=700) {
+    menu.dataset.positioned=""
+    return
+  }
   const anchor=menu.previousElementSibling.getBoundingClientRect()
   const gap=6
   const edge=8
@@ -616,6 +647,7 @@ function placeBaseMenu(menu) {
 }
 document.addEventListener("keydown",event=>{
   const trigger=event.target.closest(".base-menu-toggle")
+  if (trigger?.dataset.menuBase && ["ArrowDown","ArrowUp","Home","End"].includes(event.key)) mountBaseMenu(trigger)
   const menu=trigger?.popoverTargetElement || event.target.closest(".base-menu")
   if (!menu || !["ArrowDown","ArrowUp","Home","End"].includes(event.key)) return
   event.preventDefault()
@@ -710,12 +742,26 @@ function batchMenu(bases) {
     section("Исправления и расширения",commands(["maintain_patches","apply_patch","revoke_patch","refresh_extensions"]))+
     section("Веб-публикации",publications)+section("Другие операции",commands([...remaining.keys()]))
 }
-function basesPage() {
+function selectionToolbar() {
   const selected = selectedBaseIds.size
-  if (!selected && registryScope==="selected") registryScope="all"
   const selectedBases=state.bases.filter(base=>selectedBaseIds.has(base.id))
   const modernSelected=selectedBases.some(supportsBatch)
-  const organize=btn("Новая группа","registry-group-add","folder")+
+  return (selected
+        ? '<div class="base-toolbar batch-toolbar"><div class="selection-summary">'+
+          '<button class="textbtn" data-cmd="show-selection" type="button" aria-pressed="'+(registryScope==="selected")+'" title="'+
+          (registryScope==="selected" ? "Показать весь реестр" : "Показать только отмеченные базы")+'">'+
+          (registryScope==="selected" ? "Показать весь реестр" : "Отмечено баз: "+selected)+
+          '</button><small id="selection-scope" role="status"></small></div><div class="actions">' +
+          (modernSelected ? btn("Обновить выбранные", "batch-update", "refresh") +
+            btn("Создать копии", "batch-backup", "download") : "")+
+          toolbarMenu("batch-more","Ещё действия",batchMenu(selectedBases))+btn("Снять отметки","clear-base-selection","","subtle")+
+          '</div></div>'
+        : "")
+}
+function basesPage() {
+  if (!selectedBaseIds.size && registryScope==="selected") registryScope="all"
+  saveRegistryFilter()
+  const organize=btn("Вид реестра","registry-view","columns")+btn("Новая группа","registry-group-add","folder")+
     btn("Порядок","registry-order","sort")+
     btn("Архив карточек","registry-archive","folder")
   return (
@@ -724,7 +770,7 @@ function basesPage() {
       btn("Импорт из 1С", "import", "download") +
         btn("Добавить базу", "base", "add", "primary"),
     ) +
-    '<section class="panel registry-panel" aria-label="Реестр баз">'+
+    '<section class="panel registry-panel" data-density="'+registryView.density+'" aria-label="Реестр баз">'+
     '<div id="registry-overview" class="scope-grid" role="group" aria-label="Базы по состоянию">'+registryOverview()+'</div>'+
     '<div class="registry-header">'+searchField()+
       '<div class="registry-result"><span id="registry-visible" class="sub" role="status"></span>'+
@@ -738,17 +784,7 @@ function basesPage() {
         btn("По названию Я–А","registry-sort","sort","","desc",Boolean(searchText.trim()) || registryScope!=="all")+
         btn("Готово","registry-order","check")+
         '</div></div>' : "")+
-      (selected
-        ? '<div class="base-toolbar batch-toolbar"><div class="selection-summary">'+
-          '<button class="textbtn" data-cmd="show-selection" type="button" aria-pressed="'+(registryScope==="selected")+'" title="'+
-          (registryScope==="selected" ? "Показать весь реестр" : "Показать только отмеченные базы")+'">'+
-          (registryScope==="selected" ? "Показать весь реестр" : "Отмечено баз: "+selected)+
-          '</button><small id="selection-scope" role="status"></small></div><div class="actions">' +
-          (modernSelected ? btn("Обновить выбранные", "batch-update", "refresh") +
-            btn("Архивировать выбранные", "batch-backup", "download") : "")+
-          toolbarMenu("batch-more","Ещё действия",batchMenu(selectedBases))+btn("Снять отметки","clear-base-selection","","subtle")+
-          '</div></div>'
-        : "") +
+      '<div id="selection-tools">'+selectionToolbar()+'</div>'+
       '<div id="base-rows">' +
         baseRows() +
       '</div></section>'
@@ -760,9 +796,10 @@ function scheduleEntries() {
 }
 function schedulePage() {
   const base=idOf(state.bases,scheduleBaseId)
-  const entries=scheduleEntries().filter(s=>!base || s.base_ids.includes(base.id))
-  const body = entries.length ? table(
-    ["Операция","Базы","Дни и время","Состояние",""],
+  const all=scheduleEntries()
+  const entries=all.filter(s=>!base || s.base_ids.includes(base.id))
+  const body = entries.length && weeklyView ? calendarWeek(entries,all) : entries.length ? table(
+    ["Операция","Базы","Дни и время","Состояние","Последний запуск",""],
     entries.map(s => {
       const actions = s.actions.map(scheduleActionName).join(" → ")
       const days = s.days.length===7 ? "Каждый день" : s.days.map(i=>scheduleDays[i]).join(", ")
@@ -777,8 +814,9 @@ function schedulePage() {
       return { cells: [
         "<strong>"+esc(s.name || actions)+"</strong>"+(s.name && s.name!==actions ? '<small class="sub">'+esc(actions)+'</small>' : "")+
         '<small class="sub">Повторов · '+Number(s.retries || 0)+'</small>'+(destination ? '<small class="sub">'+esc(destination)+'</small>' : ""), names,
-        esc(days+" · "+s.time)+(s.next_run ? '<small class="sub">Далее · '+esc(date(s.next_run))+'</small>' : "")+(s.windows ? '<small class="sub">Планировщик Windows</small>' : ""),
+        esc(days+" · "+s.time)+(s.next_run ? '<small class="sub">Далее · '+esc(date(s.next_run))+'</small>' : "")+(s.windows ? '<small class="sub">Планировщик Windows</small>' : "")+conflictText(s,all),
         (s.destination_changed ? '<span class="badge wait">Приостановлено</span><small class="sub">Подтвердите новое назначение в настройках расписания.</small>' : s.enabled ? '<span class="badge ok">Включено</span>' : '<span class="badge wait">На паузе</span>')+notice,
+        lastScheduleRun(s),
         '<div class="rowtools">'+
         (editable ? iconBtn("Изменить расписание","edit-group-schedule","edit",s.id) : "")+
         (!s.enabled && s.destination_changed ? "" : btn(s.enabled ? "Приостановить" : "Возобновить",s.group ? "toggle-group-schedule" : "toggle-schedule","", "",s.id))+
@@ -789,6 +827,7 @@ function schedulePage() {
     "Выберите операции, базы, дни недели и время запуска." : "Добавьте базу в реестр.",
     state.bases.some(selectableBase) ? "" : '<a class="btn" href="#bases">Перейти к базам</a>')
   return head("Расписание",(base ? '<a href="#schedules" class="btn">Все расписания</a>' : "")+
+    btn(weeklyView ? "Список" : "Неделя","week-view","schedules")+
     btn("Добавить расписание",base ? "schedule-base" : "schedule","add","primary",base?.id,base ? !selectableBase(base) : !state.bases.some(selectableBase)))+
     panel(base ? "Задания · "+base.name : "Задания",body,serverTimeLabel(),entries.length)
 }
@@ -812,20 +851,20 @@ function packagesPage() {
   return panel("Доступные пакеты", body, actions, state.packages.length)
 }
 const historyFilters = {"":"Все состояния",active:"В работе и очереди",failed:"С ошибками",warning:"С предупреждениями"}
-function journalRoute(base, status) {
-  const query = new URLSearchParams()
+function journalRoute(base, status, extra="") {
+  const query = new URLSearchParams(extra)
   if (base) query.set("base",base)
   if (status) query.set("status",status)
   return "#jobs"+(query.size ? "?"+query : "")
 }
 function journalResults() {
   const current = olderJobPages.at(-1)
-  const first = jobsBaseId || jobsFilter ? baseJournal : {jobs:state.jobs,total:state.jobs_total ?? state.jobs.length}
+  const first = jobsBaseId || jobsFilter || journalQuery ? baseJournal : {jobs:state.jobs,total:state.jobs_total ?? state.jobs.length}
   const rows = current?.jobs || first?.jobs || []
   const total = first?.total ?? rows.length
   const content = !first ? '<p class="loading" role="status">Загрузка операций…</p>' :
     first?.error ? empty("jobs","Не удалось загрузить журнал",first.error,btn("Повторить","refresh","refresh")) :
-    rows.length || !jobsFilter ? jobsTable(rows) : empty("jobs","Нет подходящих операций","Выберите другое состояние.")
+    rows.length || !(jobsFilter || journalQuery || jobsBaseId) ? jobsTable(rows) : empty("jobs","Нет подходящих операций","Выберите другое состояние.")
   const pagination = (current ? btn("Новее","history-newer","up") : "") +
     ((current?.more ?? first?.more ?? total > rows.length) ? btn("Раньше","history-older","down") : "")
   const shown=current || first
@@ -840,11 +879,11 @@ function jobsPage() {
   if (jobsBaseId && !idOf(bases,jobsBaseId)) bases.push({id:jobsBaseId,name:baseJournal?.jobs?.[0]?.base_name || "Удалённая база"})
   const filters='<div class="journal-filters"><label><span id="job-base-label">База</span><select class="filter" id="job-base" aria-labelledby="job-base-label">'+
     selectOptions(bases,jobsBaseId,b=>b.name)+'</select></label><label><span id="job-filter-label">Состояние</span><select class="filter" id="job-filter" aria-labelledby="job-filter-label">'+
-    selectOptions(Object.entries(historyFilters).map(([id,name])=>({id,name})),jobsFilter,f=>f.name)+'</select></label></div>'
+    selectOptions(Object.entries(historyFilters).map(([id,name])=>({id,name})),jobsFilter,f=>f.name)+'</select></label>'+extraJournalFilters()+'</div>'
   const name = jobsBaseId ? idOf(bases,jobsBaseId).name : ""
   return (
     head("Журнал операций",(idOf(state.bases,jobsBaseId) ? btn("Карточка базы","base-overview","bases","",jobsBaseId) : "")+
-      (jobsBaseId || jobsFilter ? '<a class="btn" href="#jobs">Все операции</a>' : "")) +
+      (jobsBaseId || jobsFilter || journalQuery ? '<a class="btn" href="#jobs">Все операции</a>' : "")) +
     panel(
       name ? "История запусков · "+name : "История запусков",
       filters+'<div id="journal-results">'+results.html+'</div>',
@@ -853,7 +892,7 @@ function jobsPage() {
   )
 }
 function historyPath(base, before="", status=jobsFilter) {
-  const query=new URLSearchParams()
+  const query=new URLSearchParams(journalQuery)
   if (base) query.set("base_id",base)
   if (status) query.set("status",status)
   return "/api/history"+(before ? "/before/"+encodeURIComponent(before) : "")+(query.size ? "?"+query : "")
@@ -1093,6 +1132,25 @@ async function inspectArchiveHost(button) {
     button.disabled=kind.value!=="sftp"
   }
 }
+function scheduleReport(schedule) {
+  return schedule?.checked ? schedule.checked+" · "+schedule.message : "Проверок по расписанию ещё не было."
+}
+function applicationSchedule() {
+  const schedule=state.application_schedule || {time:"03:00",days:[0,1,2,3,4,5,6]}
+  const days=["Пн","Вт","Ср","Чт","Пт","Сб","Вс"].map((day,i)=>
+    `<label class="risk-check neutral"><input type="checkbox" name="days" value="${i}" ${schedule.days.includes(i)?"checked":""}><span>${day}</span></label>`
+  ).join("")
+  return panel("Автообновление из GitHub",`
+    <form class="form form-area" data-form="application-schedule" data-update-settings="application">
+      <label class="risk-check neutral"><input type="checkbox" name="enabled" ${schedule.enabled?"checked":""}>
+        <span>Устанавливать стабильные выпуски по расписанию</span></label>
+      <fieldset class="retention"><legend>Дни недели</legend><div class="app-weekdays">${days}</div></fieldset>
+      <label>Время на сервере<input name="time" type="time" required value="${esc(schedule.time)}"></label>
+      <small>Диспетчер проверит SHA-256 и перезапустится для установки. Если сервер занят, Диспетчер подождёт до часа. Затем отложит установку до следующего выбранного дня.</small>
+      <div class="form-actions start"><button class="btn primary" type="submit">Сохранить расписание</button></div>
+      <p class="sub path" id="app-schedule-status" role="status">${esc(scheduleReport(schedule))}</p>
+    </form>`)
+}
 function applicationSettingsPage() {
   return panel("Обновление диспетчера",
     '<div class="form form-area"><p>Установлена версия <strong>'+esc(state.version)+'</strong>.</p>'+
@@ -1100,6 +1158,7 @@ function applicationSettingsPage() {
       ' команд<small class="sub">SHA-256 · '+esc(state.build.catalog_sha256)+'</small><small class="sub">Доступные команды зависят от прав токена.</small></div>' : "")+
     '<div class="actions">'+btn("Проверить обновления в GitHub","check-app-update","refresh")+'</div>'+
     '<div id="app-update-result" class="form" role="status" hidden></div></div>')+
+    applicationSchedule()+
     panel("Служба Windows",'<div class="form form-area"><div class="actions">'+
     btn("Показать состояние службы","check-windows-service","server")+'</div>'+
     '<div id="windows-service-result" class="form" role="status" hidden></div></div>')
@@ -1125,7 +1184,7 @@ async function showApplicationStatus(button,isService) {
         '<p>Доступна версия <strong>'+esc(data.version)+'</strong>. <a href="'+esc(data.link)+
         '" target="_blank" rel="noopener">Описание релиза</a></p>'+
         (data.installable ? '<div class="actions">'+btn("Установить обновление","install-app-update","download","primary",data.version)+'</div>' :
-          '<p class="sub">Установка из GitHub доступна в обычном режиме переносимой сборки Windows x64.</p>') :
+          '<p class="sub">Для службы Windows используйте автообновление по расписанию. Ручная установка доступна в переносимой сборке Windows x64.</p>') :
         '<p>Установлена актуальная версия.</p>'
     }
   } catch (error) {
@@ -1147,7 +1206,7 @@ function serversPage() {
   const body = servers.length ? table(["Сервер", "Агент 1С", "RAS", ""], servers.map(server => ({ cells: [
     "<strong>"+esc(server.name)+'</strong><span class="sub">'+esc(server.host+":"+server.cluster_port)+"</span>",
     esc((server.agent_host || server.host)+":"+server.agent_port),
-    server.ras_port ? esc((server.ras_host || server.host)+":"+server.ras_port) : "Отключён",
+    server.ras_port ? esc((server.ras_host || server.host)+":"+server.ras_port)+'<a class="sub rac-link" href="#cluster?server='+esc(server.id)+'">Открыть кластер</a>' : "Отключён",
     '<div class="rowtools">'+btn("Проверить подключение","check-server","check","",server.id)+
       btn("Изменить","edit-server","edit","",server.id)+
       iconBtn("Удалить сервер","remove-server","trash",server.id)+"</div>",
@@ -1418,7 +1477,7 @@ function serverForm(server = null) {
     '<div class="light-section"><h3>Служба администрирования RAS</h3><div class="formcols">'+
     input("Узел службы","ras_host",server?.ras_host,'maxlength="253" placeholder="Узел кластера"')+
     input("Порт службы","ras_port",server?.ras_port,port+' placeholder="Отключён"')+
-    '</div><small>Укажите порт, чтобы включить резервное подключение. Стандартный порт — 1545.</small></div>'+
+    '</div><small>Укажите порт RAS для консоли «Кластеры 1С» и резервного подключения. Стандартный порт — 1545.</small></div>'+
     '<div class="light-section"><h3>Доступ к кластеру</h3><div class="formcols">'+
     input("Имя администратора","cluster_user",server?.cluster_user,'maxlength="256" autocomplete="off"')+
     input("Пароль","cluster_password","",'type="password" maxlength="512" autocomplete="new-password"'+
@@ -1709,7 +1768,8 @@ function mcpIssueForm(template=null) {
     '<label>Режим доступа<select name="mode"><option value="scoped">Выбранные инструменты</option>'+
     '<option value="super">Супер-токен · полный доступ</option></select></label>'+
     '<p class="risk-check" id="mcp-super-summary" hidden>Токен разрешает все инструменты MCP, '+
-    'включая управление Диспетчером, запись данных, изменение конфигурации и управление Windows, для всех текущих и будущих баз.</p>'+
+    'включая запись данных, изменение конфигурации и управление Windows, для всех текущих и будущих баз. '+
+    'Разрешён запуск любых программ с правами учётной записи Диспетчера.</p>'+
     (template ? '<p class="notice-inline">Образец · '+esc(template.owner)+'. Старый токен продолжает действовать. Права ОС выберите заново.</p>' : "")+
     '<div class="mcp-scope" id="mcp-scoped-access">'+
     '<div class="access-summary"><div data-access-totals role="status"></div><details><summary>Итог по базам и командам</summary><div data-access-preview></div></details></div>'+
@@ -1729,7 +1789,9 @@ function mcpIssueForm(template=null) {
     '<div class="grant-heading"><h3>Инструменты MCP</h3><span class="sub" id="mcp-tool-count" role="status"></span></div>'+
     '<p class="sub">Для инструментов по базам выберите права в таблице. Выбранные глобальные инструменты действуют на весь Диспетчер.</p>'+
     '<label>Найти инструмент<input type="search" data-tool-search placeholder="Применимость или имя команды" autocomplete="off"></label>'+
-    '<p data-no-tools hidden>Подходящих инструментов нет.</p>'+groups+'</div>'+actions("Выдать токен")+'</form>')
+    '<p data-no-tools hidden>Подходящих инструментов нет.</p>'+groups+
+    '<p class="risk-check" data-program-warning hidden>Любая запущенная программа получит права учётной записи Диспетчера. '+
+    'Ограничения токена по базам, каталогам и службам не действуют внутри программы.</p></div>'+actions("Выдать токен")+'</form>')
   const form=$('[data-form="mcp-issue"]',modal)
   if (template) {
     form.elements.owner.value=template.owner
@@ -1809,6 +1871,7 @@ function syncMcpIssueForm(form) {
     }
   }
   $("[data-no-tools]",form).hidden=!!matched
+  $("[data-program-warning]",form).hidden=!common.includes("os_program_start")
   $("[data-access-totals]",form).textContent=[form.elements.owner.value || "Без владельца",
     "Баз · "+grants.size,"Команд · "+selected,"Глобальных и ОС · "+common.length].join("   /   ")
   const preview=$("[data-access-preview]",form)
@@ -1828,6 +1891,8 @@ const pages = {
   jobs: jobsPage,
   schedules: schedulePage,
   mcp: mcpPage,
+  cluster: () => '<div id="cluster-tools"></div>',
+  server: () => '<div id="server-tools"></div>',
   packages: packagesPage,
   settings: settingsPage,
   "settings/update": updateSettingsPage,
@@ -1901,13 +1966,17 @@ function render() {
   const content=pages[page]()
   replaceContent($("#content"),Object.hasOwn(settingsSections,page) ? settingsHeader()+
     '<div class="settings-layout">'+settingsNavigation()+'<div class="settings-body">'+content+'</div></div>' : content)
+  if (page === "cluster") clusterTools.mount($("#cluster-tools"))
+  if (page === "server") serverTools.mount($("#server-tools"))
   if (page === "bases") syncSelectVisibleBases()
   if (page === "settings/mcp-tunnel") initMcpTunnel($("#mcp-tunnel-settings"))
   if (page === "settings/group") syncPolicyInheritance($('[data-update-settings="group"]'))
+  if (page === "settings/update") syncPolicyInheritance($('[data-update-settings="global"]'))
   if (page === "settings/publications" && publicationServers().length && publicationInventory?.key!==publicationProfileKey())
     queueMicrotask(()=>{ if (page==="settings/publications" && publicationInventory?.key!==publicationProfileKey()) loadPublicationInventory() })
 }
 function renderBaseRows() {
+  saveRegistryFilter()
   if ($(".base-menu:popover-open")) return
   replaceContent($("#base-rows"),baseRows())
   replaceContent($("#registry-overview"),registryOverview())
@@ -1918,6 +1987,7 @@ function renderBaseRows() {
 }
 function navigate() {
   const previousPage=page
+  if (previousPage==="cluster") clusterTools.leave()
   const [hash, query] = location.hash.slice(1).split("?",2)
   page = Object.hasOwn(pages, hash) ? hash : "bases"
   if (page==="settings/publications" && previousPage!==page) publicationInventory=null
@@ -1927,12 +1997,15 @@ function navigate() {
   const nextBase = page==="jobs" ? params.get("base") || "" : ""
   const status=params.get("status")
   const nextFilter=page==="jobs" && Object.hasOwn(historyFilters,status) ? status : ""
-  if (nextBase!==jobsBaseId || nextFilter!==jobsFilter || page!=="jobs") {
+  const criteria=new URLSearchParams()
+  if (page==="jobs") for (const k of journalKeys) if (params.get(k)) criteria.set(k,params.get(k))
+  if (criteria.toString()!==journalQuery || nextBase!==jobsBaseId || nextFilter!==jobsFilter || page!=="jobs") {
+    journalQuery=criteria.toString()
     jobsBaseId=nextBase
     jobsFilter=nextFilter
     baseJournal=null
     olderJobPages.length=0
-    if (state && (nextBase || nextFilter)) refresh(true)
+    if (state && (nextBase || nextFilter || journalQuery)) refresh(true)
   }
   const navPage = Object.hasOwn(settingsSections, page) || page==="packages" ? "settings" : page
   const title = routes[page] ?? settingsSections[page] ?? "Локальные пакеты"
@@ -1946,9 +2019,8 @@ function navigate() {
         (key === navPage ? " active" : "") +
         '"' +
         (key === navPage ? ' aria-current="page"' : "") +
-        ">" +
-        ico(key) +
-        esc(title) +
+        ' title="'+esc(title)+'" aria-label="'+esc(title)+'">' +
+        ico(key) + "<span>"+esc(title)+"</span>" +
         "</a>",
     )
     .join("")
@@ -1968,10 +2040,19 @@ function closeNav(restoreFocus = false) {
   if (wasOpen && restoreFocus) $("#nav-toggle").focus()
 }
 const dirtySettings=new Set()
+let dirtyModal=false
+function allowDiscardModal() {
+  return !dirtyModal || confirm("Закрыть окно и потерять несохранённые изменения?")
+}
 function markSettings(event) {
   const form=event.target.closest("#content form[data-form]")
-  if (form && Object.hasOwn(settingsSections,page) && !event.target.matches('[type="search"]') &&
-      form.dataset.form!=="select-policy-group") dirtySettings.add(form)
+  const edit=event.target.matches("input:not([type=search]):not([data-up-only]),textarea,select")
+  if (edit && form && Object.hasOwn(settingsSections,page) && form.dataset.form!=="select-policy-group") {
+    dirtySettings.add(form)
+    form.classList.add("is-dirty")
+  }
+  if (edit && modal.contains(event.target) && event.target.closest("form") &&
+      !event.target.matches('[name="confirm"]')) dirtyModal=true
   if (event.type==="input" && event.target.form?.dataset.form==="remote-restore" && event.target.name!=="confirm")
     syncRemoteRestoreTarget()
 }
@@ -1984,10 +2065,10 @@ function discardSettings() {
   return true
 }
 window.addEventListener("beforeunload",event=>{
-  if (dirtySettings.size) {event.preventDefault();event.returnValue=""}
+  if (dirtySettings.size || (modal.open && dirtyModal)) {event.preventDefault();event.returnValue=""}
 })
 window.addEventListener("hashchange", event => {
-  if (!discardSettings()) {history.replaceState(null,"",event.oldURL);return}
+  if (!discardSettings() || !serverTools.leave()) {history.replaceState(null,"",event.oldURL);return}
   const focus = ["job-filter","job-base"].includes(document.activeElement.id) ? document.activeElement.id : ""
   navigate()
   const control=focus && document.getElementById(focus)
@@ -2040,7 +2121,7 @@ async function refresh(force = false) {
         else Object.assign(older,updated,{received_at:data.server_now,refresh_error:""})
       }
     }
-    if (page==="jobs" && (jobsBaseId || jobsFilter) && !older) {
+    if (page==="jobs" && (jobsBaseId || jobsFilter || journalQuery) && !older) {
       const base=jobsBaseId
       const filter=jobsFilter
       const journal=await api(historyPath(base)).catch(error=>({error:error.message}))
@@ -2064,7 +2145,14 @@ async function refresh(force = false) {
       thinClientState=result
     }
     const first = !state
+    if (page==="settings/application" && state && data.version!==state.version && !dirtySettings.size) {
+      location.reload()
+      return
+    }
     state = data
+    const status=$("#app-schedule-status")
+    if (status && status.textContent!==scheduleReport(data.application_schedule))
+      status.textContent=scheduleReport(data.application_schedule)
     renderDeliveryNotice()
     const today = $("#today")
     today.dateTime = data.server_now
@@ -2081,7 +2169,7 @@ async function refresh(force = false) {
       first ||
       (force && !dirtySettings.size) ||
       (!modal.open && !$(".base-menu:popover-open") &&
-        !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName) &&
+        !document.activeElement.closest('#journal-query') && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName) &&
         !Object.hasOwn(settingsSections, page))
     )
       render()
@@ -2106,6 +2194,7 @@ async function refresh(force = false) {
   }
 }
 function openModal(title, content, toolbar = "") {
+  dirtyModal=false
   modalGeneration++
   closeReportStream()
   modalReport = null
@@ -2125,7 +2214,7 @@ function openModal(title, content, toolbar = "") {
   else $("#modal-title").focus()
 }
 function closeModal() {
-  if (!pending) modal.close()
+  if (!pending && allowDiscardModal()) modal.close()
 }
 
 function pathControl(input, kind = "folder") {
@@ -2244,11 +2333,20 @@ for (const dialog of [modal,picker]) {
     else dialog.close()
   })
 }
+// A native time input can issue two close requests on Escape, the second
+// non-cancellable. Intercept the keystroke before the dialog handles it.
+modal.addEventListener("keydown",event=>{
+  if (event.key!=="Escape" || event.defaultPrevented || event.isComposing ||
+      (!dirtyModal && !pending) || modal.querySelector(":popover-open")) return
+  event.preventDefault()
+  if (!event.repeat && !pending && allowDiscardModal()) modal.close()
+})
 modal.addEventListener("cancel", (e) => {
-  if (pending) e.preventDefault()
+  if (pending || !allowDiscardModal()) e.preventDefault()
 })
 modal.addEventListener("close", () => {
   if (modal.open) return
+  dirtyModal=false
   modalGeneration++
   closeReportStream()
   modalReport = null
@@ -2620,6 +2718,30 @@ function syncRemoteRestoreTarget() {
     "Подтверждаю замену данных. Перед заменой Диспетчер создаст резервную копию." :
     "Подтверждаю создание новой файловой базы.")
 }
+function configurationForm(base) {
+  const operation=(action,label)=>'<button class="btn" type="button" data-cmd="base-operation" data-id="'+
+    esc(base.id)+'" data-action="'+action+'">'+esc(label)+'</button>'
+  const name=[base.config_name,base.config_version].filter(Boolean).join(" · ")
+  const policies=state.update_policies || {}
+  const policy={...state.update_defaults,...policies["group:"+base.update_group],...policies["base:"+base.id]}
+  const pending=base.pending_config
+  openModal("Конфигурация · "+base.name,
+    '<div class="form"><section class="light-section"><h3>'+esc(name || "Версия не определена")+'</h3>'+
+    '<p class="sub path">'+esc(base.connection)+'</p><div class="actions">'+
+    operation("inspect","Проверить версию")+operation("export_cf","Выгрузить CF")+'</div></section>'+
+    '<section class="light-section"><h3>Изменения основной конфигурации</h3>'+
+    (pending ? '<p>Есть подготовленные изменения. Проверьте отчёт перед применением.</p>' :
+      '<p class="sub">Сравните основную конфигурацию с конфигурацией базы данных. Можно применить и изменения, сохранённые в Конфигураторе.</p>')+
+    '<div class="actions">'+(pending ? btn("Отчёт подготовки","report","jobs","",pending) : "")+
+    operation("compare_config","Сравнить с БД")+operation("commit_config","Применить к базе данных")+'</div></section>'+
+    '<section class="light-section"><h3>Обновление</h3><div class="actions">'+
+    btn("Обновить до доступной версии","update-base","refresh","",base.id)+
+    btn("Обновить из CFU или CF","manual-update","folder","",base.id)+
+    (policy.repo_path ? operation("update_repository","Обновить из хранилища") : "")+
+    '</div></section><section class="light-section"><h3>Полная замена</h3>'+
+    '<p class="sub">Загрузка полного CF заменит основную конфигурацию вместе с локальными доработками.</p>'+
+    '<div class="actions">'+operation("load_cf","Загрузить полный CF")+'</div></section></div>')
+}
 function baseTools(base,section) {
   const policies = state.update_policies?.["base:"+base.id] || {}
   const maintenance = [
@@ -2648,16 +2770,17 @@ function manualUpdateForm(baseId,action="update") {
   const base = idOf(state.bases,baseId)
   if (!base) return
   const title=action==="apply_patch" ? "Установить исправление" :
-    action==="restore_support" ? "Восстановить полную поддержку" : "Обновить из файла"
+    action==="restore_support" ? "Восстановить полную поддержку" : action==="load_cf" ? "Загрузить полный CF" : "Обновить из файла"
   openModal(title+" · "+base.name,
     updateFileForm(baseId,action))
 }
 function updateFileForm(baseId,action) {
   const patch=action==="apply_patch"
   const support=action==="restore_support"
-  const fileLabel=patch ? "файлу EF_*.cfe" : support ? "полному CF поставщика текущего релиза" : "файлу CFU или CF"
-  const placeholder=patch ? "EF_00_00000000.cfe" : support ? "1Cv8.cf" : "1Cv8.cfu"
-  const filePattern=support ? ' pattern=".+[.][cC][fF]" title="Укажите путь к полному файлу CF поставщика"' : ""
+  const full=support || action==="load_cf"
+  const fileLabel=patch ? "файлу EF_*.cfe" : support ? "полному CF поставщика текущего релиза" : full ? "полному файлу CF" : "файлу CFU или CF"
+  const placeholder=patch ? "EF_00_00000000.cfe" : full ? "1Cv8.cf" : "1Cv8.cfu"
+  const filePattern=full ? ' pattern=".+[.][cC][fF]" title="Укажите путь к полному файлу CF"' : ""
   return '<form class="form" data-form="update-file"><input type="hidden" name="base_id" value="'+esc(baseId)+'">'+
     '<input type="hidden" name="action" value="'+action+'"><label>Полный путь к '+fileLabel+
     pathControl('<input name="path" required'+filePattern+' placeholder="D:\\Шаблоны\\'+placeholder+'">',"file")+'</label>'+
@@ -2686,26 +2809,26 @@ function preUpdateCopy(base, policy, planned) {
 }
 
 // Read the same scope order as update_policy.effective. The server rechecks the settings at execution.
-function updateImpact(base,planned) {
+function updateSummary(base,plan=null) {
   const policies=state.update_policies || {}
   const policy={...state.update_defaults,...policies["group:"+base.update_group],...policies["base:"+base.id]}
   const terminate=base.kind==="server" && base.force_terminate_sessions && policy.session_mode==="terminate"
-  const copy=preUpdateCopy(base,policy,planned)
-  const text=[copy.text]
-  if (copy.missing) text.push(copy.missing)
-  if (terminate) text.push("завершение сеансов пользователей")
-  if (base.active_job_status) text.push("у базы уже есть задание в работе")
-  return '<small class="'+(copy.warning || terminate ? "impact-warning" : "")+'">'+esc(text.join(" · "))+'</small>'
-}
-function updateSummary(base) {
-  const versions=[base.config_version && !base.config_error ? "Версия "+base.config_version : "Версия не подтверждена"]
-  if (base.its_release_version && !base.config_error) versions.push("ИТС "+base.its_release_version)
-  if (base.max_version) versions.push("Предел "+base.max_version)
-  return '<small>'+esc(versions.join(" · "))+'</small>'+updateImpact(base)
+  const copy=preUpdateCopy(base,policy,plan?.backup)
+  const row=(label,value,warn=false)=>'<div><dt>'+label+'</dt><dd'+(warn ? ' class="impact-warning"' : "")+'>'+esc(value)+'</dd></div>'
+  const current=plan?.current || (!base.config_error && base.config_version) || "Не подтверждена"
+  const destination=plan ? plan.route?.at(-1) || plan.target : base.its_release_version
+  const steps=plan?.route?.length ?? base.its_release_steps
+  return '<dl class="impact-list">'+row("Версия",current)+
+    (destination ? row(plan ? "Цель плана" : "Доступно на ИТС",destination) : "")+
+    (base.max_version ? row("Предел",base.max_version) : "")+
+    row(plan ? "Переходов" : "По данным ИТС",steps==null ? "Маршрут не проверен" : "Переходов · "+steps)+
+    row("Резервирование",[copy.text,copy.missing].filter(Boolean).join(" · "),copy.warning)+
+    row("Сеансы",terminate ? "Возможно принудительное завершение сеансов" : "Возможна временная блокировка работы",terminate)+
+    row("БСП",(plan?.bsp ?? (base.run_bsp && policy.bsp_mode!=="none")) ? "После последнего релиза" : "Вручную или не требуется")+
+    row("Автооткат",(plan?.backup?.rollback ?? policy.rollback) ? "Включён" : "Отключён")+'</dl>'
 }
 function updateChoices() {
-  return '<div class="update-options"><p>При запуске диспетчер сам выберет маршрут и применит обновления. Чтобы сначала проверить переходы, подготовьте план.</p>'+
-    btn("Подготовить план","preview-update","report")+'</div>'+updateResetNotice
+  return '<p class="sub">Подготовьте план для проверки переходов. При постановке в очередь без плана Диспетчер выберет маршрут автоматически.</p>'+updateResetNotice
 }
 async function prepareUpdates(baseIds) {
   if (pending || !baseIds.length) return
@@ -2745,14 +2868,14 @@ async function prepareUpdates(baseIds) {
         (plan ? '<p class="sub">'+esc(plan.source)+(plan.target ? ' Цель ИТС '+esc(plan.target)+'.' : "")+'</p>'+
           (plan.route.length ? '<p class="sub">Платформа '+esc(plan.platform)+
             (plan.requirements.length ? " · Требования поставок "+esc(plan.requirements.join(", ")) : "")+
-            " · БСП "+(plan.bsp ? "после последнего релиза" : "вручную или не требуется")+".</p>" :
-            '<p class="sub">'+esc(job.message)+'</p>') : "")+(base && included ? updateImpact(base,plan.backup) : "")+'</li>'
+            ".</p>" :
+            '<p class="sub">'+esc(job.message)+'</p>') : "")+(base && included ? updateSummary(base,plan) : "")+'</li>'
     }).join("")
     const form = ready.length ? '<form class="form" data-form="apply-plan">'+ready.map(({job})=>
       '<input type="hidden" name="base_id" value="'+esc(job.base_id)+'"><input type="hidden" name="preview_id" value="'+esc(job.id)+'">').join("")+
       updateResetNotice+
       '<label class="risk-check"><input name="confirm" type="checkbox" required><span>Подтверждаю переходы для баз с пометкой «К обновлению» ('+ready.length+' из '+ids.length+').</span></label>'+
-      '<div>'+manual+'</div>'+actions("Обновить")+'</form>' : '<div class="form-actions">'+manual+'</div>'
+      '<div>'+manual+btn("Пересчитать план","replan","refresh","",baseIds.join(","))+'</div>'+actions("Обновить")+'</form>' : '<div class="form-actions">'+manual+'</div>'
     openModal("План обновления",'<ul class="report-list update-plan">'+list+'</ul>'+form)
   } catch (error) {
     if (modal.open && generation===modalGeneration) $("#plan-progress").textContent=error.message
@@ -2824,19 +2947,33 @@ function operationForm(baseId,actionId,packageId="",extension="") {
   const checkInfo=actionId==="check" ? '<p>Диспетчер проверит доступ к базе и прочитает название и версию конфигурации.</p>' :
     actionId==="check_support" ? '<p>Диспетчер проверит режим поддержки основной конфигурации и конфигурации БД на временных копиях.</p>' : ""
   const publication=publicationActions.includes(actionId) ? publicationOf(base) : null
+  const fileUpdate=actionId==="update" || actionId==="load_cf"
+  if (fileUpdate && packageId && !idOf(packages,packageId)) {
+    manualUpdateForm(baseId,actionId)
+    $("#form-error").textContent=actionId==="load_cf" ? "Для полной замены нужен файл CF." : "Выберите файл CFU или CF."
+    $("#form-error").hidden=false
+    return
+  }
+  const policies=state.update_policies || {}
+  const review=({...state.update_defaults,...policies["group:"+base.update_group],...policies["base:"+base.id]}).modified==="review"
+  const applyMode=fileUpdate ? '<label>Применение изменений<select name="apply_mode">'+
+    '<option value="standard">Сразу обновить конфигурацию БД</option>'+
+    '<option value="review"'+(review ? " selected" : "")+'>Подготовить и показать различия до применения</option>'+
+    '</select><small>Во втором режиме для завершения откройте «Конфигурация → Применить к базе данных».</small></label>' : ""
   const approval=actionId==="update_latest" ? '<input type="hidden" name="confirm" value="true">' : action.mutation ?
     '<label class="risk-check"><input type="checkbox" name="confirm" required><span>'+
     esc((["load_cf","restore_support"].includes(actionId) ? "Подтверждаю полную замену конфигурации" : "Подтверждаю операцию «"+action.label+"»")+
       " для базы «"+base.name+"».")+'</span></label>' : ""
   openModal(action.label+" · "+base.name,
     '<form class="form" data-form="run"><input name="base_id" type="hidden" value="'+esc(baseId)+'">'+
-    '<input name="action" type="hidden" value="'+esc(actionId)+'">'+checkInfo+operationImpact(base,action)+
+    '<input name="action" type="hidden" value="'+esc(actionId)+'">'+checkInfo+(actionId==='update_latest' ? updateRisks([base]) : operationImpact(base,action))+
     (support ? '<p>Диспетчер сначала проверит режим поддержки. Если потребуется восстановление, основная конфигурация будет заменена поставкой того же релиза. Доработки основной конфигурации будут отменены.</p>' : "")+
-    (publication ? publicationSummary(publication) : "")+packageField+extensionField+
+    (publication ? publicationSummary(publication) : "")+packageField+extensionField+applyMode+
+    (actionId==="commit_config" ? '<p>В базу данных будут внесены все сохранённые изменения основной конфигурации. Может потребоваться реструктуризация данных.</p>' : "")+
     (actionId==="send_archives" ? archiveSendFields() : "")+
     (actionId==="update_latest" ? '<div class="update-target"><strong>'+esc(base.connection)+'</strong>'+updateSummary(base)+'</div>'+updateChoices() :
       ["update","load_cf","auto_update","update_chain","update_repository"].includes(actionId) ? updateResetNotice : "")+approval+
-    (packageField && !packages.length ? '<p>Подходящих файлов нет.</p>' : "")+actions("Поставить в очередь")+'</form>')
+    (packageField && !packages.length ? '<p>Подходящих файлов нет.</p>' : "")+(actionId==="update_latest" ? quickUpdateActions() : actions("Поставить в очередь"))+'</form>')
   if (packageField && !packages.length) $('[type="submit"]',modal).disabled=true
 }
 function batchOperationForm(action,baseIds) {
@@ -2847,14 +2984,14 @@ function batchOperationForm(action,baseIds) {
   const fields = bases.map((b) => '<input type="hidden" name="base_ids" value="' + esc(b.id) + '">').join("")
   const list = bases.map(b=>"<li><strong>"+esc(b.name)+"</strong><small>"+esc(b.connection)+"</small>"+
     (updating ? updateSummary(b) : operationImpact(b,idOf(state.actions,action)))+"</li>").join("")
-  openModal(updating ? "Обновить выбранные базы" : "Архивировать выбранные базы",
+  openModal(updating ? "Обновить выбранные базы" : "Создать резервные копии",
     '<form class="form" data-form="batch"><input type="hidden" name="action" value="'+esc(action)+'">'+
-    fields + '<fieldset><legend>Отмеченные базы (' + bases.length + ')</legend><ul class="batch-bases">' +
+    fields + (updating ? updateRisks(bases) : '') + '<fieldset><legend>Отмеченные базы (' + bases.length + ')</legend><ul class="batch-bases">' +
     list + '</ul></fieldset>'+
     (selected.size>bases.length ? '<p class="sub">В эту операцию входят только отмеченные базы 1С 8.</p>' : "")+
     (updating ? updateChoices()+
       '<input type="hidden" name="confirm" value="true">' : "")+
-    actions("Поставить в очередь")+"</form>")
+    (updating ? quickUpdateActions() : actions("Поставить в очередь"))+"</form>")
 }
 
 const batchBackups=new Map()
@@ -3019,6 +3156,10 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
         <div class="formcols"><label>Название расписания<input name="name" maxlength="150" value="${esc(schedule?.name)}" placeholder="По названиям операций"></label>
           <label>Повторов после ошибки<input name="retries" type="number" min="0" max="3" required value="${schedule?.retries || 0}"></label></div>
         <small data-retry-info></small>
+        <fieldset><legend>Базы</legend>
+          <input type="search" data-schedule-search aria-label="Найти базу для расписания" placeholder="Найти базу" autocomplete="off">
+          <div class="schedule-list"><label class="schedule-all"><input type="checkbox" data-schedule-all>Выбрать все показанные</label>
+          ${rows}<p class="sub" data-schedule-empty hidden>Подходящих баз нет.</p></div></fieldset>
         <div role="group" aria-labelledby="schedule-operations-heading">
           <div class="schedule-operations-header">
             <h3 id="schedule-operations-heading">Операции по порядку</h3>
@@ -3037,10 +3178,6 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
             <input name="time" type="time" required aria-labelledby="schedule-time-label" aria-describedby="schedule-server-clock"
               value="${esc(schedule?.time || "03:00")}">
           </label></div>
-        <fieldset><legend>Базы</legend>
-          <input type="search" data-schedule-search aria-label="Найти базу для расписания" placeholder="Найти базу" autocomplete="off">
-          <div class="schedule-list"><label class="schedule-all"><input type="checkbox" data-schedule-all>Выбрать все показанные</label>
-          ${rows}<p class="sub" data-schedule-empty hidden>Подходящих баз нет.</p></div></fieldset>
 
         ${state.service_mode ? "" : `<label class="schedule-windows"><input name="confirm_windows" type="checkbox"${checked(schedule?.windows)}>
           <span>Запускать через Планировщик Windows<small>Требуется включённый компьютер с открытым сеансом пользователя.</small></span></label>`}
@@ -3050,7 +3187,7 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
       <div class="schedule-footer"><div class="schedule-preview" aria-live="polite">
         <strong data-schedule-preview></strong><small id="schedule-server-clock" data-schedule-clock></small>
         <span data-schedule-warning hidden>Сегодня нового запуска по этому расписанию не будет.</span></div>
-        <p data-schedule-summary role="status"></p>${actions("Сохранить расписание")}</div>
+        <p data-schedule-summary role="status"></p><div data-schedule-conflicts></div>${actions("Сохранить расписание")}</div>
     </form>`)
   const form=$(".schedule-editor",modal)
   const search=$("[data-schedule-search]",form)
@@ -3122,6 +3259,8 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
     const baseLabel=chosen.length ? names+(chosen.length>2 ? " и ещё "+(chosen.length-2) : "") : "Базы не выбраны"
     $("[data-schedule-summary]",form).textContent=[sequence.map(step=>step.action ? scheduleActionName(step.action) : "Выберите операцию").join(" → "),
       dayLabel+(form.elements.time.value ? " в "+form.elements.time.value : ""),baseLabel].join(" · ")
+    $("[data-schedule-conflicts]",form).innerHTML=conflictText({id:schedule?.id,enabled:true,
+      time:form.elements.time.value,days:days.map(d=>Number(d.value)),base_ids:chosen.map(i=>i.value)},scheduleEntries())
   }
   form.addEventListener("input",event=>{
     if (event.target===all) {
@@ -3151,6 +3290,7 @@ function groupScheduleForm(schedule=null,preselected=selectedBaseIds) {
   form.addEventListener("click",event=>{
     const button=event.target.closest("button")
     if (!button) return
+    if (button.matches("[data-days],[data-schedule-add],[data-step-move],[data-step-remove]")) dirtyModal=true
     if (button.hasAttribute("data-days")) {
       for (const input of dayInputs) input.checked=button.dataset.days.includes(input.value)
       sync()
@@ -3286,6 +3426,8 @@ function reportContent(result) {
     (archiveProgress(j,true) ? '<div class="report-block archive-progress">'+archiveProgress(j,true)+'</div>' : "") +
     result.content +
     '<div class="report-block actions">'+
+    (idOf(state.bases,j.base_id)?.pending_config===j.id ?
+      btn("К применению конфигурации","base-config","packages","",j.base_id) : "")+
     (canRetry ? btn("Повторить доставку", "retry-delivery", "refresh", "", j.id) : "") +
     (j.maintenance_recovery ? btn("Восстановить параметры обслуживания","restore-maintenance","refresh","",j.id) : "") +
     (j.empty_target ? btn("Повторить создание базы","retry-target","refresh","",j.id) :
@@ -3408,7 +3550,7 @@ document.addEventListener("click", async (ev) => {
   const b = ev.target.closest("[data-cmd]")
   if (!b) {
     const row = ev.target.closest("[data-report-id]")
-    if (row && getSelection()?.isCollapsed !== false) getReport(row.dataset.reportId)
+    if (row && !ev.target.closest('details') && getSelection()?.isCollapsed !== false) getReport(row.dataset.reportId)
     return
   }
   if (b.disabled) return
@@ -3448,16 +3590,22 @@ document.addEventListener("click", async (ev) => {
       render()
       void refresh()
       break
+    case "fold-run":
+      if (foldedRuns.has(id)) foldedRuns.delete(id)
+      else foldedRuns.add(id)
+      render()
+      break
     case "history-older": {
+      const query=journalQuery
       const base=jobsBaseId
       const filter=jobsFilter
       const previous=olderJobPages.at(-1)
-      const last = (previous?.jobs || (base || filter ? baseJournal?.jobs : state.jobs))?.at(-1)
+      const last = (previous?.jobs || (base || filter || journalQuery ? baseJournal?.jobs : state.jobs))?.at(-1)
       if (!last) break
       b.disabled = true
       try {
         const older=await api(historyPath(base,last.id))
-        if (page==="jobs" && jobsBaseId===base && jobsFilter===filter && olderJobPages.at(-1)===previous) {
+        if (page==="jobs" && jobsBaseId===base && jobsFilter===filter && query===journalQuery && olderJobPages.at(-1)===previous) {
           olderJobPages.push({...older,before:last.id,received_at:state.server_now})
           render()
         }
@@ -3482,6 +3630,11 @@ document.addEventListener("click", async (ev) => {
         openModal("Публикация · "+base.name,publicationTools(base))
         observePublication(base)
       }
+      break
+    }
+    case "base-config": {
+      const base=idOf(state.bases,id)
+      if (base && supportsBatch(base)) configurationForm(base)
       break
     }
     case "base-maintenance":
@@ -3570,6 +3723,8 @@ document.addEventListener("click", async (ev) => {
       await refresh(true)
       break
     case "close":
+      if (dirtyModal && !allowDiscardModal()) { ev.preventDefault(); break }
+      dirtyModal=false
       closeModal()
       break
     case "base":
@@ -3601,6 +3756,10 @@ document.addEventListener("click", async (ev) => {
       if (base) baseOverview(base)
       break
     }
+    case "registry-view": editRegistry(); break
+    case "column-left":
+    case "column-right": moveColumn(b); dirtyModal=true; break
+    case "registry-defaults": editRegistry(registryPreferences()); dirtyModal=true; break
     case "registry-scope":
       registryScope=id
       render()
@@ -3805,7 +3964,7 @@ document.addEventListener("click", async (ev) => {
       operationForm(id,"send_archives")
       break
     case "base-operation":
-      if (["apply_patch","restore_support"].includes(b.dataset.action)) manualUpdateForm(id,b.dataset.action)
+      if (["apply_patch","restore_support","load_cf"].includes(b.dataset.action)) manualUpdateForm(id,b.dataset.action)
       else operationForm(id,b.dataset.action)
       break
     case "read-base":
@@ -3814,6 +3973,7 @@ document.addEventListener("click", async (ev) => {
     case "update-base":
       operationForm(id,"update_latest")
       break
+    case "replan": await prepareUpdates(id.split(","));break
     case "preview-update": {
       const values=new FormData(b.form)
       await prepareUpdates(values.getAll("base_id").concat(values.getAll("base_ids")))
@@ -3843,6 +4003,7 @@ document.addEventListener("click", async (ev) => {
       selectedBaseIds.clear()
       render()
       break
+    case "week-view": weeklyView=!weeklyView;render();break
     case "schedule":
       groupScheduleForm()
       break
@@ -3912,8 +4073,7 @@ document.addEventListener("click", async (ev) => {
       break
     }
     case "cancel-job":
-      await immediate("/api/jobs/cancel","Операция отменена.",{id})
-      if (modalReport===id) await getReport(id,true)
+      await confirmCancellation(id)
       break
     case "stop-job": {
       const j=reportJob?.id===id ? reportJob : idOf(state.jobs,id) || idOf(baseJournal?.jobs || [],id) ||
@@ -3993,10 +4153,17 @@ document.addEventListener("change", (ev) => {
       : [target]
     for (const input of inputs) {
       const id = input.dataset.selectBase
+      input.checked=target.checked
       if (target.checked) selectedBaseIds.add(id)
       else selectedBaseIds.delete(id)
     }
-    render()
+    if (registryScope==="selected") render()
+    else {
+      replaceContent($("#selection-tools"),selectionToolbar())
+      rendered.delete($("#content"))
+      rendered.delete($("#base-rows"))
+      syncSelectVisibleBases()
+    }
   }
   if (target.id==="restore-mode") {
     const newTarget=$("#restore-target")
@@ -4023,8 +4190,8 @@ document.addEventListener("change", (ev) => {
   if (ev.target.id === "pause-mode") updatePauseMode()
   if (ev.target.name==="kind" && ["add-sql","edit-sql"].includes(ev.target.form?.dataset.form))
     updateSqlProfileFields(ev.target.form)
-  if (target.id==="job-filter") location.hash=journalRoute(jobsBaseId,target.value)
-  if (target.id==="job-base") location.hash=journalRoute(target.value,jobsFilter)
+  if (target.id==="job-filter" || target.id==="job-base")
+    location.hash=journalRoute($("#job-base").value,$("#job-filter").value,journalCriteria())
   if (target.id==="settings-jump") location.hash=target.value
 })
 function setMutationConfirmation(field,active) {
@@ -4106,6 +4273,14 @@ document.addEventListener("submit", async (ev) => {
     if (name==="publication-batch-settings")
       body.bases=values.getAll("base_ids").map(base_id=>({base_id,alias:values.get("alias:"+base_id)}))
   }
+  if (name==="run" && body.apply_mode) {
+    body.override={modified:body.apply_mode}
+    delete body.apply_mode
+  }
+  if (name==="application-schedule") {
+    body.days=values.getAll("days").map(Number)
+    body.enabled=form.elements.enabled.checked
+  }
   if (name === "settings") {
     if (form.elements.autostart) body.autostart=form.elements.autostart.checked
     for (const key of ["job_workers","retain_count","retain_weeks","retain_months","retain_quarters","retain_years"])
@@ -4140,6 +4315,7 @@ document.addEventListener("submit", async (ev) => {
     "add-archive": "/api/archive-storages",
     "edit-archive": "/api/archive-storages/edit",
     "remove-archive": "/api/archive-storages/remove",
+    "application-schedule": "/api/application/schedule",
     "install-service": "/api/application/service/install",
     "remove-service": "/api/application/service/remove",
     "import-backup": "/api/backups/import",
@@ -4159,8 +4335,10 @@ document.addEventListener("submit", async (ev) => {
     settings: "/api/settings",
     package: "/api/packages",
     "stop-job": "/api/jobs/stop",
+    "cancel-queued": "/api/jobs/cancel",
   }
   const messages = {
+    "cancel-queued": "Операция отменена.",
     "publication-settings": "Настройки публикации сохранены.",
     "remove-publication": "Настройки публикации отвязаны.",
     "add-publication-server": "Профиль веб-сервера добавлен.",
@@ -4289,6 +4467,9 @@ document.addEventListener("submit", async (ev) => {
     submit.textContent = original
   }
 })
+setupAppearance()
+if (typeof registryFilter.search==="string") searchText=registryFilter.search
+if (["all","active","attention","updates"].includes(registryFilter.scope)) registryScope=registryFilter.scope
 navigate()
 refresh(true)
 function pollView() {
@@ -4298,7 +4479,7 @@ function pollView() {
     if (modalReport !== null && !reportLoading) void getReport(modalReport,true)
     return
   }
-  if (!connected || ["bases", "jobs", "schedules", "mcp"].includes(page)) void refresh()
+  if (!connected || ["bases", "jobs", "schedules", "mcp", "settings/application"].includes(page)) void refresh()
 }
 document.addEventListener("visibilitychange",pollView)
 let pollTick=0

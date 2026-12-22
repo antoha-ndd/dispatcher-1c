@@ -174,7 +174,7 @@ class MCPAccessTests(unittest.TestCase):
         observer = self.dispatcher_token(["get_dispatcher_settings", "list_archive_storages"])
         password = "test-password-for-mcp"
         self.call_dispatcher(admin, "set_dispatcher_settings", delivery=str(self.root / "archives"), confirm=True)
-        self.call_dispatcher(admin, "set_dispatcher_settings", job_workers=3, confirm=True)
+        self.call_dispatcher(admin, "set_dispatcher_settings", job_workers=3, mssql_compression=True, confirm=True)
         self.call_dispatcher(admin, "set_dispatcher_backup_policy", backup_method="sql", confirm=True)
         self.call_dispatcher(admin, "set_dispatcher_update_policy", scope="global", confirm=True,
                              values=dict(its_login="its-user", its_password=password))
@@ -182,6 +182,7 @@ class MCPAccessTests(unittest.TestCase):
                              settings=dict(name="Cluster", host="cluster.example"), confirm=True)
         result = self.call_dispatcher(observer, "get_dispatcher_settings")
         self.assertEqual(result["settings"]["job_workers"], 3)
+        self.assertIs(result["settings"]["mssql_compression"], True)
         self.assertEqual(result["settings"]["delivery"], str(self.root / "archives"))
         self.assertEqual(result["backup_defaults"]["backup_method"], "sql")
         self.assertEqual(result["update_policy"]["its_login"], "its-user")
@@ -348,6 +349,78 @@ class MCPAccessTests(unittest.TestCase):
                               arguments=dict(base_id=self.alpha, name="Загрузка курсов валют"))
             self.assertFalse(result.get("isError"), result)
             com.assert_called_once()
+
+    def test_data_writes_require_selected_tool_base_and_confirmation(self):
+        doc = dict(source="Документ.Order", item_id=str(uuid4()))
+        examples = {
+            "write_infobase_object": dict(source="Документ.Order", create=True, fields={"Номер":"private"}),
+            "create_document": dict(source="Документ.Order", fields={"Номер":"private"}),
+            "update_document": dict(doc, fields={"Номер":"private"}),
+            "post_document": doc,
+            "unpost_document": doc,
+            "write_tabular_section": dict(doc, table="Lines", rows=[{"Note":"private"}]),
+            "write_register_records": dict(source="РегистрСведений.Status", rows=[{"Note":"private"}]),
+            "set_infobase_constant": dict(source="Константа.Value", value="private"),
+        }
+        grants = {self.alpha:["data_write"], self.beta:["data_read"]}
+        legacy = self.access(self.desk.post("/api/mcp/tokens", dict(owner="Legacy", grants=grants)))
+        self.assertFalse(examples.keys() & self.tool_names(legacy))
+        token = self.dispatcher_token(list(examples), grants)
+        self.assertEqual(self.tool_names(token), examples.keys())
+        with (
+            patch("mcp_server.engine.com_credentials", return_value={"connection":"test"}),
+            patch("mcp_server.com_bridge.call", return_value={"ok":True}) as com,
+            patch.object(self.desk.designer, "local_operation", wraps=self.desk.designer.local_operation) as lease,
+        ):
+            for name, args in examples.items():
+                with self.subTest(name=name):
+                    self.assertFalse(mcp_server.TOOLS[name]["annotations"]["readOnlyHint"])
+                    self.assertTrue(mcp_server.TOOLS[name]["annotations"]["destructiveHint"])
+                    self.call_dispatcher(legacy, name, denied=True, base_id=self.alpha, confirm=True, **args)
+                    self.call_dispatcher(token, name, denied=True, base_id=self.beta, confirm=True, **args)
+                    for confirm in ({}, {"confirm":False}, {"confirm":1}, {"confirm":"true"}):
+                        self.call_dispatcher(token, name, denied=True, base_id=self.alpha, **confirm, **args)
+                    self.call_dispatcher(token, name, base_id=self.alpha, confirm=True, **args)
+                    self.assertEqual(com.call_args.args[1], "mcp_" + name)
+                    self.assertEqual(com.call_args.kwargs["source"], args["source"])
+            self.assertEqual(lease.call_count, len(examples))
+            self.assertEqual(com.call_count, len(examples))
+        with self.desk.db() as db:
+            targets = {row[0] for row in db.execute("SELECT target FROM mcp_journal WHERE status='success' AND target<>''")}
+        self.assertEqual(targets, {args["source"] for args in examples.values()})
+
+    def test_post_permission_is_separate_and_does_not_allow_edits(self):
+        token = self.dispatcher_token(["post_document"], {self.alpha:["data_write"]})
+        self.assertEqual(self.tool_names(token), {"post_document"})
+        args = dict(base_id=self.alpha, source="Документ.Order", item_id=str(uuid4()), confirm=True)
+        with patch("mcp_server.com_bridge.call") as com:
+            for name, extra in [
+                ("update_document", dict(fields={"Номер":"001"})),
+                ("unpost_document", {}),
+                ("write_tabular_section", dict(table="Lines", rows=[])),
+                ("post_document", dict(fields={"Номер":"001"})),
+                ("post_document", dict(source="Справочник.Order")),
+                ("post_document", dict(posting_mode="invalid")),
+            ]:
+                self.call_dispatcher(token, name, denied=True, **(args | extra))
+            com.assert_not_called()
+
+    def test_uncertain_create_reports_generated_uuid_and_releases_base(self):
+        name = "write_infobase_object"
+        token = self.dispatcher_token([name], {self.alpha:["data_write"]})
+        with (
+            patch("mcp_server.engine.com_credentials", return_value={"connection":"test"}),
+            patch("mcp_server.com_bridge.call", side_effect=mcp_server.com_bridge.OutcomeUnknown("timeout")) as com,
+        ):
+            error = self.call_dispatcher(token, name, denied=True, base_id=self.alpha, confirm=True,
+                                         source="Документ.Order", create=True, fields={"Номер":"private"})
+            self.assertIn(com.call_args.kwargs["item_id"], error)
+            self.assertNotIn("private", error)
+            com.assert_called_once()
+        with self.desk.db() as db:
+            self.assertEqual(db.execute("SELECT status FROM mcp_journal WHERE action=?", (name,)).fetchone()[0],
+                             "uncertain")
+            self.assertIsNone(db.execute("SELECT 1 FROM designer_reservations WHERE base_id=?", (self.alpha,)).fetchone())
 
     def test_scopes_are_checked_for_each_base_and_audited(self):
         issued = self.desk.post("/api/mcp/tokens", dict(owner="Analyst", grants={

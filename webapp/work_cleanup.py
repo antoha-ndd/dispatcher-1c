@@ -1,4 +1,5 @@
 """Retention for Dispatcher-owned working files."""
+from contextlib import contextmanager
 from datetime import datetime
 from logging import LogRecord, INFO
 from logging.handlers import RotatingFileHandler
@@ -7,6 +8,8 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import tempfile
+import threading
 
 
 DAY = 86400
@@ -19,18 +22,98 @@ APPLICATION_STAGE_AGE = 7 * DAY
 PLATFORM_STAGE_AGE = 30 * DAY
 SERVER_LOG_LIMIT = 8 * 1024 * 1024
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
-TEMP_DIRECTORIES = re.compile(r"(?:(?:input|remote-input|applied-config|metadata|patches)-|tmp)[a-z0-9_]{8}")
+TEMP_DIRECTORIES = re.compile(r"(?:(?:input|remote-input|applied-config|metadata|patches|support-check|support-snapshot|support-files)-|tmp)[a-z0-9_]{8}")
 REMOTE_INPUT = re.compile(r"remote-input-[a-z0-9_]{8}")
 STARTUP_TEMP = re.compile(r"(?:dispatcher-config|publication)-[a-z0-9_]{8}")
 TEMP_FILES = re.compile(
     r"(?:[\w-]+-context\.json|writing-[\w.-]+\.(?:dt|cf)|"
     r"repository-(?:[0-9]+\.cf|history\.txt)|EF_[A-Za-z0-9_]+\.(?:cfe|zip)|"
-    r"[\w.-]+\.zip\.partial|bsp-monitor\.partial|report\.partial|publication-recovery\.tmp)"
+    r"[\w.-]+\.zip\.partial|legacy\.partial|bsp-monitor\.partial|report\.partial|publication-recovery\.tmp)"
 )
 REPORT_FILES = {"operation.txt", "progress.jsonl", "report.json", "bsp-monitor.json"}
 LEGACY_COMPARISON = re.compile(
     r"(?:[\w-]+-compare|check-alternative-route|check-config-state|review-current-state|verify-db-config-reset)\.txt"
 )
+
+
+PLATFORM_TEMP = re.compile(r"(?:designer|client|com)-[a-z0-9_]{8}")
+PLATFORM_RESERVE = 2 * 1024**3
+_platform_root = None
+_platform_lock = threading.Lock()
+_active_temp = set()
+
+
+def configure_platform_temp(data):
+    # Called once, under the exclusive profile lock, before starting any worker.
+    global _platform_root
+    _platform_root = data.resolve() / "platform-temp"
+
+
+def check_platform_space(directory):
+    free = shutil.disk_usage(directory).free
+    if free < PLATFORM_RESERVE:
+        raise ValueError(f"Недостаточно места для запуска 1С в {directory}. "
+                         f"Свободно {free // 1024**2} МиБ, резерв {PLATFORM_RESERVE // 1024**2} МиБ.")
+
+
+def check_compare_space():
+    # ConfigCacheStorage lives outside TEMP and can be shared with interactive
+    # 1C clients. Budget an extra 20% of the current caches, never delete them.
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return
+    root = Path(local) / "1C" / "1cv8"
+    if not local_directory(root):
+        return
+    total = 0
+    for folder in directories(root, re.compile(r"[0-9a-fA-F-]{36}")):
+        if local_directory(folder / "Config"):
+            info = local_stat(folder / "Config" / "ConfigCacheStorage")
+            if info and stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    free = shutil.disk_usage(root).free
+    required = PLATFORM_RESERVE + total // 5
+    if free < required:
+        raise ValueError(f"Сравнение конфигураций остановлено до запуска. Кэш 1С в {root} занимает "
+                         f"{total // 1024**2} МиБ. Свободно {free // 1024**2} МиБ, нужно {required // 1024**2} МиБ.")
+
+
+@contextmanager
+def platform_temp(kind):
+    """Own only the disposable TEMP of this invocation, never a user's 1C profile."""
+    root = _platform_root
+    if root is not None:
+        root.mkdir(exist_ok=True)
+        if not local_directory(root):
+            raise ValueError("Недопустимый каталог временных файлов платформы.")
+        check_platform_space(root)
+        local = os.environ.get("LOCALAPPDATA")
+        if local and Path(local).drive.casefold() != root.drive.casefold():
+            check_platform_space(local)
+    with _platform_lock:
+        path = Path(tempfile.mkdtemp(prefix=kind+"-", dir=root))
+        _active_temp.add(path)
+    try:
+        yield path, dict(os.environ, TEMP=str(path), TMP=str(path))
+    finally:
+        try:
+            if local_directory(path):
+                shutil.rmtree(path)
+        except OSError:
+            # A child or antivirus may still hold a handle. Retry on the next sweep.
+            pass
+        finally:
+            with _platform_lock:
+                _active_temp.discard(path)
+
+
+def sweep_platform_temp(data, current):
+    root = data.resolve() / "platform-temp"
+    for path in directories(root, PLATFORM_TEMP):
+        with _platform_lock:
+            if path in _active_temp:
+                continue
+        remove_old(path, current - CHECK_INTERVAL, directory=True)
 
 
 def local_stat(path):

@@ -310,7 +310,7 @@ def rac(platform,access,entity,action,*parameters,timeout=45,base=None):
     if not exe.is_file() or not endpoint:
         raise ValueError("Для резерва включите RAS в разделе «Серверы 1С» и выберите платформу с rac.exe.")
     args=[str(exe),entity,action,*parameters]
-    if access["user"] and entity!="cluster":
+    if access["user"] and (entity not in ("cluster","agent") or entity=="cluster" and action=="admin"):
         args.extend(["--cluster-user="+access["user"],"--cluster-pwd="+access["password"]])
     password=""
     if base and base["user"]:
@@ -326,12 +326,12 @@ def rac(platform,access,entity,action,*parameters,timeout=45,base=None):
         except UnicodeDecodeError:
             return payload.decode("cp866",errors="replace")
     if result.returncode:
-        details=decode(result.stderr or result.stdout)[-1200:].strip()
-        codes=[arg.removeprefix("--permission-code=") for arg in parameters if arg.startswith("--permission-code=")]
+        details=decode(result.stderr or result.stdout).strip()
+        codes=[arg.partition("=")[2] for arg in parameters if arg.startswith(("--permission-code=","--agent-pwd=","--pwd=","--db-pwd="))]
         for secret in (access["password"],password,*codes):
             if secret:
                 details=details.replace(secret,"••••")
-        raise ValueError(f"RAS: {entity} {action}. {details or result.returncode}")
+        raise ValueError(f"RAS: {entity} {action}. {details[-1200:] or result.returncode}")
     return [{key:value.strip().strip('"') for key,value in
              re.findall(r"^[ \t]*([\w-]+)[ \t]*:[ \t]*([^\r\n]*)",part,re.M)}
             for part in re.split(r"\r?\n[ \t]*\r?\n",decode(result.stdout).strip()) if part.strip()]

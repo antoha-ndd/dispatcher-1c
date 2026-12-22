@@ -21,6 +21,7 @@ ACTIONS = [
     ("load_cf", "Загрузить полный CF с заменой конфигурации"),
     ("check_support", "Проверить поддержку конфигурации"),
     ("restore_support", "Восстановить полную поддержку"),
+    ("compare_config", "Сравнить основную конфигурацию с конфигурацией БД"),
     ("commit_config", "Применить подготовленную конфигурацию БД"),
     ("verify_db", "Тестирование ИБ"),
     ("reindex_db", "Реиндексация ИБ"),
@@ -69,12 +70,12 @@ CONFIRMED_ACTIONS = (*MUTATIONS,*publications.CHANGES)
 NO_SESSION_CHANGES = frozenset({
     "launch", "import_backup", "send_archives", "download_archive", "check",
     "inspect", "publication_check", "find", "plan_update", "download_updates", "download_test",
-    "check_support",
+    "check_support", "compare_config",
 })
 RETRYABLE = frozenset({
     "send_archives", "find", "plan_update", "inspect", "check", "verify_db",
     "download_updates", "download_test", "backup", "backup_zip", "export_cf",
-    "check_support",
+    "check_support", "compare_config",
 })
 
 

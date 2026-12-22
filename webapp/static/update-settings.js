@@ -84,9 +84,12 @@
     const sourceId = !secret && ["base","group"].includes(scope) ? id + "-source" : ""
     const input = control(spec, value, scope, id, [helpId,sourceId].filter(Boolean).join(" "), own)
     return '<div class="up-field" data-up-key="' + escape(spec.key) + '" data-up-kind="' + escape(spec.kind) +
-      '" data-up-own="' + (own ? "1" : "0") + '">' +
+      '" data-up-default="'+escape(secret ? "" : displayValue(spec.default,spec.kind))+'" data-up-own="' + (own ? "1" : "0") + '">' +
       '<div class="up-description"><label class="up-label" for="' + id + '">' + escape(spec.label) + "</label>" +
-      (helpId ? '<small class="up-help" id="' + helpId + '">' + escape(notes.join(" ")) + "</small>" : "") +
+      (helpId ? (notes.join(" ").length>115 ? '<details class="policy-help"><summary>Подробнее</summary>' : "")+
+        '<small class="up-help" id="' + helpId + '">' + escape(notes.join(" ")) + "</small>"+
+        (notes.join(" ").length>115 ? "</details>" : "") : "") +
+      '<small class="up-origin"></small>' +
       '</div><div class="up-value">' + (picker ? window.pathControl(input,picker) : input) +
       (sourceId ? '<small class="up-source" data-up-source id="' + sourceId + '"></small>' : "") + '</div></div>'
   }
@@ -115,9 +118,22 @@
       '</span><span class="up-count" aria-hidden="true">' + rows.length + '</span></summary>' +
       '<div class="up-rows">' + rows.join("") + '</div></details>').join("")
     return '<section class="update-settings" data-update-settings="' + scope + '">' + search +
+      '<label class="risk-check up-only"><input type="checkbox" data-up-only>Только изменённые</label>'+
       '<p class="up-note" data-up-result role="status"></p><div class="up-sections">' + sections + '</div></section>'
   }
 
+  function updateOrigin(field) {
+    const input=field.querySelector("[data-up-control]")
+    const scope=field.closest("[data-update-settings]").dataset.updateSettings
+    const dirty=input.value!==initial(input) || field.querySelector("[data-up-clear]")?.checked
+    const own=field.dataset.upKind!=="secret" && (scope==="global" ? input.value!==field.dataset.upDefault : input.value!=="")
+    field.dataset.modified=dirty || own ? "yes" : "no"
+    const origin=field.querySelector(".up-origin")
+    origin.textContent=(dirty ? "Изменено · " : "")+(scope==="global" ? "Общие настройки" :
+      own ? (scope==="base" ? "Эта база" : "Эта группа") : field.dataset.upKind==="secret" ? "Пароль" : "Наследование")
+    const inherited=field.querySelector("[data-up-source]")
+    if (inherited) inherited.hidden=own
+  }
   function showInheritance(root, schema, globalValues, groupValues, groupName) {
     if (!root) return
     const definitions = new Map(schema.map(spec => [spec.key, spec]))
@@ -133,6 +149,7 @@
       if (spec.kind === "choice") label = spec.choices.find(item=>item.value===value)?.label || label
       sourceNote.textContent = source + " · " + (label || "не задано")
     }
+    for (const field of root.querySelectorAll("[data-up-key]")) updateOrigin(field)
   }
 
   function tabs(id, groups, label) {
@@ -161,7 +178,9 @@
   function filter(root) {
     const words = normalize(root.querySelector("[data-up-search]").value.trim()).split(/\s+/).filter(Boolean)
     const groups = [...root.querySelectorAll(".up-section")]
-    if (words.length && !beforeSearch.has(root))
+    const only=root.querySelector("[data-up-only]").checked
+    const filtering=words.length || only
+    if (filtering && !beforeSearch.has(root))
       beforeSearch.set(root, new Set(groups.filter(group=>group.open)))
     let total = 0
     for (const group of groups) {
@@ -171,19 +190,21 @@
         const label = field.querySelector(".up-label").textContent
         const help = field.querySelector(".up-help")?.textContent || ""
         const text = normalize(name + " " + label + " " + help + " " + field.dataset.upKey)
-        const match = !field.hasAttribute("data-up-unavailable") && words.every(word => text.includes(word))
+        updateOrigin(field)
+        const match = (!only || field.dataset.modified==="yes") &&
+          !field.hasAttribute("data-up-unavailable") && words.every(word => text.includes(word))
         field.hidden = !match
         if (match) matches++
       }
       group.querySelector(".up-count").textContent = matches
       group.hidden = !matches
-      if (words.length) group.open = !!matches
+      if (filtering) group.open = !!matches
       else if (beforeSearch.has(root)) group.open = beforeSearch.get(root).has(group)
       total += matches
     }
-    if (!words.length) beforeSearch.delete(root)
+    if (!filtering) beforeSearch.delete(root)
     root.querySelector("[data-up-reset]").hidden = !words.length
-    root.querySelector("[data-up-result]").textContent = !words.length ? "" :
+    root.querySelector("[data-up-result]").textContent = !filtering ? "" :
       total ? "Найдено параметров: " + total : "Подходящих параметров нет."
   }
 
@@ -200,8 +221,9 @@
   function reveal(input) {
     const root = input.closest("[data-update-settings]")
     const search = root?.querySelector("[data-up-search]")
-    if (search?.value) {
+    if (search && (search.value || root.querySelector("[data-up-only]").checked)) {
       search.value = ""
+      root.querySelector("[data-up-only]").checked=false
       filter(root)
     }
     // Reveal every enclosing tab and disclosure, including the host base card.
@@ -217,7 +239,11 @@
   document.addEventListener("input", event => {
     const input = event.target
     if (input.matches("[data-up-search]")) filter(input.closest("[data-update-settings]"))
-    if (input.matches("[data-up-control]")) input.setCustomValidity("")
+    if (input.matches("[data-up-only]")) filter(input.closest("[data-update-settings]"))
+    if (input.matches("[data-up-control]")) {
+      input.setCustomValidity("")
+      updateOrigin(input.closest("[data-up-key]"))
+    }
   })
 
   document.addEventListener("change", event => {
@@ -225,6 +251,7 @@
     const input = event.target.closest("[data-up-key]").querySelector("[data-up-control]")
     input.disabled = event.target.checked
     if (input.disabled) input.value = ""
+    updateOrigin(input.closest("[data-up-key]"))
   })
 
   document.addEventListener("keydown", event => {

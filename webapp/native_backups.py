@@ -9,7 +9,7 @@ import job_reports
 import tempfile
 import zipfile
 
-from engine import protect, sha
+from engine import backup_capacity, backup_writer, protect, sha
 
 
 def utility(name):
@@ -135,7 +135,7 @@ def check_connection(base):
     return dict(method=method,ok=True,message=f"Запрос к базе {database} выполнен.")
 
 
-def database_backup(base, folder):
+def database_backup(base, folder, *, destination=None, relative=None):
     if base["kind"] != "server" or base["sql_kind"] not in ("postgres", "mssql"):
         raise ValueError("Выберите подключение к СУБД для серверной базы.")
     host, database = base["sql_host"], base["sql_database"]
@@ -165,27 +165,64 @@ def database_backup(base, folder):
             dump.rename(final)
         return final
 
+    with backup_writer():
+        root = destination or folder
+        return sql_backup(base, folder, root, root / (relative or "database.bak"), options, env, password)
+
+
+def sql_backup(base, folder, root, final, options, env, password):
     share = sql_share_directory(base["sql_share"])
     shared = share / ("dispatcher-" + folder.name + ".bak")
-    final = folder / "database.bak"
+    if not root.is_dir():
+        raise ValueError("Основной каталог копий недоступен.")
+    final.parent.mkdir(parents=True, exist_ok=True)
     if shared.exists() or final.exists():
         raise ValueError("Файл этой копии уже существует.")
+    # A local backup root can be the very same directory as the SQL UNC share.
+    # In that case VERIFYONLY is followed by a rename on the local volume.
+    in_place = share.samefile(root)
+    budget = backup_capacity(share)
+    if not in_place:
+        budget = min(budget, backup_capacity(final.parent))
+        if share.stat().st_dev == final.parent.stat().st_dev:
+            budget //= 2
     escaped_path = str(shared).replace("'", "''")
-    identifier = database.replace("]", "]]")
+    identifier = base["sql_database"].replace("]", "]]")
+    compression = ",COMPRESSION" if base.get("sql_compression") else ""
+    # Use allocated data and log pages plus headroom. Keep the guard and
+    # BACKUP in one sqlcmd batch so RETURN also prevents VERIFYONLY.
     query = (
-        f"BACKUP DATABASE [{identifier}] TO DISK=N'{escaped_path}' WITH COPY_ONLY,CHECKSUM; "
+        f"DECLARE @bytes bigint=(SELECT SUM(CONVERT(bigint,size))*8192 FROM [{identifier}].sys.database_files); "
+        f"IF @bytes IS NULL OR @bytes+@bytes/10+67108864>{budget} "
+        f"BEGIN RAISERROR(N'Недостаточно места для SQL-копии с учётом резерва. "
+        f"Доступно для копии: {budget // 1024**2} МиБ.',16,1); RETURN; END; "
+        f"BACKUP DATABASE [{identifier}] TO DISK=N'{escaped_path}' WITH COPY_ONLY,CHECKSUM{compression}; "
         f"RESTORE VERIFYONLY FROM DISK=N'{escaped_path}' WITH CHECKSUM;"
     )
     cmd = [utility("sqlcmd"),"-b","-x","-r","1",*options]
-    job_reports.event(folder,"facts",sql_backup_host=host,sql_backup_database=database,sql_staging_file=str(shared))
-    run([*cmd, "-Q", query], env, password=password)
-    with tempfile.TemporaryDirectory(dir=folder) as temp:
-        copy = Path(temp) / "database.bak"
-        with shared.open("rb") as source,copy.open("wb") as target:
-            job_control.copy_stream(source,target)
-        if not copy.stat().st_size or sha(shared) != sha(copy):
-            raise ValueError("Контрольная проверка скопированного SQL-архива не прошла.")
-        copy.rename(final)
+    job_reports.event(folder,"facts",sql_backup_host=base["sql_host"],sql_backup_database=base["sql_database"],sql_staging_file=str(shared))
+    try:
+        run([*cmd, "-Q", query], env, password=password)
+        size = shared.stat().st_size
+        if not size:
+            raise ValueError("SQL Server вернул пустой архив.")
+        if in_place:
+            (root / shared.name).rename(final)
+            job_reports.event(folder,"facts",sql_staging_cleanup="BAK перемещён в каталог копий")
+            return final
+        backup_capacity(final.parent, size)
+        with tempfile.TemporaryDirectory(dir=final.parent) as temp:
+            copy = Path(temp) / "database.bak"
+            with shared.open("rb") as source,copy.open("wb") as target:
+                job_control.copy_stream(source,target)
+            if copy.stat().st_size != size or sha(shared) != sha(copy):
+                raise ValueError("Контрольная проверка скопированного SQL-архива не прошла.")
+            copy.rename(final)
+    except Exception:
+        if shared.exists():
+            job_reports.log(folder,f"После ошибки остался промежуточный BAK: {shared}. Проверьте файл.",level="ВНИМАНИЕ")
+            job_reports.event(folder,"facts",sql_staging_cleanup="Требуется проверка промежуточного BAK")
+        raise
     try:
         shared.unlink()
     except OSError as exc:

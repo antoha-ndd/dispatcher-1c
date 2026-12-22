@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +33,7 @@ COMMANDS = {
     "processes": ("tasklist.exe",("/FO","CSV","/NH"),False),
     "sort_text": ("sort.exe",(),True),
 }
+PROGRAM_START = "os_program_start"
 EVENT_CHANNELS = ("Application","System")
 SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SERVICE_ACTIONS = ("status", "start", "stop", "restart")
@@ -115,7 +117,7 @@ def validate_policy(data, profile):
             raise ValueError("Для запуска PowerShell разрешите чтение каталога и укажите run_scripts.")
         roots[alias]={"path":directory,"rights":tuple(rights),"run_scripts":run_scripts}
     flags={}
-    for flag in ("diagnostics","process_list","tunnel"):
+    for flag in ("diagnostics","process_list","tunnel","allow_any_program"):
         flags[flag]=profile.get(flag,False)
         if type(flags[flag]) is not bool:
             raise ValueError("Проверьте параметры профиля ОС.")
@@ -130,7 +132,7 @@ def validate_policy(data, profile):
                 or not actions or any(action not in SERVICE_ACTIONS for action in actions)
                 or service.casefold() in BLOCKED_SERVICES and actions!=["status"]):
             raise ValueError("Проверьте разрешения на управление службами.")
-    if not (roots or commands or services or flags["diagnostics"] or flags["process_list"]):
+    if not (roots or commands or services or flags["diagnostics"] or flags["process_list"] or flags["allow_any_program"]):
         raise ValueError("Профиль ОС не содержит разрешённых действий.")
     fingerprint=hashlib.sha256(json.dumps(profile,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
     return dict(**flags,roots=roots,commands=commands,services=services,fingerprint=fingerprint)
@@ -168,8 +170,71 @@ def configure_token(directory, name, owner=None, revoke=False):
             mcp_access.revoke(db,name)
             return {"revoked":True}
         policy=policy_for(directory.resolve(),name)
-        issued=mcp_access.issue(db,owner,{},os_profile=name+":"+policy["fingerprint"])
+        tools=None
+        if policy["allow_any_program"]:
+            # Only a newly issued CLI profile can opt in. Keep separate script grants explicit.
+            tools=[tool for tool,(right,_,_) in SPECS.items() if tool not in scripts.SPECS and permits(policy,right)]
+        issued=mcp_access.issue(db,owner,{},os_profile=name+":"+policy["fingerprint"],tools=tools)
         return dict(**issued,profile=name)
+
+
+def python_executable():
+    current=Path(sys.executable)
+    if current.name.lower()=="pythonw.exe":
+        current=current.with_name("python.exe")
+    return current
+
+
+def program_path(workspaces, policy, program, root):
+    if not program.strip() or any(ch in program for ch in '\0\r\n"'):
+        raise ValueError("Укажите программу отдельно от аргументов.")
+    if program.casefold()=="python":
+        path=python_executable()
+    elif Path(program).is_absolute():
+        path=Path(program)
+    elif root:
+        path,_=workspaces.path(policy,root,program,"read")
+    else:
+        if Path(program).name!=program or ":" in program:
+            raise ValueError("Для относительного пути программы укажите root.")
+        # Never search the current directory or a token's workspace for a system command.
+        dirs=[system_executable(""),*(s for s in os.get_exec_path() if Path(s).is_absolute())]
+        found=next((match for folder in dirs if (match:=shutil.which(os.path.join(folder,program)))),None)
+        if not found:
+            raise ValueError("Программа не найдена. Укажите полный путь на сервере.")
+        path=Path(found)
+    if not path.is_file():
+        raise ValueError("Файл программы или сценария не найден.")
+    return path
+
+
+def program_launch(path, arguments, stdin):
+    if len(arguments)>256 or any(not isinstance(arg,str) or "\0" in arg for arg in arguments):
+        raise ValueError("Передайте до 256 строковых аргументов без нулевых символов.")
+    suffix=path.suffix.lower()
+    executable=str(path)
+    args=arguments
+    if suffix in (".py",".pyw",".pyz"):
+        executable=str(python_executable())
+        args=["-B","-X","utf8",str(path),*arguments]
+    elif suffix==".ps1":
+        executable=system_executable(scripts.POWER_SHELL)
+        args=["-NoLogo","-NoProfile","-NonInteractive","-File",str(path),*arguments]
+    elif suffix in (".vbs",".js",".wsf"):
+        executable=system_executable("cscript.exe")
+        args=["//NoLogo",str(path),*arguments]
+    elif suffix in (".cmd",".bat"):
+        # cmd.exe uses its own quoting rules, including expansion inside double quotes.
+        values=[str(path),*arguments]
+        if any(any(c in value for c in '"%\r\n') for value in values):
+            raise ValueError("Для BAT и CMD недопустимы кавычки, знак процента и переводы строк.")
+        executable=system_executable("cmd.exe")
+        quoted=" ".join('"' + value + '"' for value in values)
+        args=f'"{executable}" /d /v:off /s /c "{quoted}"'
+    line=args if isinstance(args,str) else subprocess.list2cmdline([executable,*args])
+    if len(line.encode("utf-16-le"))//2 > (8191 if isinstance(args,str) else 32766):
+        raise ValueError("Слишком длинная командная строка Windows.")
+    return executable,args,stdin
 
 
 class Process:
@@ -182,6 +247,7 @@ class Process:
         self.temporary=temporary
         self.deadline=time.monotonic()+timeout
         self.state="starting"
+        self.error=None
         self.returncode=None
         self.pid=None
         self.finished=None
@@ -227,8 +293,11 @@ class Process:
             if self.stop.is_set():
                 self.state="cancelled"
                 return
-            with job_control.process_tree([system_executable(executable),*args],
-                    dict(cwd=cwd,env=self.env,stdin=subprocess.PIPE if accepts_stdin else subprocess.DEVNULL,
+            if not Path(executable).is_absolute():
+                executable=system_executable(executable)
+            command_line=args if isinstance(args,str) else [executable,*args]
+            with job_control.process_tree(command_line,
+                    dict(executable=executable,cwd=cwd,env=self.env,stdin=subprocess.PIPE if accepts_stdin else subprocess.DEVNULL,
                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0,
                          creationflags=subprocess.CREATE_NO_WINDOW),kill_on_close=True) as (proc,kill):
                 self.pid=proc.pid
@@ -258,8 +327,9 @@ class Process:
                 if writer:
                     self.input_ready.set()
                     writer.join(2)
-        except (OSError,subprocess.TimeoutExpired):
+        except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
             self.state="error"
+            self.error=getattr(exc,"strerror",None) or "Не удалось выполнить команду Windows."
         finally:
             if self.temporary is not None:
                 try:
@@ -270,8 +340,11 @@ class Process:
             self.done.set()
 
     def status(self):
-        return dict(command=self.command,pid=self.pid,state=self.state,exit_code=self.returncode,
+        result=dict(command=self.command,pid=self.pid,state=self.state,exit_code=self.returncode,
                     complete=self.done.is_set(),stdin_open=self.stdin_open and not self.done.is_set())
+        if self.error:
+            result["error"]=self.error
+        return result
 
     def send(self,data,close):
         with self.lock:
@@ -322,7 +395,7 @@ class OSManager:
     def policy(self, access):
         if access.get("super_access"):
             return dict(
-                diagnostics=True, process_list=True, tunnel=True, commands=list(COMMANDS),
+                diagnostics=True, process_list=True, tunnel=True, allow_any_program=True, commands=list(COMMANDS),
                 roots={"super": {"path": self.files.base/"workspaces"/"_super", "rights": OS_RIGHTS, "run_scripts": True}},
                 services={"*": SERVICE_ACTIONS},
             )
@@ -335,6 +408,8 @@ class OSManager:
             raise mcp_access.Denied("Профиль ОС изменился. Выпустите новый токен.")
         if access.get("via_tunnel") and not policy["tunnel"]:
             raise mcp_access.Denied("Профиль ОС доступен только на сервере Диспетчера.")
+        if not mcp_access.tool_enabled(access,PROGRAM_START,explicit=True):
+            policy["allow_any_program"]=False
         return policy
 
     def reap(self):
@@ -381,6 +456,33 @@ class OSManager:
         process=Process(access["id"],command,timeout,COMMANDS[command])
         identifier=self.start_process(process,self.files.staging())
         return dict(id=identifier,**process.status())
+
+    def start_program(self, access, policy, program, confirm, arguments=None, root="", cwd="", sha256="",
+                      stdin=False, timeout=60):
+        if confirm is not True:
+            raise ValueError("Подтвердите запуск программы с правами учётной записи Диспетчера.")
+        timeout=files.number(timeout,1,3600)
+        if root:
+            directory,_=self.files.path(policy,root,cwd,"read",allow_root=True)
+        elif cwd:
+            directory=Path(cwd)
+            if not directory.is_absolute():
+                raise ValueError("Укажите абсолютный рабочий каталог или выберите root.")
+        else:
+            directory=None
+        if directory is not None and not directory.is_dir():
+            raise ValueError("Рабочий каталог не найден.")
+        path=program_path(self.files,policy,program,root)
+        launch=program_launch(path,arguments or [],stdin)
+        if sha256:
+            if not files.SHA256.fullmatch(sha256):
+                raise ValueError("Неверный формат SHA-256.")
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream,"sha256").hexdigest()!=sha256.lower():
+                    raise ValueError("SHA-256 программы или сценария не совпадает.")
+        process=Process(access["id"],PROGRAM_START,timeout,launch)
+        identifier=self.start_process(process,directory or path.parent)
+        return dict(id=identifier,program=str(path),**process.status())
 
     def start_process(self, process, cwd):
         with self.lock:
@@ -446,7 +548,8 @@ class OSManager:
     def owned_process(self, access, policy, identifier):
         with self.lock:
             process=self.processes.get(identifier) if isinstance(identifier,str) else None
-            if not process or process.owner!=access["id"] or process.command not in policy["commands"]:
+            if not process or process.owner!=access["id"] or not (
+                    process.command in policy["commands"] or process.command==PROGRAM_START and policy["allow_any_program"]):
                 raise mcp_access.Denied("Процесс недоступен этому токену.")
             return process
 
@@ -457,7 +560,7 @@ class OSManager:
         required={key for key,definition in schema.items() if "default" not in definition}
         if not isinstance(args,dict) or not args.keys()<=fields or not required<=args.keys():
             raise ValueError("Проверьте параметры инструмента.")
-        expected={"integer":int,"string":str,"boolean":bool,"object":dict}
+        expected={"integer":int,"string":str,"boolean":bool,"object":dict,"array":list}
         if any(type(value) is not expected[schema[key]["type"]] for key,value in args.items()):
             raise ValueError("Недопустимый тип параметра инструмента.")
         right=SPECS[name][0]
@@ -465,7 +568,7 @@ class OSManager:
             raise mcp_access.Denied("Токену не предоставлено право на этот инструмент.")
         if name=="os_capabilities":
             return dict(roots={alias:entry["rights"] for alias,entry in policy["roots"].items()},
-                        commands=policy["commands"],services=policy["services"],
+                        commands=policy["commands"],services=policy["services"],allow_any_program=policy["allow_any_program"],
                         script_roots=[alias for alias,entry in policy["roots"].items() if entry["run_scripts"]])
         if name in scripts.SPECS:
             return self.script_call(access,policy,name,args)
@@ -479,6 +582,8 @@ class OSManager:
             return manage_service(policy,**args)
         if name=="os_process_start":
             return self.start(access,policy,**args)
+        if name==PROGRAM_START:
+            return self.start_program(access,policy,**args)
         if name.startswith("os_process_"):
             process=self.owned_process(access,policy,args["id"])
             if name=="os_process_stop":
@@ -634,12 +739,21 @@ SPECS={
     "os_process_list": ("process_list","Прочитать список процессов Windows.",dict(
         limit=optional(INTEGER,100),after_pid=optional(INTEGER,0))),
     "os_process_start": ("commands","Запустить команду из профиля.",dict(command=STRING,timeout=optional(INTEGER,60))),
-    "os_process_status": ("commands","Прочитать состояние запущенной команды.",TRANSFER_ID),
-    "os_process_wait": ("commands","Подождать завершения команды до 20 секунд.",dict(id=STRING,seconds=optional(INTEGER,5))),
-    "os_process_stop": ("commands","Остановить запущенную команду с дочерними процессами.",TRANSFER_ID),
-    "os_process_stdin": ("commands","Передать Base64 в stdin или закрыть поток.",dict(
+    PROGRAM_START: ("allow_any_program","Запустить произвольную программу или сценарий с правами учётной записи "
+                    "Диспетчера, включая доступ за пределами каталогов MCP. Возвращает id для os_process_*.",dict(
+        program=dict(type="string",description="Путь к файлу, имя программы из PATH или python для встроенного Python."),
+        arguments=dict(type="array",items=STRING,maxItems=256,default=[],description="Аргументы по одному, без внешних кавычек."),
+        root=dict(type="string",default="",description="Каталог MCP для относительных путей program и cwd."),
+        cwd=dict(type="string",default="",description="Рабочая папка. По умолчанию root или папка программы."),
+        sha256=dict(type="string",default="",pattern="^(?:[a-fA-F0-9]{64})?$",description="Сверить файл program перед запуском."),
+        stdin=optional(BOOLEAN,False),timeout=dict(type="integer",minimum=1,maximum=3600,default=60),
+        confirm=dict(type="boolean",const=True))),
+    "os_process_status": ("process_control","Прочитать состояние запущенной команды.",TRANSFER_ID),
+    "os_process_wait": ("process_control","Подождать завершения команды до 20 секунд.",dict(id=STRING,seconds=optional(INTEGER,5))),
+    "os_process_stop": ("process_control","Остановить запущенную команду с дочерними процессами.",TRANSFER_ID),
+    "os_process_stdin": ("process_control","Передать Base64 в stdin или закрыть поток.",dict(
         id=STRING,data=optional(STRING,""),close=optional(BOOLEAN,False))),
-    "os_process_output": ("commands","Прочитать stdout или stderr в Base64 с позиции.",dict(
+    "os_process_output": ("process_control","Прочитать stdout или stderr в Base64 с позиции.",dict(
         id=STRING,stream=STRING,**BASE64_READ)),
     "os_service": ("services","Прочитать или изменить состояние разрешённой службы.",dict(
         name=STRING,action=optional(STRING,"status"),confirm=optional(BOOLEAN,False))),
@@ -674,6 +788,8 @@ READ_ONLY={"os_capabilities","os_status","os_events","os_process_list","os_proce
 
 
 def permits(policy, right):
+    if right=="process_control":
+        return bool(policy["commands"] or policy["allow_any_program"])
     if right=="any":
         return True
     if right=="files":
@@ -688,6 +804,6 @@ def permits(policy, right):
 def audit_target(arguments):
     if not isinstance(arguments,dict):
         return ""
-    target=" / ".join(value for key in ("root","path","relative","command","name","id")
+    target=" / ".join(value for key in ("root","path","relative","command","program","name","id")
                       if isinstance((value:=arguments.get(key)),str))[:300]
     return re.sub(r"[\x00-\x1f\x7f]"," ",target)
