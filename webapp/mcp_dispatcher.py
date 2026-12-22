@@ -9,8 +9,10 @@ import re
 import stat
 
 import archive_storage
+import code_rag
 import mcp_access as access
 import mcp_files
+import mcp_groups
 import mcp_scripts
 import publications
 import registry
@@ -45,6 +47,7 @@ CARD["registry_group"] = dict(type="string", pattern=r"^(?:[a-f0-9]{32})?$")
 CARD["kind"] = choice("file", "server", "web", "legacy")
 BASE_SETTINGS = fields(strings="platform user password sql_database sql_profile_id server_id max_version pause_until update_group backup_method",
                        flags="run_bsp after_update_backup force_terminate_sessions", objects="update_policy")
+BASE_SETTINGS["rag"] = code_rag.SETTINGS
 OPERATION = fields(strings="action extension path", flags="prepare",
                    ids="package_id prebackup_id artifact_id preview_id storage_id", objects="override")
 OPERATION["archive_mode"] = choice("latest", "all")
@@ -237,7 +240,7 @@ def current_token(db, token, name):
     active = access.lookup(db, token["digest"])
     if active is None or not access.tool_enabled(active, name, explicit=True):
         raise access.Denied("Доступ к инструменту MCP отозван.")
-    return active
+    return mcp_groups.require(active, name)
 
 
 def find(db, table, identifier):
@@ -290,6 +293,8 @@ def base_settings(db, base_id):
     if row is None:
         raise ValueError("Карточка базы не найдена.")
     result = dict(row)
+    if result["kind"] in ("file", "server"):
+        result["rag"] = code_rag.settings(db,base_id)
     for key in ("run_bsp", "after_update_backup", "force_terminate_sessions", "has_password"):
         result[key] = bool(result[key])
     return dict(base=result, update_policy=update_policy.settings(db, "base", base_id),

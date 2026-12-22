@@ -41,10 +41,36 @@
 #srv-results .panel-foot {
   display:flex; align-items:center; justify-content:space-between; padding:6px 10px; font-size:.8125rem;
 }
-#srv-log, #srv-text, #server-tools #srv-line { font:15px/1.5 Consolas, monospace; }
-#srv-log {
-  background:#101a29; color:#e4edf9; padding:16px; margin:0;
-  white-space:pre-wrap; height:clamp(240px,55dvh,800px); overflow:auto;
+#srv-text { font:15px/1.5 Consolas, monospace; }
+.srv-terminal { display:flex; flex-direction:column; height:max(400px, 72dvh); }
+.srv-terminal [hidden] { display:none; }
+.srv-terminal.expanded { position:fixed; inset:0; height:100dvh; z-index:100; border:0; border-radius:0; }
+body:has(.srv-terminal.expanded) { overflow:hidden; }
+.srv-term-path { flex:1 1 120px; min-width:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.srv-term-status { padding:8px 16px; background:var(--canvas); font-size:.875rem; }
+.srv-term-status.err { color:var(--danger); background:var(--danger-bg); }
+.srv-screen {
+  flex:1; min-height:0; padding:8px; overflow:hidden; background:#101a29; color:#e4edf9;
+  overflow-wrap:normal; position:relative;
+}
+.srv-term-empty { padding:8px; font-size:.9375rem; max-width:66ch; }
+#srv-console { height:100%; }
+#srv-console .xterm { height:100%; }
+.srv-term-keys { display:flex; gap:4px; padding:8px; overflow-x:auto; }
+.srv-term-keys .btn {
+  flex:1 0 auto; min-width:40px; min-height:40px; white-space:nowrap; font:600 .875rem/1.2 Consolas, monospace;
+}
+@media (max-width:760px) {
+  .srv-term-path { flex-basis:100%; order:1; }
+  .srv-term-keys { flex-wrap:wrap; }
+  .srv-term-keys .btn { flex:1 0 11%; padding-inline:4px; }
+  .srv-term-keys .btn:last-child { min-width:60px; }
+}
+@media (max-width:560px) {
+  #server-tools .srv-terminal .srv-bar { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .srv-term-path { grid-column:1 / -1; }
+  .srv-term-keys { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); }
+  .srv-term-keys .btn:last-child { min-width:0; }
 }
 #srv-editor { width:min(1060px,96vw); background:var(--paper); }
 #srv-problem:not(:empty) { padding:0 16px 12px; color:var(--danger); }

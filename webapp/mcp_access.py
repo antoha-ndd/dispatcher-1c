@@ -44,6 +44,7 @@ def prepare(db):
         ("os_profile", "TEXT NOT NULL DEFAULT ''"),
         ("super_access", "INTEGER NOT NULL DEFAULT 0"),
         ("tools", "TEXT"),
+        ("permissions", "TEXT"),
     ):
         if column not in columns:
             db.execute(f"ALTER TABLE mcp_tokens ADD COLUMN {column} {definition}")
@@ -68,7 +69,7 @@ def legacy_grants(base_ids, designer):
 
 
 def lookup(db, digest):
-    row = db.execute("""SELECT id,digest,owner,grants,legacy,os_profile,super_access,tools FROM mcp_tokens
+    row = db.execute("""SELECT id,digest,owner,grants,legacy,os_profile,super_access,tools,permissions FROM mcp_tokens
         WHERE digest=? AND revoked IS NULL""", (digest,)).fetchone()
     if row:
         access = privileges(row)
@@ -79,6 +80,7 @@ def lookup(db, digest):
 
 def privileges(row):
     return {**dict(row), "grants": json.loads(row["grants"]), "super_access": bool(row["super_access"]),
+            "permissions": json.loads(row["permissions"]) if row["permissions"] is not None else None,
             "tools": json.loads(row["tools"]) if row["tools"] is not None else None}
 
 
@@ -89,7 +91,7 @@ def tool_enabled(access, name, *, explicit=False):
     return not explicit and name != REGISTRY_TOOL if tools is None else name in tools
 
 
-def issue(db, owner, grants, *, legacy=None, os_profile="", super_access=False, tools=None):
+def issue(db, owner, grants, *, legacy=None, os_profile="", super_access=False, tools=None, permissions=None):
     if (not isinstance(owner, str) or not 1 <= len(owner.strip()) <= 120
             or any(ord(char) < 32 or ord(char) == 127 for char in owner)):
         raise ValueError("Укажите владельца токена. Допустимо до 120 символов.")
@@ -105,24 +107,29 @@ def issue(db, owner, grants, *, legacy=None, os_profile="", super_access=False, 
     grants = {base: [right for right in PERMISSIONS if right in rights] for base, rights in grants.items()}
     token = secrets.token_urlsafe(32)
     access = dict(id=uuid.uuid4().hex, owner=owner.strip())
-    db.execute("""INSERT INTO mcp_tokens(id,digest,owner,grants,created,legacy,os_profile,super_access,tools)
-        VALUES(?,?,?,?,?,?,?,?,?)""",
+    db.execute("""INSERT INTO mcp_tokens(id,digest,owner,grants,created,legacy,os_profile,super_access,tools,permissions)
+        VALUES(?,?,?,?,?,?,?,?,?,?)""",
                (access["id"], token_digest(token), access["owner"], json.dumps(grants), timestamp(),
-                legacy, os_profile, super_access, json.dumps(tools) if tools is not None else None))
+                legacy, os_profile, super_access, json.dumps(tools) if tools is not None else None,
+                json.dumps(permissions) if permissions is not None else None))
     event = start_event(db, access, "token_issued")
     finish_event(db, event, "success")
     return {**access, "token": token}
 
 
 def remove_base_grants(db, base_id, global_tools=()):
-    for row in db.execute("""SELECT id,owner,grants,os_profile,super_access,tools FROM mcp_tokens
+    for row in db.execute("""SELECT id,owner,grants,os_profile,super_access,tools,permissions FROM mcp_tokens
                              WHERE revoked IS NULL""").fetchall():
         access = privileges(row)
         grants = access["grants"]
         if base_id not in grants:
             continue
         del grants[base_id]
-        if (grants or access["os_profile"] or tool_enabled(access, REGISTRY_TOOL)
+        permissions = access["permissions"]
+        if permissions is not None:
+            permissions["bases"].pop(base_id, None)
+            db.execute("UPDATE mcp_tokens SET permissions=? WHERE id=?", (json.dumps(permissions), row["id"]))
+        if (grants or (permissions and permissions["common"]) or access["os_profile"] or tool_enabled(access, REGISTRY_TOOL)
                 or any(tool_enabled(access, name, explicit=True) for name in global_tools)):
             db.execute("UPDATE mcp_tokens SET grants=? WHERE id=?",(json.dumps(grants),row["id"]))
         else:
@@ -164,7 +171,7 @@ def snapshot(db, before=None):
     if before is not None and (not re.fullmatch(r"[1-9][0-9]{0,18}", before) or int(before) > 2**63 - 1):
         raise ValueError("Некорректная позиция в журнале MCP.")
     tokens = [privileges(row) for row in db.execute(
-        """SELECT id,owner,grants,created,legacy,os_profile,super_access,tools FROM mcp_tokens
+        """SELECT id,owner,grants,created,legacy,os_profile,super_access,tools,permissions FROM mcp_tokens
            WHERE revoked IS NULL ORDER BY created DESC,id""")]
     events = [dict(row) for row in db.execute(
         "SELECT * FROM mcp_journal WHERE (? IS NULL OR id<?) ORDER BY id DESC LIMIT 51",

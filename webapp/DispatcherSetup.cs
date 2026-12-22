@@ -120,11 +120,16 @@ internal static class DispatcherSetup
             string options = "/i " + Launcher.Quote(path) + " /norestart";
             if (destination != null) options += " INSTALLFOLDER=" + Launcher.Quote(destination);
             if (quiet) options += " /quiet";
-            using (var installer = Launcher.Start(Path.Combine(Environment.SystemDirectory, "msiexec.exe"), options, stage))
+            bool restart = existing && DispatcherUpdate.Stop(DispatcherUpdate.InstalledFolder());
+            try
             {
-                installer.WaitForExit();
-                code = installer.ExitCode;
+                using (var installer = Launcher.Start(Path.Combine(Environment.SystemDirectory, "msiexec.exe"), options, stage))
+                {
+                    installer.WaitForExit();
+                    code = installer.ExitCode;
+                }
             }
+            finally { if (restart) DispatcherUpdate.EnsureStarted(); }
         }
         finally
         {

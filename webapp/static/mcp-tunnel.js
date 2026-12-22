@@ -49,7 +49,7 @@ function paintMcpTunnel(root) {
       '<label>Порт веб-интерфейса на SSH-сервере<input name="web_port" type="number" min="1" max="65535" value="8791"></label>' +
       '<label class="risk-check neutral"><input name="web_auth_required" type="checkbox" checked>' +
       '<span>Требовать пароль для входа в панель</span></label>' +
-      '<small class="sub" data-tunnel-web-open hidden>Без пароля каждый, кто может подключиться к проброшенному порту, сможет скачивать, изменять и удалять файлы сервера с правами Диспетчера.</small>' +
+      '<small class="sub" data-tunnel-web-open hidden>Без пароля каждый, кто может подключиться к этому порту, сможет выполнять команды, управлять процессами и службами, скачивать, изменять и удалять файлы с правами Диспетчера.</small>' +
       '<div class="form" data-tunnel-web-access hidden>' +
       '<small class="sub" data-tunnel-web-address></small>' +
       '<div class="form" data-tunnel-web-credentials hidden>' +

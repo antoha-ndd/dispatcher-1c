@@ -16,6 +16,10 @@ import time
 import uuid
 
 import designer_code
+import code_rag
+import designer_metadata
+import designer_repository
+import designer_roles
 from designer_agent import AgentClosed, AgentError, DesignerAgent
 import engine
 import server_profiles
@@ -112,6 +116,13 @@ TOOLS = {
                                     dict(dir_name=TEXT, path=TEXT, offset=OFFSET, limit=LIMIT), ("path",)),
 }
 
+LIVE_METADATA = designer_metadata.specs(Tool)
+GROUPS = {}
+for group, specs in (("metadata", LIVE_METADATA), ("roles", designer_roles.specs(Tool)),
+                     ("repository", designer_repository.tools(Tool)), ("rag", code_rag.specs(Tool))):
+    TOOLS.update(specs)
+    GROUPS.update(dict.fromkeys(specs, group))
+
 AGENT_TOOLS = ("agent_start", "agent_stop", "agent_status", "agent_list", "agent_env_info",
                "agent_help", "infobase_connect", "infobase_disconnect")
 EXTENSION_TOOLS = frozenset(("extension_create", "extension_delete", "extension_properties_get",
@@ -120,12 +131,17 @@ EXTENSION_TOOLS = frozenset(("extension_create", "extension_delete", "extension_
 READ_TOOLS = ("agent_files", "cluster_diagnose", "config_dump_to_file", "config_dump_to_xml",
               "extension_properties_get", "metadata_export", "metadata_list_modules", "metadata_read_module",
               "metadata_search_code", "metadata_analyze_module", "list_infobase_extensions",
-              "check_infobase_extension_applicability")
+              "check_infobase_extension_applicability", *designer_metadata.READ_TOOLS,
+              *designer_roles.READ_TOOLS, *designer_repository.READ_TOOLS, *code_rag.READ_TOOLS)
 WRITE_TOOLS = ("config_load_from_file", "config_load_from_xml", "config_update_db",
-               "extension_create", "extension_delete", "extension_properties_set", "set_infobase_extensions_active")
+               "extension_create", "extension_delete", "extension_properties_set", "set_infobase_extensions_active",
+               *designer_metadata.WRITE_TOOLS, *designer_roles.WRITE_TOOLS, *designer_repository.WRITE_TOOLS)
+CODE_CHANGES = frozenset((*WRITE_TOOLS, "config_restore_ib", "agent_command", "infobase_create")) - {
+    "repository_disconnect", "repository_set_label", "repository_commit"}
 REQUIRED_RIGHTS = {
     **dict.fromkeys(READ_TOOLS, {CONFIG_READ}),
     **dict.fromkeys(WRITE_TOOLS, {CONFIG_WRITE}),
+    code_rag.REBUILD: {CONFIG_READ},
     "config_dump_ib": {CONFIG_READ, DATA_READ},
     "config_restore_ib": {CONFIG_WRITE, DATA_WRITE},
     "infobase_create": {CONFIG_WRITE, DATA_WRITE},
@@ -163,9 +179,15 @@ def schema(spec):
 
 
 def valid(value, rule):
+    if rule["type"] == "object":
+        properties = rule["properties"]
+        return (isinstance(value, dict) and value.keys() <= properties.keys()
+                and set(rule.get("required", ())) <= value.keys()
+                and all(valid(v, properties[k]) for k,v in value.items()))
     if rule["type"] == "string":
+        forbidden = r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]" if rule.get("format")=="bsl" else r"[\x00-\x1f\x7f]"
         return (isinstance(value, str) and rule.get("minLength", 0) <= len(value) <= rule.get("maxLength", 400)
-                and not re.search(r"[\x00-\x1f\x7f]", value)
+                and not re.search(forbidden, value)
                 and ("pattern" not in rule or re.fullmatch(rule["pattern"], value) is not None)
                 and ("enum" not in rule or value in rule["enum"]))
     if rule["type"] == "integer":
@@ -323,13 +345,33 @@ class DesignerTools:
                               python=sys.version.split()[0])
             return result
         base_id = args["base_id"]
+        if name in code_rag.TOOLS:
+            with self.desk.db() as db:
+                self.allowed_base(db, base_id, access)
+            return code_rag.call(self.desk, name, args)
         lock = self.base_lock(base_id)
         if not lock.acquire(blocking=False):
             raise ValueError("В этой базе уже выполняется команда Конфигуратора.")
         try:
-            return self.for_base(base_id, access, name, args)
+            try:
+                result = self.for_base(base_id, access, name, args)
+            except Denied:
+                raise
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                # A batch failure or a lost confirmation can follow a partial write.
+                if name in CODE_CHANGES:
+                    self.invalidate_code(base_id)
+                raise
+            if name in CODE_CHANGES:
+                self.invalidate_code(base_id)
+            return result
         finally:
             lock.release()
+
+    def invalidate_code(self, base_id):
+        with self.desk.db() as db:
+            code_rag.invalidate(db, base_id)
+        self.desk.wake.set()
 
     def for_base(self, base_id, access, name, args):
         with self.desk.db() as db:
@@ -395,6 +437,27 @@ class DesignerTools:
                 if not temporary and not agent.alive:
                     self.remove_agent(base_id, graceful=False)
                 return result
+            except AgentClosed:
+                if not temporary:
+                    self.remove_agent(base_id, graceful=False)
+                raise
+            finally:
+                if temporary:
+                    self.remove_agent(base_id)
+        if name in designer_repository.TOOLS:
+            return designer_repository.call(self, base_id, access, agent, name, args)
+        if name in LIVE_METADATA or name in designer_roles.TOOLS or name == "extension_create":
+            temporary = agent is None
+            if temporary:
+                agent = self.start_agent(base_id, access, workspace, {})
+            try:
+                if not agent.connected:
+                    checked(agent.run("common connect-ib", args.get("timeout",120)))
+                    agent.connected = True
+                if name == "extension_create":
+                    return run_tool(agent,name,args)
+                module = designer_metadata if name in LIVE_METADATA else designer_roles
+                return module.run(agent,name,args)
             except AgentClosed:
                 if not temporary:
                     self.remove_agent(base_id, graceful=False)
@@ -586,7 +649,9 @@ def check_extension_applicability(base, platform, workspace, args):
             # Missing results, login failures and timeouts are not applicability verdicts.
             if not (re.fullmatch(r"[1-9]\d*", exc.result) and re.search(
                     r"(?:расширени[ея]|extension).{0,180}(?:не может быть применено|неприменимо|cannot be applied)"
-                    r"|(?:невозможно применить|ошибк[аи] применимости) расширени", exc.output, re.I)):
+                    r"|(?:невозможно применить|ошибк[аи] применимости) расширени"
+                    r"|значение контролируемого свойства[^\n]+не совпадает со значением в расширяемой конфигурации",
+                    exc.output, re.I)):
                 raise
             output, applicable = exc.output, False
     return dict(ok=applicable, applicable=applicable, name=name, all_extensions=name is None, output=output[:8000],

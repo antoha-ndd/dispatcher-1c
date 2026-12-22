@@ -1,4 +1,4 @@
-"""Download and install verified portable releases of Dispatcher 1C."""
+"""Install verified Dispatcher releases, using Windows Installer for managed services."""
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -47,12 +47,12 @@ def version_key(value):
     return tuple(map(int,value.split(".")))
 
 
-def latest(current):
+def latest(current, *, msi=False):
     try:
         with open_url(f"https://api.github.com/repos/{REPOSITORY}/releases/latest") as response:
             data=response.read(1_000_001)
     except OSError:
-        return latest_web_release(current)
+        return latest_web_release(current, msi=msi)
     if len(data)>1_000_000:
         raise ValueError("Слишком большой ответ каталога GitHub.")
     release=json.loads(data)
@@ -61,7 +61,7 @@ def latest(current):
         raise ValueError("GitHub не вернул опубликованный стабильный релиз.")
     version=tag[1:]
     available=version_key(version)>version_key(current)
-    name=f"Dispatcher1C-{version}-win-x64.zip"
+    name=package_name(version,msi)
     assets={asset.get("name"):asset for asset in release.get("assets",[]) if isinstance(asset,dict)}
     archive=assets.get(name) or {}
     checksum=assets.get(name+".sha256") or {}
@@ -70,7 +70,11 @@ def latest(current):
                 archive=archive.get("browser_download_url"),checksum=checksum.get("browser_download_url"))
 
 
-def latest_web_release(current):
+def package_name(version,msi):
+    return f"Dispatcher1C-{version}-win-x64"+("-Setup.msi" if msi else ".zip")
+
+
+def latest_web_release(current, *, msi=False):
     with open_url(f"{RELEASES}/latest") as response:
         path=urllib.parse.urlsplit(response.geturl())
     prefix=f"/{REPOSITORY}/releases/tag/v"
@@ -78,7 +82,7 @@ def latest_web_release(current):
         raise ValueError("GitHub не вернул страницу опубликованного релиза.")
     version=path.path[len(prefix):]
     available=version_key(version)>version_key(current)
-    name=f"Dispatcher1C-{version}-win-x64.zip"
+    name=package_name(version,msi)
     archive=f"{RELEASES}/download/v{version}/{name}"
     return dict(current=current,version=version,available=available,link=f"{RELEASES}/tag/v{version}",
                 name=name,size=0,digest=None,archive=archive,checksum=archive+".sha256")
@@ -98,13 +102,12 @@ def metadata(root,identifier):
         raise ValueError("Подготовленный выпуск не найден. Загрузите его заново.") from None
 
 
-def stage_release(root,current,requested):
-    release=latest(current)
+def download(release,requested,archive):
     if not release["available"] or release["version"]!=requested:
         raise ValueError("Список релизов изменился. Проверьте обновления снова.")
     size=release["size"]
     if not release["archive"] or type(size) is not int or not 0<=size<=MAX_PACKAGE:
-        raise ValueError("В выпуске отсутствует подходящий архив Windows x64.")
+        raise ValueError("В выпуске отсутствует подходящий пакет Windows x64.")
     digest=release["digest"] or ""
     if not re.fullmatch(r"sha256:[0-9a-f]{64}",digest):
         if not release["checksum"]:
@@ -114,22 +117,31 @@ def stage_release(root,current,requested):
         if len(checksum)!=2 or checksum[1]!=release["name"] or not re.fullmatch(r"[0-9a-f]{64}",checksum[0]):
             raise ValueError("Файл контрольной суммы имеет неизвестный формат.")
         digest="sha256:"+checksum[0]
+    count=0
+    sha=hashlib.sha256()
+    with open_url(release["archive"]) as response,archive.open("xb") as target:
+        while block:=response.read(1024*1024):
+            count+=len(block)
+            if count>(size or MAX_PACKAGE):
+                raise ValueError("Размер выпуска отличается от опубликованного.")
+            target.write(block)
+            sha.update(block)
+    if (size and count!=size) or "sha256:"+sha.hexdigest()!=digest:
+        raise ValueError("Контрольная сумма выпуска не совпала.")
+
+
+def stage_release(root,current,requested,*,msi=False):
+    version_key(requested)
     identifier=uuid.uuid4().hex
     stage=root/"application-updates"/identifier
     stage.mkdir(parents=True)
     try:
+        if msi:
+            prepare_msi(root,identifier,requested)
+            write_update_json(stage/"ready.json",dict(version=requested,msi=True))
+            return {"id":identifier,"version":requested}
         archive=stage/"release.zip"
-        count=0
-        sha=hashlib.sha256()
-        with open_url(release["archive"]) as response,archive.open("xb") as target:
-            while block:=response.read(1024*1024):
-                count+=len(block)
-                if count>(size or MAX_PACKAGE):
-                    raise ValueError("Размер выпуска отличается от опубликованного.")
-                target.write(block)
-                sha.update(block)
-        if (size and count!=size) or "sha256:"+sha.hexdigest()!=digest:
-            raise ValueError("Контрольная сумма выпуска не совпала.")
+        download(latest(current),requested,archive)
         files=stage/"files"
         files.mkdir()
         extract(archive,files)
@@ -171,6 +183,100 @@ def extract(archive,folder):
 
 
 SERVICE = "Dispatcher1C"
+UPDATE_TASK = r"\Dispatcher1C-Update"
+
+
+def managed_service(root):
+    return root.resolve() == Path(os.environ["ProgramData"])/"Dispatcher1C-Service"
+
+
+def msi_folder(identifier):
+    if not isinstance(identifier,str) or not re.fullmatch("[a-f0-9]{32}",identifier):
+        raise ValueError("Неверный номер установки.")
+    return Path(os.environ["ProgramFiles"])/("Dispatcher1C-Update-"+identifier)
+
+
+def update_task(action):
+    scheduler=Path(os.environ["SystemRoot"])/"System32"/"schtasks.exe"
+    try:
+        result=subprocess.run([scheduler,action,"/TN",UPDATE_TASK],capture_output=True,timeout=15,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Планировщик заданий Windows не отвечает.") from None
+    if result.returncode:
+        raise ValueError("Не удалось запустить задачу обновления. Восстановите установку через Setup.exe.")
+
+
+def prepare_msi(root,identifier,version):
+    folder=msi_folder(identifier)
+    request=root/"service-update-request.json"
+    write_update_json(request,dict(id=identifier,version=version))
+    try:
+        update_task("/Run")
+        started=time.monotonic()
+        while time.monotonic()-started<300:
+            if (folder/"prepared.json").is_file():
+                result=json.loads((folder/"prepared.json").read_bytes())
+                if result.get("error"):
+                    raise ValueError(result["error"])
+                if result["version"]!=version:
+                    raise ValueError("Версия установщика изменилась.")
+                return
+            if time.monotonic()-started>30 and not folder.is_dir():
+                raise ValueError("Задача обновления не запустилась. Проверьте Планировщик заданий Windows.")
+            time.sleep(.25)
+        raise ValueError("Установщик Windows не подготовил обновление за 5 минут.")
+    finally:
+        request.unlink(missing_ok=True)
+
+
+def prepare_service_update():
+    # Runs as SYSTEM from the protected installation. The request supplies only
+    # a nonce and version. Never run or write files in the service's profile.
+    from version import VERSION
+    root=Path(os.environ["ProgramData"])/"Dispatcher1C-Service"
+    with (root/"service-update-request.json").open("rb") as stream:
+        request=json.loads(stream.read(256))
+    identifier=request["id"]
+    folder=msi_folder(identifier)
+    folder.mkdir()
+    package=folder/"release.msi"
+    try:
+        version=request["version"]
+        version_key(version)
+        release=latest(VERSION,msi=True)
+        url=f"{RELEASES}/download/v{version}/{package_name(version,True)}"
+        if release["archive"]!=url or release["checksum"] not in (None,url+".sha256"):
+            raise ValueError("В выпуске нет штатного установщика Windows x64.")
+        download(release,version,package)
+        helper=folder/"DispatcherUpdate.exe"
+        shutil.copyfile(Path(__file__).with_name("Dispatcher1C.exe"),helper)
+        # Leave the installation directory before MSI replaces the embedded runtime.
+        subprocess.Popen([helper,"--apply-msi","--quiet"],cwd=folder,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+        write_update_json(folder/"prepared.json",dict(version=version))
+    except Exception as exc:
+        package.unlink(missing_ok=True)
+        write_update_json(folder/"prepared.json",dict(error=str(exc)[:400]))
+        raise
+
+
+def update_report(root,identifier):
+    try:
+        if managed_service(root):
+            result=msi_folder(identifier)/"result.txt"
+            if result.is_file():
+                message=result.read_text(encoding="utf-8").strip()
+                if message=="OK":
+                    _,info=metadata(root,identifier)
+                    return dict(stage=identifier,ok=True,version=info["version"])
+                return dict(stage=identifier,ok=False,error=message)
+        report=json.loads((root/"application-update.json").read_bytes())
+        if report.get("stage")==identifier:
+            return report
+    except (OSError,ValueError,KeyError,AttributeError):
+        pass
+    return None
 
 
 def service_command(action):
@@ -251,11 +357,25 @@ def service_startup(app, root):
 
 def launch_installer(root,identifier,app,port,service=False):
     stage,info=metadata(root,identifier)
+    if (app/UPDATE_POINTER).exists():
+        raise ValueError("Предыдущее обновление ещё требует восстановления.")
+    if service and managed_service(root):
+        folder=msi_folder(identifier)
+        if (not info.get("msi") or not (folder/"prepared.json").is_file()
+                or (folder/"result.txt").exists() or not (folder/"release.msi").is_file()):
+            raise ValueError("Подготовленный установщик недоступен. Проверьте обновления снова.")
+        signal=stage/"install"
+        signal.touch(exist_ok=False)
+        deadline=time.monotonic()+8
+        while not (folder/"accepted").is_file():
+            if time.monotonic()>=deadline or (folder/"result.txt").is_file():
+                signal.unlink(missing_ok=True)
+                raise ValueError("Установщик не подтвердил запуск. Проверьте обновления снова.")
+            time.sleep(.1)
+        return info
     runtime=stage/"files"/"runtime"/"python.exe"
     if not runtime.is_file() or not portable(app):
         raise ValueError("Установка из GitHub доступна в переносимой сборке.")
-    if (app/UPDATE_POINTER).exists():
-        raise ValueError("Предыдущее обновление ещё требует восстановления.")
     if service:
         verify_service(app)
         if not (stage/"files"/"Dispatcher1C.exe").is_file() or "service_startup(" not in (
@@ -385,6 +505,13 @@ def recover_from_stage(app,stage):
         pointer.unlink()
 
 
+def stop_service_for_update(payload,app):
+    if service_state()!=1:
+        subprocess.run([payload/"Dispatcher1C.exe","--stop-for-update",app,"--quiet"],
+                       check=True,timeout=90,creationflags=subprocess.CREATE_NO_WINDOW)
+    wait_service_stopped()
+
+
 def apply_release(app,root,port,pid,expected,service=False):
     stage=Path(__file__).resolve().parent
     payload=stage/"files"
@@ -404,9 +531,9 @@ def apply_release(app,root,port,pid,expected,service=False):
                                 creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP)
 
     with installation_lock(stage/"install.lock"):
-        wait_exit(pid)
         if service:
-            wait_service_stopped()
+            stop_service_for_update(payload,app)
+        wait_exit(pid,seconds=10 if service else 120)
         state={"root":str(root),"phase":"preparing","snapshot":False,
                "database_may_have_changed":False,"files":[]}
         process=None
@@ -459,9 +586,7 @@ def apply_release(app,root,port,pid,expected,service=False):
             write_update_json(journal,state)
         except Exception as exc:
             if service and state["phase"]=="verifying":
-                if service_state() == 4:
-                    service_command("stop")
-                wait_service_stopped()
+                stop_service_for_update(payload,app)
             if process and process.poll() is None:
                 process.terminate()
                 process.wait(timeout=15)
@@ -477,7 +602,9 @@ def apply_release(app,root,port,pid,expected,service=False):
 
 
 if __name__=="__main__":
-    if len(sys.argv)==3 and sys.argv[1]=="--recover":
+    if sys.argv[1:]==["--prepare-service-update"]:
+        prepare_service_update()
+    elif len(sys.argv)==3 and sys.argv[1]=="--recover":
         recover_from_stage(Path(sys.argv[2]).resolve(),Path(__file__).resolve().parent)
     else:
         app,root,port,pid,expected=sys.argv[1:6]

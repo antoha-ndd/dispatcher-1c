@@ -9,11 +9,11 @@ OBJECT_TYPES = dict(zip(
     ("Конфигурация Справочник Документ ЖурналДокументов Перечисление Отчет Обработка "
      "ОбщийМодуль ОбщаяФорма ОбщаяКоманда Константа РегистрСведений РегистрНакопления "
      "РегистрБухгалтерии РегистрРасчета ПланСчетов ПланВидовХарактеристик ПланВидовРасчета "
-     "ПланОбмена БизнесПроцесс Задача Подсистема Форма Команда").split(),
+     "ПланОбмена БизнесПроцесс Задача Подсистема Форма Команда Роль").split(),
     ("Configuration Catalog Document DocumentJournal Enum Report DataProcessor CommonModule "
      "CommonForm CommonCommand Constant InformationRegister AccumulationRegister AccountingRegister "
      "CalculationRegister ChartOfAccounts ChartOfCharacteristicTypes ChartOfCalculationTypes "
-     "ExchangePlan BusinessProcess Task Subsystem Form Command").split(),
+     "ExchangePlan BusinessProcess Task Subsystem Form Command Role").split(),
 ))
 OBJECT_TYPES = {name.casefold(): value for name, value in OBJECT_TYPES.items()}
 DECLARATION = re.compile(rf"^\s*(процедура|функция|procedure|function)\s+({IDENTIFIER})\s*\(", re.I)

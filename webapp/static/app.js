@@ -1183,8 +1183,10 @@ async function showApplicationStatus(button,isService) {
       result.innerHTML=data.available ?
         '<p>Доступна версия <strong>'+esc(data.version)+'</strong>. <a href="'+esc(data.link)+
         '" target="_blank" rel="noopener">Описание релиза</a></p>'+
-        (data.installable ? '<div class="actions">'+btn("Установить обновление","install-app-update","download","primary",data.version)+'</div>' :
-          '<p class="sub">Для службы Windows используйте автообновление по расписанию. Ручная установка доступна в переносимой сборке Windows x64.</p>') :
+        (data.installable ? '<p class="sub">'+(data.service ? "Служба" : "Диспетчер")+
+          ' перезапустится автоматически. На время установки панель будет недоступна.</p>'+
+          '<div class="actions">'+btn("Установить обновление","install-app-update","download","primary",data.version)+'</div>' :
+          '<p class="sub">Для установки нужна сборка Windows x64 и подходящий пакет в выпуске GitHub.</p>') :
         '<p>Установлена актуальная версия.</p>'
     }
   } catch (error) {
@@ -1192,6 +1194,30 @@ async function showApplicationStatus(button,isService) {
   } finally {
     button.disabled=false
   }
+}
+async function installApplicationUpdate(version) {
+  openModal("Обновление диспетчера",'<p id="install-status" role="status">Загружаем версию '+esc(version)+' и проверяем SHA-256…</p>')
+  const progress=$("#install-status")
+  const staged=await api("/api/application/stage-update",{version,confirm:true})
+  progress.textContent="Запускаем установку…"
+  const installed=await api("/api/application/install-update",{id:staged.id,confirm:true})
+  progress.textContent="Устанавливаем версию "+staged.version+". Панель откроется после перезапуска."
+  for (let attempt=0;attempt<240;attempt++) {
+    await new Promise(resolve=>setTimeout(resolve,1000))
+    const health=await api("/api/health?update="+encodeURIComponent(staged.id)).catch(()=>null)
+    if (health?.update?.ok===false) {
+      modal.close()
+      await refresh(true)
+      showNotice("Ошибка установки. "+health.update.error,true)
+      return
+    }
+    if (health?.version===staged.version && !health.installer_pid && (!installed.msi || health.update?.ok)) {
+      location.reload()
+      return
+    }
+  }
+  modal.close()
+  showNotice("Установка не подтверждена. Проверьте состояние программы.",true)
 }
 function updateSettingsPage() {
   return panel("Общие параметры",
@@ -1623,60 +1649,32 @@ const mcpRights = {
   settings_read: "Чтение настроек базы",
   settings_write: "Изменение настроек базы",
 }
-const mcpRightGroups = [
-  ["Данные 1С", [["data_read","Чтение"],["data_write","Запись"]]],
-  ["Конфигурация 1С", [["config_read","Чтение"],["config_write","Правка"]]],
-  ["Операции", [["job_read","Просмотр"],["job_run","Управление"]]],
-  ["Расписания", [["schedule_read","Просмотр"],["schedule_write","Правка"]]],
-  ["Настройки базы", [["settings_read","Чтение"],["settings_write","Правка"]]],
-]
 const mcpActions = {
   token_issued: "Выпуск токена",
   token_revoked: "Отзыв токена",
   base_grant_removed: "Отзыв прав на базу",
   unknown_tool: "Неизвестный инструмент",
 }
-const mcpToolGroups = {
-  registry: "Реестр баз",
-  operations: "Операции и статусы",
-  schedules: "Расписания",
-  infobase_jobs: "Регламентные и фоновые задания 1С",
-  cluster: "Кластер 1С",
-  storage: "Архивные хранилища",
-  base_settings: "Настройки баз",
-  settings: "Глобальные настройки",
-  data: "Данные и метаданные 1С",
-  designer: "Конфигуратор и BSL",
-  extensions: "Расширения ИБ",
-  event_log: "Журнал регистрации 1С",
-  techlog: "Технологический журнал 1С",
-  maintenance_scripts: "Сценарии обслуживания",
-  powershell: "Сценарии PowerShell",
-  os: "Windows и файлы",
-  other: "Другие инструменты",
-}
-function mcpGroupedTools(items) {
-  const groups = new Map(Object.keys(mcpToolGroups).map(group => [group, []]))
-  for (const item of items) {
-    groups.get(groups.has(item.group) ? item.group : "other").push(item)
+function mcpPermissionSummary(permissions) {
+  const titles=new Map(mcpState.permission_groups.map(g=>[g.key,g.title]))
+  function section(label,keys) {
+    if (!keys.length) return ""
+    return '<div class="mcp-permissions"><strong>'+esc(label)+'</strong>'+
+      [["read","Чтение"],["write","Запись"]].map(([mode,title])=>{
+        const items=keys.filter(k=>k.endsWith("."+mode)).map(k=>titles.get(k.split(".")[0]) || k)
+        return items.length ? '<div>'+title+' · '+esc(items.join(", "))+'</div>' : ""
+      }).join("")+'</div>'
   }
-  return [...groups].filter(([, tools]) => tools.length)
+  return Object.entries(permissions.bases).map(([id,keys])=>section(idOf(state.bases,id)?.name || "Удалённая база",keys)).join("")+
+    section("Диспетчер",permissions.common)+section("Windows",permissions.windows)
 }
-function mcpToolRequirements(item) {
-  if (["os", "powershell"].includes(item.group)) return "Профиль ОС"
-  if (!item.base_rights) return "Глобальный инструмент"
-  return item.base_rights.map(required =>
-    required.map(right => mcpRights[right] || right).join(" и ") || "Выбранная база").join(" или ")+
-    (item.kinds?.length===1 && item.kinds[0]==="server" ? " · только серверная ИБ" : "")
-}
-function mcpTokenTools(names, catalog) {
-  if (!names?.length) return ""
-  const selected = names.map(name => catalog.get(name) || {name, group: "other"})
-  return '<details class="mcp-tool-summary"><summary>Инструменты ('+names.length+')</summary>'+
-    mcpGroupedTools(selected).map(([group, items]) =>
-      '<div class="mcp-token-tool-section"><strong>'+esc(mcpToolGroups[group])+'</strong>'+
-      '<ul class="mcp-grants">'+items.map(item => '<li><code>'+esc(item.name)+'</code></li>').join("")+
-      '</ul></div>').join("")+'</details>'
+function mcpTokenRights(token,grants) {
+  if (!token.permissions) return (grants ? '<ul class="mcp-grants">'+grants+'</ul>' : "")+
+    (token.tools ? '<details class="mcp-review"><summary>Отдельные инструменты · '+token.tools.length+'</summary>'+
+      '<code>'+esc(token.tools.join(", "))+'</code></details>' : "")
+  const p=token.permissions
+  return '<details class="mcp-review"><summary>Баз · '+Object.keys(p.bases).length+' / Общих прав · '+p.common.length+
+    ' / Windows · '+p.windows.length+'</summary>'+mcpPermissionSummary(p)+'</details>'
 }
 const mcpStatuses = {
   denied: ["Отказано в доступе", "fail"],
@@ -1702,9 +1700,9 @@ function mcpPage() {
       '<strong>'+esc(token.owner)+'</strong><div class="sub">'+esc(token.id.slice(0,8)+legacy)+'</div>',
       esc(date(token.created)),
       token.super_access ? '<strong>Супер-токен · полный доступ</strong>' :
-        profile+(grants ? '<ul class="mcp-grants">'+grants+'</ul>' : "")+mcpTokenTools(token.tools, catalog),
+        profile+mcpTokenRights(token,grants),
       '<div class="actions">'+btn("Проверить права","mcp-access","check","",token.id)+
-        (token.tools && !token.super_access && token.legacy==null ? btn("Выдать по образцу","mcp-template","add","",token.id) : "")+
+        (token.permissions && !token.super_access ? btn("Выдать по образцу","mcp-template","add","",token.id) : "")+
         btn("Отозвать", "mcp-revoke", "", "danger", token.id)+'</div>',
     ]}
   })
@@ -1742,143 +1740,133 @@ async function inspectMcpToken(id) {
   try {
     const data=await api("/api/mcp/access",{id})
     box.innerHTML='<p>Доступ по правам токена. Подключение к 1С проверяется при вызове.</p>'+
-      accessBreakdown(data.bases,data.common,data.unavailable)
+      (token.permissions ? mcpPermissionSummary(token.permissions) : "")+accessBreakdown(data.bases,data.common,data.unavailable)
   } catch (e) { box.textContent=e.message }
 }
 function mcpIssueForm(template=null) {
-  const {tool_catalog: catalog, os_profiles: profiles}=mcpState
-  const rows=state.bases.map(base=>'<tr><th scope="row">'+esc(base.name)+'</th>'+
-    mcpRightGroups.map(([,rights],index)=>rights.map(([id])=>{
-      const label=esc(mcpRights[id]+" для базы «"+base.name+"»")
-      if (index<2 && !supportsBatch(base)) return '<td><span aria-label="Недоступно для этого типа базы">—</span></td>'
-      return '<td><label data-right="'+esc(mcpRights[id])+'" class="grant-cell" title="'+label+'"><input type="checkbox" name="'+
-        esc(base.id)+'" value="'+id+'" aria-label="'+label+'"></label></td>'
-    }).join("")).join("")+'</tr>').join("")
-  const groups=mcpGroupedTools(catalog.filter(item => !item.super_only)).map(([group,items])=>
-    '<details class="mcp-tool-group"'+(group==="registry" ? " open" : "")+
-      '><summary><span>'+esc(mcpToolGroups[group])+'</span><span class="sub mcp-tool-group-count"></span></summary>'+
-      items.map(item=>'<label class="risk-check neutral">'+
-        '<input type="checkbox" name="tool" value="'+esc(item.name)+'" aria-label="'+esc(item.name)+'">'+
-        '<span><code>'+esc(item.name)+'</code><small>'+esc(item.description)+'</small>'+
-        '<small class="sub">'+esc(mcpToolRequirements(item))+'</small></span></label>').join("")+'</details>'
-  ).join("")
-  const osOptions=profiles.map(profile=>'<option value="'+esc(profile.name)+'">'+esc(profile.name)+'</option>').join("")
+  const {permission_groups:groups, tool_catalog:catalog, os_profiles:profiles}=mcpState
+  const bases=state.bases
+  const kinds=new Map(catalog.map(item=>[item.name,item.kinds]))
+  const permissions=structuredClone(template?.permissions || {bases:{},common:[],windows:[]})
+  permissions.windows=[]
+  const tabs={bases:"Базы 1С",common:"Диспетчер",windows:"Windows"}
+  let scope="bases", base=idOf(bases,Object.keys(permissions.bases)[0]) || bases[0]
   openModal("Выдать токен MCP", '<form class="form" data-form="mcp-issue">'+
-    '<label>Владелец<input name="owner" maxlength="120" required></label>'+
-    '<label>Режим доступа<select name="mode"><option value="scoped">Выбранные инструменты</option>'+
-    '<option value="super">Супер-токен · полный доступ</option></select></label>'+
-    '<p class="risk-check" id="mcp-super-summary" hidden>Токен разрешает все инструменты MCP, '+
-    'включая запись данных, изменение конфигурации и управление Windows, для всех текущих и будущих баз. '+
-    'Разрешён запуск любых программ с правами учётной записи Диспетчера.</p>'+
-    (template ? '<p class="notice-inline">Образец · '+esc(template.owner)+'. Старый токен продолжает действовать. Права ОС выберите заново.</p>' : "")+
+    '<div class="mcp-owner"><label>Владелец<input name="owner" maxlength="120" required></label>'+
+    '<label>Режим доступа<select name="mode"><option value="scoped">По группам</option>'+
+    '<option value="super">Супер-токен · полный доступ</option></select></label></div>'+
+    '<p class="risk-check" id="mcp-super-summary" hidden>Все инструменты для текущих и будущих баз, управление Windows и запуск любых программ с правами Диспетчера.</p>'+
     '<div class="mcp-scope" id="mcp-scoped-access">'+
-    '<div class="access-summary"><div data-access-totals role="status"></div><details><summary>Итог по базам и командам</summary><div data-access-preview></div></details></div>'+
-    '<label>Найти базу<input type="search" data-grant-search autocomplete="off"></label>'+
-    '<div class="grant-groups">'+mcpRightGroups.map(([name],i)=>'<button type="button" class="btn" aria-pressed="true" data-right-group="'+i+'">'+esc(name)+'</button>').join("")+'</div>'+
-    '<div class="grant-heading"><h3 id="grant-title">Права по базам</h3>'+
-    '<span class="sub" id="grant-count" role="status">Выбрано баз: 0</span></div>'+
-    (rows ? '<div class="grant-scroll"><table class="grant-table" aria-labelledby="grant-title">'+
-    '<colgroup><col class="grant-base"></colgroup>'+mcpRightGroups.map(()=>'<colgroup span="2"></colgroup>').join("")+
-    '<thead><tr><th scope="col" rowspan="2">База</th>'+
-    mcpRightGroups.map(([label])=>'<th scope="colgroup" colspan="2">'+esc(label)+'</th>').join("")+
-    '</tr><tr>'+mcpRightGroups.flatMap(([,rights])=>rights.map(([id,label])=>
-      '<th scope="col" aria-label="'+esc(mcpRights[id])+'">'+esc(label)+'</th>')).join("")+
-    '</tr></thead><tbody>'+rows+'</tbody></table></div>' : '<p class="sub">Нет зарегистрированных баз.</p>')+
-    '<label>Профиль ОС<select name="os_profile"><option value="">Без профиля</option>'+osOptions+'</select></label>'+
-    (profiles.length ? "" : '<p class="sub">Для инструментов Windows настройте профиль в файле <code>mcp-os.json</code>.</p>')+
-    '<div class="grant-heading"><h3>Инструменты MCP</h3><span class="sub" id="mcp-tool-count" role="status"></span></div>'+
-    '<p class="sub">Для инструментов по базам выберите права в таблице. Выбранные глобальные инструменты действуют на весь Диспетчер.</p>'+
-    '<label>Найти инструмент<input type="search" data-tool-search placeholder="Применимость или имя команды" autocomplete="off"></label>'+
-    '<p data-no-tools hidden>Подходящих инструментов нет.</p>'+groups+
-    '<p class="risk-check" data-program-warning hidden>Любая запущенная программа получит права учётной записи Диспетчера. '+
-    'Ограничения токена по базам, каталогам и службам не действуют внутри программы.</p></div>'+actions("Выдать токен")+'</form>')
+    (template ? '<p class="notice-inline">Образец · '+esc(template.owner)+'. Старый токен продолжает действовать. Права Windows выберите заново.</p>' : "")+
+    '<div class="mcp-tabs" role="group" aria-label="Область доступа">'+Object.entries(tabs).map(([key,title])=>
+      '<button type="button" data-scope="'+key+'">'+title+'</button>').join("")+'</div>'+
+    '<div class="mcp-workspace"><div class="mcp-bases"><input type="search" aria-label="Найти базу" placeholder="Найти базу" autocomplete="off">'+
+    '<div data-base-list role="group" aria-label="Базы 1С"></div></div>'+
+    '<div class="mcp-functions"><strong data-current-base></strong>'+
+    '<p data-global-notice hidden>Общие права действуют на весь Диспетчер, независимо от выбора баз.</p>'+
+    '<div data-windows hidden><label>Профиль ОС<select name="os_profile"><option value="">Без профиля</option>'+
+    profiles.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join("")+'</select></label>'+
+    '<p class="sub">'+(profiles.length ? 'Профиль ограничивает доступные действия. При смене профиля права Windows сбросятся.' :
+      'Добавьте профиль в файл mcp-os.json на сервере Диспетчера.')+'</p></div>'+
+    '<div class="mcp-matrix"></div></div></div>'+
+    '<p class="risk-check" data-program-warning hidden>Запущенная программа получит права учётной записи Диспетчера без ограничений токена по каталогам и базам.</p>'+
+    '<p class="risk-check" data-command-warning hidden>Произвольные команды агента могут изменять конфигурацию и данные выбранных баз.</p>'+
+    '<details class="mcp-review"><summary data-access-totals></summary><div data-access-preview></div></details>'+
+    '</div>'+actions("Выдать токен")+'</form>')
   const form=$('[data-form="mcp-issue"]',modal)
-  if (template) {
-    form.elements.owner.value=template.owner
-    for (const input of form.querySelectorAll(".grant-cell input"))
-      input.checked=template.grants[input.name]?.includes(input.value) || false
-    for (const input of form.querySelectorAll("[name=tool]"))
-      input.checked=template.tools.includes(input.value)
+  form.elements.owner.value=template?.owner || ""
+  form.permissions=permissions
+  const find=selector=>$(selector,form)
+  const search=find('[type="search"]'), list=find("[data-base-list]"), matrix=find(".mcp-matrix")
+  const visibleBases=()=>bases.filter(b=>b.name.toLowerCase().includes(search.value.trim().toLowerCase()))
+  const selected=()=>scope==="bases" ? permissions.bases[base?.id] || [] : permissions[scope]
+  function baseList() {
+    list.innerHTML=visibleBases().map(b=>'<button type="button" data-base-choice="'+esc(b.id)+'" aria-pressed="'+(b===base)+
+      '"><span>'+esc(b.name)+'</span><small aria-hidden="true"></small></button>').join("") ||
+      '<p class="sub">'+(bases.length ? "Базы не найдены" : "Нет зарегистрированных баз")+'</p>'
   }
-  form.addEventListener("input",event=>{
-    if (event.target.type==="search" || event.target.name==="owner") syncMcpIssueForm(form)
+  function summary() {
+    const {bases,common,windows}=permissions
+    for (const button of list.children) {
+      if (!button.dataset.baseChoice) continue
+      button.setAttribute("aria-pressed",String(button.dataset.baseChoice===base?.id))
+      $("small",button).textContent=bases[button.dataset.baseChoice]?.length || ""
+    }
+    const keys=Object.values(bases).flat()
+    const count=keys.length+common.length+windows.length
+    find("[data-access-totals]").textContent=count ?
+      "Проверить выбор · баз "+Object.keys(bases).length+" · общих прав "+common.length+" · Windows "+windows.length :
+      "Выберите права для токена"
+    find("[data-access-preview]").innerHTML=count ? mcpPermissionSummary(permissions) :
+      "Чтение и запись выдаются независимо. Нажмите на название группы, чтобы увидеть её команды."
+    find("[data-program-warning]").hidden=!windows.includes("program.write")
+    find("[data-command-warning]").hidden=!keys.includes("command.write")
+    const full=form.elements.mode.value==="super"
+    find("#mcp-scoped-access").hidden=full
+    find("#mcp-super-summary").hidden=!full
+    find('[type="submit"]').disabled=!full && !count
+  }
+  function render() {
+    for (const tab of form.querySelectorAll("[data-scope]"))
+      tab.setAttribute("aria-pressed",String(scope===tab.dataset.scope))
+    find(".mcp-bases").hidden=find("[data-current-base]").hidden=scope!=="bases"
+    find("[data-current-base]").textContent=base?.name || "Выберите базу"
+    find("[data-global-notice]").hidden=scope!=="common"
+    find("[data-windows]").hidden=scope!=="windows"
+    const profile=profiles.find(p=>p.name===form.elements.os_profile.value)
+    const osGroups=permissions.windows.includes("program.write") ? profile?.groups : profile?.restricted
+    const rows=groups.filter(g=>g.scope===scope).map(g=>{
+      const cells=[], descriptions=[]
+      for (const [mode,title] of [["read","Чтение"],["write","Запись"]]) {
+        const key=g.key+"."+mode
+        const names=scope==="windows" ? (g.key==="program" ? profile?.groups : osGroups)?.[key] || [] :
+          g[mode].filter(n=>scope!=="bases" || base && (!kinds.get(n).length || kinds.get(n).includes(base.kind)))
+        if (names.length) descriptions.push('<div>'+title+'<code>'+names.map(esc).join(", ")+'</code></div>')
+        cells.push(names.length ? '<td><label><input type="checkbox" aria-label="'+esc(title+" · "+g.title)+
+          '" data-permission="'+key+'"'+(selected().includes(key) ? " checked" : "")+'></label></td>' :
+          '<td title="Недоступно">—</td>')
+      }
+      return descriptions.length ? '<tr><th scope="row"><details><summary>'+esc(g.title)+'</summary>'+
+        descriptions.join("")+'</details></th>'+cells.join("")+'</tr>' : ""
+    }).join("")
+    matrix.innerHTML=rows ? '<table aria-label="Права по группам"><thead><tr><th>Функции</th><th>Чтение</th><th>Запись</th></tr></thead>'+
+      '<tbody>'+rows+'</tbody></table>' : ""
+    matrix.hidden=!rows
+    matrix.scrollTop=0
+    summary()
+  }
+  search.addEventListener("input",()=>{
+    if (!visibleBases().includes(base)) base=visibleBases()[0]
+    baseList()
+    render()
   })
   form.addEventListener("click",event=>{
-    const button=event.target.closest("[data-right-group]")
+    const button=event.target.closest("[data-base-choice],[data-scope]")
     if (!button) return
-    const hide=button.getAttribute("aria-pressed")==="true"
-    button.setAttribute("aria-pressed",String(!hide))
-    const i=Number(button.dataset.rightGroup)
-    for (const row of form.querySelectorAll(".grant-table tbody tr"))
-      for (const cell of [row.cells[1+i*2],row.cells[2+i*2]]) cell.hidden=hide
-    const header=$(".grant-table thead",form)
-    if (header) {
-      header.rows[0].cells[i+1].hidden=hide
-      for (const cell of [header.rows[1].cells[i*2],header.rows[1].cells[i*2+1]]) cell.hidden=hide
-      form.querySelectorAll("colgroup")[i+1].hidden=hide
-    }
+    if (button.dataset.scope) scope=button.dataset.scope
+    else base=idOf(bases,button.dataset.baseChoice)
+    render()
   })
-  syncMcpIssueForm(form)
-}
-function syncMcpIssueForm(form) {
-  const superAccess=form.elements.mode.value==="super"
-  $("#mcp-super-summary").hidden=!superAccess
-  $("#mcp-scoped-access").hidden=superAccess
-  const grants=new Map()
-  for (const input of form.querySelectorAll(".grant-cell input:checked")) {
-    if (!grants.has(input.name)) grants.set(input.name,new Set())
-    grants.get(input.name).add(input.value)
-  }
-  $("#grant-count").textContent="Выбрано баз: "+grants.size
-  const profile=mcpState.os_profiles.find(entry=>entry.name===form.elements.os_profile.value)
-  const catalog=new Map(mcpState.tool_catalog.map(item=>[item.name,item]))
-  const baseSearch=$("[data-grant-search]",form).value.trim().toLocaleLowerCase("ru")
-  for (const row of form.querySelectorAll(".grant-table tbody tr"))
-    row.hidden=!row.cells[0].textContent.toLocaleLowerCase("ru").includes(baseSearch)
-  const search=$("[data-tool-search]",form).value.trim().toLocaleLowerCase("ru")
-  const effective=Object.fromEntries([...grants].map(([key])=>[key,[]])), common=[]
-  const bases=new Map(state.bases.map(b=>[b.id,b]))
-  let selected=0, matched=0
-  for (const input of form.querySelectorAll('[name="tool"]')) {
-    const item=catalog.get(input.value)
-    const targets=item.base_rights ? [...grants].filter(([key,rights])=>
-      (!item.kinds?.length || item.kinds.includes(bases.get(key)?.kind)) &&
-      item.base_rights.some(required=>required.every(right=>rights.has(right)))) : []
-    const eligible=["os","powershell"].includes(item.group) ? profile?.tools.includes(item.name) :
-      !item.base_rights || targets.length>0
-    input.disabled=!eligible
-    if (!eligible) input.checked=false
-    if (input.checked) {
-      selected++
-      if (item.base_rights) for (const [id] of targets) effective[id].push(item.name)
-      else common.push(item.name)
+  form.addEventListener("change",({target})=>{
+    if (target.name==="os_profile") {
+      permissions.windows=[]
+      render()
+    } else if (target.dataset.permission) {
+      const key=target.dataset.permission
+      const next=target.checked ? [...selected(),key] : selected().filter(k=>k!==key)
+      if (key==="program.write") {
+        const profile=profiles.find(p=>p.name===form.elements.os_profile.value)
+        permissions.windows=target.checked ? next : next.filter(k=>profile.restricted[k])
+        render()
+        find('[data-permission="program.write"]')?.focus()
+      } else if (scope!=="bases") permissions[scope]=next
+      else if (next.length) permissions.bases[base.id]=next
+      else delete permissions.bases[base.id]
     }
-    const label=input.closest("label")
-    label.hidden=!label.textContent.toLocaleLowerCase("ru").includes(search)
-    if (!label.hidden) matched++
-  }
-  for (const group of form.querySelectorAll(".mcp-tool-group")) {
-    const enabled = group.querySelectorAll('[name="tool"]:enabled')
-    const checked = group.querySelectorAll('[name="tool"]:checked')
-    group.querySelector(".mcp-tool-group-count").textContent = "Выбрано "+checked.length+" · доступно "+enabled.length+" из "+group.querySelectorAll("[name=tool]").length
-    group.hidden=!group.querySelector("label:not([hidden])")
-    if (search) {
-      if (!("beforeSearch" in group.dataset)) group.dataset.beforeSearch=String(group.open)
-      group.open=!group.hidden
-    } else if ("beforeSearch" in group.dataset) {
-      group.open=group.dataset.beforeSearch==="true"
-      delete group.dataset.beforeSearch
-    }
-  }
-  $("[data-no-tools]",form).hidden=!!matched
-  $("[data-program-warning]",form).hidden=!common.includes("os_program_start")
-  $("[data-access-totals]",form).textContent=[form.elements.owner.value || "Без владельца",
-    "Баз · "+grants.size,"Команд · "+selected,"Глобальных и ОС · "+common.length].join("   /   ")
-  const preview=$("[data-access-preview]",form)
-  const next=accessBreakdown(effective,common)
-  if (preview.innerHTML!==next) preview.innerHTML=next
-  $("#mcp-tool-count").textContent="Выбрано "+selected
-  $('[type="submit"]',form).disabled=!superAccess && !selected
+    summary()
+  })
+  baseList()
+  render()
 }
 function mcpIssued(token) {
   openModal("Токен MCP выдан", '<div class="form"><p>Скопируйте токен. Он показан один раз.</p>'+
@@ -2505,6 +2493,23 @@ function bindRepositories(base) {
   }
 }
 
+function ragFields(rag = {}) {
+  const states={queued:"Ожидает свободной базы", indexing:"Идёт индексация", ready:"Индекс готов", error:"Ошибка индексации"}
+  const status=rag.enabled ? '<div role="status"><strong>'+esc(states[rag.state])+'</strong>'+
+    (rag.error ? '<p>'+esc(rag.error)+'</p>' : '')+
+    (rag.indexed_at ? '<div>Обновлён '+esc(date(rag.indexed_at))+' · Модулей '+esc(rag.modules)+' · Фрагментов '+esc(rag.chunks)+'</div>' : '')+
+    (rag.next_at && ["ready","error"].includes(rag.state) ? '<small>Следующий запуск '+esc(date(rag.next_at))+'</small>' : '')+
+    '</div>' : ''
+  return '<fieldset class="card-fields" id="base-rag">'+
+    '<label class="risk-check neutral"><input type="checkbox" name="rag_enabled"'+(rag.enabled ? ' checked' : '')+
+    '><span>Индексировать код 1С для поиска через MCP (RAG)<br><small>Диспетчер хранит фрагменты BSL на этом сервере. После отключения индекс удаляется.</small></span></label>'+
+    '<fieldset class="card-fields" id="rag-options"'+(rag.enabled ? '' : ' disabled hidden')+'>'+
+    '<label>Ежедневное обновление '+serverTimeLabel()+'<input type="time" required name="rag_time" value="'+esc(rag.time || "03:00")+'"></label>'+
+    '<label class="risk-check neutral"><input type="checkbox" name="rag_extensions"'+(rag.extensions ? ' checked' : '')+
+    '><span>Включить код всех расширений</span></label>'+
+    '<small>При первом включении и после изменения кода через Диспетчер индекс обновится, как только база освободится.</small>'+
+    status+'</fieldset></fieldset>'
+}
 function baseForm(b = null) {
   const platforms = [...new Set([...(state.platforms || []), ...(b?.platform ? [b.platform] : [])])]
   const saved = state.update_policies?.["base:"+b?.id] || {}
@@ -2549,11 +2554,14 @@ function baseForm(b = null) {
   const tabs=[["Основное",basic],["Доступ и платформа",access],["Обновление",updates],
     ["Дополнительно",'<fieldset class="card-fields" id="base-advanced">'+policyFields("base",b?.id)+'</fieldset>'],
     ["Хранилища",repositoryFields(b,saved)],
+    ["Поиск по коду",ragFields(b?.rag)],
     ["Резервирование",'<fieldset class="card-fields" id="sql-options">'+backupFields(b)+'</fieldset>']]
   openModal(b ? "Настройки базы · "+b.name : "Добавить базу",
     '<form class="form base-editor" data-form="'+(b ? "edit-base" : "base")+'" data-id="'+esc(b?.id)+'">'+
     window.updateSettings.tabs("base-card",tabs,"Параметры базы")+actions(b ? "Сохранить" : "Добавить")+'</form>')
   bindRepositories(b)
+  const enabled=$('[name="rag_enabled"]',modal), options=$("#rag-options",modal)
+  enabled.addEventListener("change",()=>{ options.disabled=options.hidden=!enabled.checked })
   updateConnectionHint()
   syncPolicyInheritance($('[data-update-settings="base"]',modal),b?.update_group)
 }
@@ -2892,7 +2900,7 @@ function updateConnectionHint() {
   $("#connection-title").textContent = kind==="web" ? "Адрес веб-публикации" : server ? "Сервер и имя базы" : kind==="auto" ? "Папка базы или сервер и имя базы" : "Каталог файловой базы"
   connection.placeholder = kind==="web" ? "https://server/accounting/" : server ? "server1c\\accounting" : "D:\\Базы\\Бухгалтерия"
   $("[data-pick]",connection.parentElement).hidden=server || kind==="web"
-  for (const [id,available] of [["base-access",modern],["base-update-options",modern],["base-advanced",modern],["base-repositories",modern],["sql-options",server]]) {
+  for (const [id,available] of [["base-access",modern],["base-update-options",modern],["base-advanced",modern],["base-repositories",modern],["base-rag",modern],["sql-options",server]]) {
     const fields=document.getElementById(id)
     const panel=fields.closest('[role="tabpanel"]')
     document.getElementById(panel.getAttribute("aria-labelledby")).hidden=!available
@@ -3866,10 +3874,14 @@ document.addEventListener("click", async (ev) => {
       await showApplicationStatus(b,b.dataset.cmd==="check-windows-service")
       break
     case "install-app-update":
-      openModal("Установить новую версию",
-        '<form class="form" data-form="install-app-update"><input type="hidden" name="version" value="'+esc(id)+'">'+
-        '<p>Установить версию '+esc(id)+' из GitHub? Диспетчер перезапустится.</p>'+
-        actions("Загрузить и установить")+'</form>')
+      if (pending) return
+      pending=true
+      try {
+        await installApplicationUpdate(id)
+      } catch (error) {
+        modal.close()
+        showNotice(error.message,true)
+      } finally { pending=false }
       break
     case "manage-windows-service": {
       const installing=id==="install"
@@ -4130,7 +4142,6 @@ document.addEventListener("change", (ev) => {
       if (result) renderPublicationLookup(target.form,result)
     }
   }
-  if (target.form?.dataset.form==="mcp-issue") syncMcpIssueForm(target.form)
   if (target.name==="kind" && ["add-publication-server","edit-publication-server"].includes(target.form?.dataset.form))
     syncPublicationServer(target.form)
   if (target.form?.dataset.form==="batch-operation") {
@@ -4259,7 +4270,17 @@ document.addEventListener("submit", async (ev) => {
   if (body.action === "revoke_patch" && body.package_id === "by-name") delete body.package_id
   if (name === "base" || name === "edit-base") {
     if (body.kind==="auto") body.kind=serverConnection(body.connection) ? "server" : "file"
-    if (supportsBatch(body)) body.run_bsp=form.elements.run_bsp.checked
+    if (supportsBatch(body)) {
+      body.run_bsp=form.elements.run_bsp.checked
+      body.rag={enabled:form.elements.rag_enabled.checked}
+      if (body.rag.enabled) {
+        body.rag.time=form.elements.rag_time.value
+        body.rag.extensions=form.elements.rag_extensions.checked
+      }
+      delete body.rag_enabled
+      delete body.rag_time
+      delete body.rag_extensions
+    }
     else {
       const old=idOf(state.bases,id)
       body.user=old?.user || ""
@@ -4402,31 +4423,12 @@ document.addEventListener("submit", async (ev) => {
         body.owner=body.owner?.trim() || ""
       }
     }
-    if (name==="install-app-update") {
-      submit.textContent="Загружаем и проверяем выпуск…"
-      const staged=await api("/api/application/stage-update",{version:body.version,confirm:true})
-      await api("/api/application/install-update",{id:staged.id,confirm:true})
-      $("#modal-body").innerHTML='<div class="dialog-content"><p role="status">Диспетчер перезапускается…</p></div>'
-      for (let attempt=0;attempt<65;attempt++) {
-        await new Promise(resolve=>setTimeout(resolve,1000))
-        const health=await api("/api/health").catch(()=>null)
-        if (health?.version===staged.version) {
-          location.reload()
-          return
-        }
-      }
-      modal.close()
-      showNotice("Установка не подтверждена. Проверьте состояние программы.",true)
-      return
-    }
     if (name==="install-service" || name==="remove-service") body.confirm=true
     if (name==="stop-job") body.confirm=true
     if (name==="add-archive" || name==="edit-archive") Object.assign(body,archiveStorageValues(values))
     if (name==="mcp-issue") {
-      const grants = Object.fromEntries(state.bases.map(base=>[base.id,values.getAll(base.id)])
-        .filter(([,rights])=>rights.length))
       const request=body.mode==="super" ? {super_access:true} :
-        {grants, tools:values.getAll("tool"), os_profile:body.os_profile}
+        {permissions:form.permissions, os_profile:form.permissions.windows.length ? body.os_profile : ""}
       const issued = await api(paths[name], {owner:body.owner,...request})
       mcpBefore=""
       mcpIssued(issued.token)

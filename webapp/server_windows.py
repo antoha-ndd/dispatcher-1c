@@ -4,9 +4,9 @@ from ctypes import wintypes
 import json
 import os
 import subprocess
-import threading
 
 import mcp_os
+from server_terminal import Terminal
 
 POWERSHELL = r"WindowsPowerShell\v1.0\powershell.exe"
 PROTECTED = {"csrss", "wininit", "winlogon", "lsass", "services", "system", "smss",
@@ -90,14 +90,11 @@ def service(data):
     return mcp_os.manage_service({"services": {name: [action]}}, name, action, True, wait_for_state=True)
 
 
-def terminal(shell, cwd):
+def terminal(shell, cwd, cols, rows):
     if shell == "cmd":
-        launch = ("cmd.exe", ["/D"], True)
+        command = [mcp_os.system_executable("cmd.exe"), "/D"]
     elif shell == "powershell":
-        launch = (POWERSHELL, ["-NoLogo", "-NoProfile", "-NoExit", "-Command",
-                  "[Console]::InputEncoding=[Console]::OutputEncoding=$OutputEncoding=[Text.UTF8Encoding]::new($false)"], True)
+        command = [mcp_os.system_executable(POWERSHELL), "-NoLogo", "-NoProfile"]
     else:
         raise ValueError("Выберите CMD или PowerShell.")
-    process = mcp_os.Process("panel", shell, 3600, launch)
-    threading.Thread(target=process.run, args=(cwd,), daemon=True).start()
-    return process
+    return Terminal(command, cwd, cols, rows)

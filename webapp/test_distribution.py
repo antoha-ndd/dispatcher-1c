@@ -144,6 +144,48 @@ def verify_designer(rpc, cli, headers, root, base, register):
     assert any(port["port"] == 1541 for port in call("cluster_diagnose", base_id=server)["ports"])
 
 
+def verify_rag(rpc, url, headers, state, base):
+    """Wait for the real worker, including a BSL change made through the packaged HTTP endpoint."""
+    tools = ["rag_status","rag_search","set_infobase_settings","metadata_get_module","metadata_write_module"]
+    issue = urllib.request.Request(url+"/api/mcp/tokens",data=json.dumps(
+        dict(owner="Code probe",tools=tools,grants={base:["config_read","config_write","settings_write"]})).encode(),
+        headers={"Content-Type":"application/json","X-CSRF":state["token"]})
+    with urllib.request.urlopen(issue,timeout=15) as response:
+        access = {**headers,"Authorization":"Bearer "+json.load(response)["token"]}
+
+    def call(tool, **args):
+        response = rpc("tools/call",dict(name=tool,arguments=dict(base_id=base,**args)),access)
+        assert not response.get("isError"),response
+        return response["structuredContent"]
+
+    def ready():
+        deadline = time.monotonic()+120
+        while time.monotonic()<deadline:
+            status = call("rag_status")
+            assert status["state"]!="error",status
+            if status["state"]=="ready":
+                return
+            time.sleep(.5)
+        raise TimeoutError("RAG")
+
+    assert {t["name"] for t in rpc("tools/list",request_headers=access)["tools"]}==set(tools)
+    assert not call("rag_status")["enabled"]
+    call("set_infobase_settings",rag=dict(enabled=True),confirm=True)
+    ready()
+    assert call("rag_search",query="Контроль")["items"][0]["path"]==MODULE
+    before = call("metadata_get_module",path=MODULE)
+    try:
+        result = call("metadata_write_module",path=MODULE,expected_sha256=before["sha256"],
+                      code=before["source"]+"\n// ИндексПроверки",confirm=True)
+        assert result["verified"]
+        ready()
+        assert "ИндексПроверки" in call("rag_search",query="ИндексПроверки")["items"][0]["source"]
+    finally:
+        call("set_infobase_settings",rag=dict(enabled=False),confirm=True)
+    call("metadata_write_module",path=MODULE,expected_sha256=result["sha256"],code=before["source"],confirm=True)
+    print("PASS HTTP MCP: scheduled worker, metadata round trip, RAG refresh after module change.")
+
+
 def verify(archive):
     with tempfile.TemporaryDirectory(prefix="dispatcher-release-") as temp:
         root=Path(temp)
@@ -251,6 +293,7 @@ def verify(archive):
             stored=rpc("tools/call",dict(name="query_infobase",arguments={
                 "base_id":base,"query":"SELECT Description FROM Catalog.Probe"}))
             assert stored["structuredContent"]["rows"]==[["Updated"]]
+            verify_rag(rpc,url,headers,state,base)
             verify_designer(rpc, cli, headers, root, base, register)
             assert cli("mcp-token","--revoke","--data",str(root/"profile"))=={"revoked":True}
             assert rpc("tools/list")==401

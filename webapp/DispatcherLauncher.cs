@@ -176,7 +176,17 @@ internal static class Launcher
         if (!Folder.Equals(ServiceProgram, StringComparison.OrdinalIgnoreCase)) CopyProgram(Folder, ServiceProgram);
         PrepareServiceData();
         RegisterService();
-        using (var service = new ServiceController(DispatcherService.Name)) service.Start();
+        try
+        {
+            DispatcherUpdate.ConfigureTask(ServiceProgram);
+            using (var service = new ServiceController(DispatcherService.Name)) service.Start();
+        }
+        catch
+        {
+            RunSc("delete " + DispatcherService.Name);
+            DispatcherUpdate.ConfigureTask(null);
+            throw;
+        }
     }
 
     internal static void PrepareServiceData()
@@ -213,16 +223,10 @@ internal static class Launcher
 
     private static void Remove()
     {
-        using (var service = Installed())
-        {
-            if (service == null) return;
-            if (service.Status != ServiceControllerStatus.Stopped)
-            {
-                if (service.Status != ServiceControllerStatus.StopPending) service.Stop();
-                service.WaitForStatus(ServiceControllerStatus.Stopped);
-            }
-        }
+        using (var service = Installed()) if (service == null) return;
+        DispatcherUpdate.Stop(DispatcherUpdate.InstalledFolder());
         RunSc("delete " + DispatcherService.Name);
+        DispatcherUpdate.ConfigureTask(null);
     }
 
     private static string Option(string[] args, string name, string defaultValue)
@@ -240,7 +244,11 @@ internal static class Launcher
         bool quiet = Array.IndexOf(args, "--quiet") >= 0;
         try
         {
-            if (Array.IndexOf(args, "--service") >= 0)
+            if (args.Length == 2 && args[0] == "--apply-msi" && quiet)
+                DispatcherUpdate.Apply();
+            else if (args.Length == 3 && args[0] == "--stop-for-update" && quiet)
+                DispatcherUpdate.Stop(Path.GetFullPath(args[1]));
+            else if (Array.IndexOf(args, "--service") >= 0)
             {
                 string data = Path.GetFullPath(Option(args, "--data", DispatcherService.Data));
                 int port;

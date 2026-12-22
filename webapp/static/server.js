@@ -1,6 +1,6 @@
 "use strict"
 
-// Tokens, directory contents and command history live only in this page.
+// Tokens, directory contents and terminal state live only in this page.
 const serverTools = (() => {
   const tabs={list:"Файлы",terminal:"Терминал",processes:"Процессы",services:"Службы Windows"}
   const serviceState={Running:"Работает",Stopped:"Остановлена",Paused:"Приостановлена",
@@ -12,7 +12,6 @@ const serverTools = (() => {
   }
   const button=(label,action,icon="",style="",disabled=false)=>
     btn(label,action,icon,style,"",disabled).replace("data-cmd","data-server")
-  const submit=label=>`<button type="submit" class="btn primary">${esc(label)}</button>`
   const byId=id=>document.getElementById("srv-"+id)
   const collator=new Intl.Collator("ru",{numeric:true,sensitivity:"base"})
   let root, auth, view, commander, terminal, busy, editor, serial=0
@@ -34,9 +33,12 @@ const serverTools = (() => {
     if (!response.ok) {
       if (response.status===403 && session && auth?.session===session) {
         lock()
-        if (view!=="list" && root?.isConnected) byId("view").replaceChildren()
+        if (view!=="list" && root?.isConnected) {
+          byId("view").replaceChildren()
+          message(data.error || "Сеанс завершён. Откройте вкладку инструмента снова.",true)
+        }
       }
-      throw new Error(data.error || "Запрос отклонён.")
+      throw Object.assign(new Error(data.error || "Запрос отклонён."),{status:response.status})
     }
     return data
   }
@@ -65,7 +67,7 @@ const serverTools = (() => {
     }
   }
   function lock() {
-    if (terminal) clearTimeout(terminal.timer)
+    terminal?.dispose()
     auth=terminal=null
     byId("admin")?.remove()
   }
@@ -247,64 +249,12 @@ const serverTools = (() => {
     await commander.refresh()
     message("Файл сохранён.")
   }
-  function showTerminal() {
-    const active=!!terminal?.id
-    byId("view").innerHTML=`<section class="panel">
-      <div class="srv-bar"><select id="srv-shell" aria-label="Оболочка" class="filter" ${active?"disabled":""}>
-      <option value="cmd">CMD</option><option value="powershell">PowerShell</option></select>
-      ${active?button("Остановить","term-stop","stop","danger"):button("Запустить","term-start","run","primary")}
-      ${button("Очистить","term-clear","","subtle")}
-      <span class="sub">${active?"Начальная папка":"Рабочая папка"} · ${esc(terminal?.path || commander?.path || "Профиль Диспетчера")}</span></div>
-      <pre id="srv-log" tabindex="0" aria-label="Вывод терминала"></pre>
-      <form class="srv-bar" id="srv-send"><input class="filter" id="srv-line" aria-label="Команда" placeholder="Введите команду" autocapitalize="off" autocomplete="off" spellcheck="false" ${active?"":"disabled"}>
-      ${active?submit("Отправить"):""}</form></section>
-      <p class="sub">Построчный ввод. Стрелки вверх и вниз открывают историю команд. Остановка завершит оболочку и дочерние процессы.</p>`
-    if (terminal) {
-      byId("log").textContent=terminal.log
-      byId("shell").value=terminal.shell
-      byId("log").scrollTop=byId("log").scrollHeight
-    }
-    if (active) {
-      byId("line").focus()
-      byId("line").onkeydown=e=>{
-        if (!["ArrowUp","ArrowDown"].includes(e.key)) return
-        e.preventDefault()
-        terminal.index=Math.max(0,Math.min(terminal.history.length,terminal.index+(e.key==="ArrowUp"?-1:1)))
-        e.target.value=terminal.history[terminal.index] || ""
-      }
-    }
-  }
-  async function poll(term) {
-    if (term!==terminal || !term.id) return
-    try {
-      const output=await request("terminal-read",{id:term.id,...term.offset})
-      if (term!==terminal || !term.id) return
-      for (const stream of ["stdout","stderr"]) {
-        const part=output[stream]
-        if (part.truncated) term.log+="\n[Часть вывода пропущена]\n"
-        term.offset[stream]=part.next_offset
-        const bytes=Uint8Array.from(atob(part.data),c=>c.charCodeAt(0))
-        term.log=(term.log+term.decoder[stream].decode(bytes,{stream:!part.eof})).slice(-300000)
-      }
-      if (output.stdout.eof && output.stderr.eof) {
-        term.id=null
-        term.log+="\n"+(output.error || "Терминал завершён · "+(output.exit_code??output.state))
-        if (view==="terminal") showTerminal()
-        return
-      }
-      const log=byId("log")
-      if (log && log.textContent!==term.log) {
-        const follow=log.scrollHeight-log.scrollTop-log.clientHeight<45
-        log.textContent=term.log
-        if (follow) log.scrollTop=log.scrollHeight
-      }
-      term.timer=setTimeout(()=>poll(term),view==="terminal"?400:2000)
-    } catch(e) {
-      if (terminal===term && term.id) {
-        message("Нет ответа терминала. "+e.message,true)
-        term.timer=setTimeout(()=>poll(term),3000)
-      }
-    }
+  async function showTerminal() {
+    const current=serial
+    const {ServerTerminal}=await import("/terminal.js")
+    if (current!==serial || !root?.isConnected || !auth) return
+    terminal ??= new ServerTerminal(request,button)
+    terminal.mount(byId("view"),commander?.path)
   }
   async function act(action,control) {
     if (Object.hasOwn(tabs,action)) return show(action)
@@ -324,32 +274,10 @@ const serverTools = (() => {
       case "editor-download": return download({path:editor.path,revision:editor.revision})
       case "reread": return readEditor()
       case "save": return save()
-      case "term-start": {
-        const shell=byId("shell").value, path=commander?.path
-        const {id}=await request("terminal-start",{shell,path})
-        terminal={shell,path,id,offset:{},log:"",history:[],index:0,decoder:{stdout:new TextDecoder(),stderr:new TextDecoder()}}
-        showTerminal()
-        return poll(terminal)
-      }
-      case "term-clear":
-        if (terminal) terminal.log=""
-        byId("log").textContent=""
-        return
-      case "term-stop":
-        if (!confirm("Завершить оболочку и все её дочерние процессы?")) return
-        await request("terminal-stop",{id:terminal.id})
-        clearTimeout(terminal.timer)
-        terminal.id=null
-        return showTerminal()
-      case "send": {
-        const input=byId("line"),line=input.value
-        await request("terminal-send",{id:terminal.id,line})
-        terminal.history.push(line)
-        terminal.index=terminal.history.length
-        if (line===input.value) input.value=""
-        input.focus()
-        return
-      }
+      case "term-start": return terminal.start()
+      case "term-stop": return terminal.stop()
+      case "term-clear": return terminal.clear()
+      case "term-expand": return terminal.expand()
       case "terminate":
         if (!confirm(`Завершить ${row.name} (PID ${row.pid})? Несохранённые данные будут потеряны.`)) return
         message("Завершение процесса…")

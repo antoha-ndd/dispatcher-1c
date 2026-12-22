@@ -30,6 +30,9 @@ internal static class DispatcherInstallChecks
                 case "destination": CheckDestination(args[1]); break;
                 case "port": CheckPort(); break;
                 case "health": WaitForHealth(args[1]); break;
+                case "stop": DispatcherUpdate.Stop(DispatcherUpdate.InstalledFolder()); break;
+                case "register-update": DispatcherUpdate.ConfigureTask(DispatcherUpdate.InstalledFolder()); break;
+                case "remove-update": DispatcherUpdate.ConfigureTask(null); break;
                 case "migrate": Launcher.RunServiceInstallation(DetachLegacy); break;
                 case "restore": Launcher.RunServiceInstallation(RestoreLegacy); break;
                 case "commit": Registry.LocalMachine.DeleteSubKey(MigrationKey, false); break;
@@ -103,15 +106,14 @@ internal static class DispatcherInstallChecks
         using (var service = new ServiceController(DispatcherService.Name))
         {
             var status = service.Status;
-            if (status != ServiceControllerStatus.Stopped && status != ServiceControllerStatus.Running)
-                throw new InvalidOperationException("Дождитесь завершения запуска или остановки прежней службы.");
             using (var state = Registry.LocalMachine.CreateSubKey(MigrationKey))
-                state.SetValue("WasRunning", status == ServiceControllerStatus.Running ? 1 : 0, RegistryValueKind.DWord);
+                state.SetValue("WasRunning", status == ServiceControllerStatus.Stopped ? 0 : 1, RegistryValueKind.DWord);
             if (status == ServiceControllerStatus.Running)
             {
-                StopWhenIdle();
-                service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(25));
+                try { StopWhenIdle(); }
+                catch (WebException error) { if (error.Response != null) throw; }
             }
+            DispatcherUpdate.Stop(Launcher.ServiceProgram);
         }
         Launcher.RunSc("delete " + DispatcherService.Name);
         CheckPort();

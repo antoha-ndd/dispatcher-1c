@@ -1191,16 +1191,22 @@ def verify(root):
             fits(320)
             page.get_by_label("Раздел настроек").select_option("settings/application")
             page.route("**/api/application/check-updates",lambda route:route.fulfill(json={
-                "version":"9.0.0","available":True,"installable":True,
+                "version":"9.0.0","available":True,"installable":True,"service":True,
                 "link":"https://github.com/antoha-ndd/dispatcher-1c/releases/tag/v9.0.0",
             }))
             page.route("**/api/application/service",lambda route:route.fulfill(json={
                 "installed":False,"running":False,"can_manage":True,"port":8792,
             }))
             page.get_by_role("button",name="Проверить обновления в GitHub").click()
-            page.get_by_role("button",name="Установить обновление").click()
-            expect(dialog.get_by_text("Установить версию 9.0.0 из GitHub? Диспетчер перезапустится.")).to_be_visible()
-            dialog.get_by_role("button",name="Отмена",exact=True).click()
+            page.route("**/api/application/stage-update",lambda route:route.fulfill(json={"id":"a"*32,"version":"9.0.0"}))
+            page.route("**/api/application/install-update",lambda route:route.fulfill(json={"ok":True,"msi":True}))
+            page.route("**/api/health?update=*",lambda route:route.fulfill(json={"update":{"ok":False,"error":"Тест отката"}}))
+            with page.expect_request("**/api/application/stage-update") as staged, \
+                    page.expect_request("**/api/application/install-update") as installed:
+                page.get_by_role("button",name="Установить обновление").click()
+            assert staged.value.post_data_json==dict(version="9.0.0",confirm=True)
+            assert installed.value.post_data_json==dict(id="a"*32,confirm=True)
+            expect(page.locator("#notice")).to_contain_text("Тест отката")
             page.get_by_role("button",name="Показать состояние службы").click()
             page.get_by_role("button",name="Установить службу",exact=True).click()
             expect(dialog.get_by_role("heading",name="Установить службу Windows")).to_be_visible()
@@ -1210,70 +1216,50 @@ def verify(root):
             assert page.locator("#nav a").all_text_contents()[:4]==["Базы","Журнал операций","Расписание","MCP"]
             page.get_by_role("button",name="Выдать токен").click()
             dialog.get_by_label("Владелец").fill("Тестовый аналитик")
-            matrix=dialog.get_by_role("table",name="Права по базам")
-            web_row=matrix.get_by_role("row").filter(has_text="Веб-публикация")
-            assert web_row.get_by_role("checkbox").count()==6
-            assert matrix.get_by_role("checkbox").count()==(matrix.locator("tbody tr").count()-1)*10+6
+            matrix=dialog.get_by_role("table",name="Права по группам")
+            choose=lambda name:dialog.get_by_role("button",name=name,exact=True).click()
+            choose("Веб-публикация")
+            expect(matrix.get_by_text("Данные и документы")).to_have_count(0)
+            expect(dialog.get_by_role("button",name="Выдать токен")).to_be_disabled()
+            dialog.get_by_label("Найти базу").fill("Учебная")
+            choose("Учебная А")
             assert matrix.locator(":checked").count()==0
-            page.set_viewport_size(dict(width=390,height=844))
-            assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
-            assert matrix.evaluate("table => table.scrollWidth <= table.parentElement.clientWidth")
-            page.set_viewport_size(dict(width=1280,height=800))
-            matrix.get_by_label("Чтение данных для базы «Учебная А»",exact=True).check()
-            matrix.get_by_label("Запись данных для базы «Учебная А»",exact=True).check()
-            matrix.get_by_label("Чтение конфигурации для базы «Учебная Б»",exact=True).check()
-            matrix.get_by_label("Изменение конфигурации для базы «Учебная Б»",exact=True).check()
-            matrix.get_by_label("Изменение конфигурации для базы «Учебная А»",exact=True).check()
-            matrix.get_by_label("Изменение конфигурации для базы «Учебная А»",exact=True).uncheck()
-            dialog.get_by_text("Операции и статусы",exact=True).click()
-            expect(dialog.get_by_label("get_operation_status",exact=True)).to_be_disabled()
-            matrix.get_by_label("Просмотр операций для базы «Учебная А»",exact=True).check()
-            dialog.get_by_label("get_operation_status",exact=True).check()
-            expect(dialog.get_by_label("queue_infobase_operation",exact=True)).to_be_disabled()
-            dialog.locator(".mcp-tool-group summary").get_by_text("Расписания",exact=True).click()
-            expect(dialog.get_by_label("save_dispatcher_schedule",exact=True)).to_be_disabled()
-            dialog.get_by_text("Архивные хранилища",exact=True).click()
-            dialog.get_by_label("list_archive_storages",exact=True).check()
-            expect(dialog.get_by_text("Выбрано баз: 2",exact=True)).to_be_visible()
-            dialog.get_by_text("Данные и метаданные 1С",exact=True).click()
-            dialog.get_by_label("query_infobase",exact=True).check()
-            extensions=dialog.locator(".mcp-tool-group").filter(
-                has=page.get_by_text("Расширения ИБ",exact=True))
-            extensions.get_by_text("Расширения ИБ",exact=True).click()
-            matrix.get_by_label("Изменение конфигурации для базы «Учебная Б»",exact=True).uncheck()
-            expect(extensions.get_by_label("set_infobase_extensions_active",exact=True)).to_be_disabled()
-            expect(extensions.get_by_label("list_infobase_extensions",exact=True)).to_be_enabled()
-            extensions.get_by_label("check_infobase_extension_applicability",exact=True).check()
-            matrix.get_by_label("Изменение конфигурации для базы «Учебная Б»",exact=True).check()
-            expect(extensions.get_by_label("set_infobase_extensions_active",exact=True)).to_be_enabled()
-            expect(extensions.get_by_label("set_infobase_extensions_active",exact=True)).not_to_be_checked()
-            dialog.get_by_label("list_registered_infobases",exact=True).check()
-            dialog.get_by_text("Сценарии PowerShell",exact=True).click()
-            expect(dialog.get_by_label("os_script_list",exact=True)).to_be_disabled()
-            dialog.get_by_text("Windows и файлы",exact=True).click()
-            expect(dialog.get_by_label("os_status",exact=True)).to_be_disabled()
-            program=dialog.get_by_label("os_program_start",exact=True)
-            expect(program).to_be_disabled()
+            for width in (320,390,1280):
+                page.set_viewport_size(dict(width=width,height=844))
+                assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
+                assert matrix.evaluate("table => table.scrollWidth <= table.parentElement.clientWidth")
+            matrix.get_by_label("Чтение · Данные и документы").check()
+            matrix.get_by_label("Чтение · Операции Диспетчера").check()
+            choose("Учебная Б")
+            expect(matrix.get_by_label("Чтение · Данные и документы")).not_to_be_checked()
+            matrix.get_by_label("Чтение · Расширения").check()
+            matrix.get_by_label("Запись · Расширения").check()
+            matrix.get_by_label("Запись · Расширения").uncheck()
+            choose("Диспетчер")
+            matrix.get_by_label("Чтение · Весь реестр баз и группы").check()
+            matrix.get_by_label("Чтение · Хранилища архивов").check()
+            choose("Windows")
+            expect(matrix).to_be_hidden()
             dialog.get_by_label("Профиль ОС").select_option("runner")
-            program.check()
+            matrix.get_by_label("Запись · Запуск любых программ").check()
             expect(dialog.locator("[data-program-warning]")).to_be_visible()
             dialog.get_by_label("Профиль ОС").select_option("observer")
-            expect(program).to_be_disabled()
-            expect(program).not_to_be_checked()
+            expect(matrix.get_by_label("Запись · Запуск любых программ")).to_have_count(0)
             expect(dialog.locator("[data-program-warning]")).to_be_hidden()
-            dialog.get_by_label("os_status",exact=True).check()
-            dialog.get_by_label("os_script_list",exact=True).check()
-            expect(dialog.get_by_label("os_script_run",exact=True)).to_be_disabled()
-            expect(dialog.get_by_label("os_file_delete",exact=True)).to_be_disabled()
-            assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
+            matrix.get_by_label("Чтение · Профиль и диагностика").check()
+            matrix.get_by_label("Чтение · Сценарии PowerShell").check()
+            expect(matrix.get_by_label("Запись · Сценарии PowerShell")).to_have_count(0)
+            choose("Базы 1С")
+            choose("Учебная А")
+            expect(matrix.get_by_label("Чтение · Данные и документы")).to_be_checked()
+            dialog.locator("[data-access-totals]").click()
+            expect(dialog.locator("[data-access-preview]")).to_contain_text("Учебная Б")
             with page.expect_response(lambda r:r.url.endswith("/api/mcp/tokens")) as issued:
                 dialog.get_by_role("button",name="Выдать токен").click()
-            assert issued.value.request.post_data_json["grants"]=={
-                base:["data_read","data_write","job_read"],base_ids["Учебная Б"]:["config_read","config_write"]
-            }
-            assert set(issued.value.request.post_data_json["tools"])=={
-                "query_infobase","list_registered_infobases","os_status","get_operation_status","list_archive_storages",
-                "os_script_list","check_infobase_extension_applicability"
+            assert issued.value.ok
+            assert issued.value.request.post_data_json["permissions"]=={
+                "bases":{base:["data.read","operations.read"],base_ids["Учебная Б"]:["extensions.read"]},
+                "common":["registry.read","storage.read"],"windows":["diagnostics.read","scripts.read"]
             }
             secret=dialog.get_by_label("Токен").input_value(timeout=10000)
             assert len(secret)==43
@@ -1296,11 +1282,16 @@ def verify(root):
             assert page.locator("#content").get_by_text(secret,exact=False).count()==0
             fits(320)
             page.get_by_role("link",name="Токены доступа",exact=True).click()
-            issued_tools=page.get_by_role("row").filter(has_text="Тестовый аналитик").locator(".mcp-tool-summary")
+            issued_tools=page.get_by_role("row").filter(has_text="Тестовый аналитик").locator(".mcp-review")
             issued_tools.locator("summary").click()
-            extension_access=issued_tools.locator(".mcp-token-tool-section").filter(has_text="Расширения ИБ")
+            expect(issued_tools).to_contain_text("Чтение · Расширения")
+            expect(issued_tools).not_to_contain_text("Запись · Расширения")
+            page.get_by_role("button",name="Проверить права").click()
+            extension_access=dialog.locator("details").filter(has_text="Учебная Б")
+            extension_access.locator("summary").click()
             expect(extension_access).to_contain_text("check_infobase_extension_applicability")
             expect(extension_access).not_to_contain_text("set_infobase_extensions_active")
+            dialog.get_by_role("button",name="Закрыть",exact=True).last.click()
             page.get_by_role("button",name="Отозвать",exact=True).click()
             dialog.get_by_role("button",name="Отозвать",exact=True).click()
             page.get_by_role("link",name="Журнал MCP",exact=True).click()
@@ -1309,7 +1300,7 @@ def verify(root):
             page.get_by_role("button",name="Выдать токен").click()
             dialog.get_by_label("Владелец").fill("Тестовый администратор")
             dialog.get_by_label("Режим доступа").select_option("super")
-            expect(dialog.get_by_role("table",name="Права по базам")).to_be_hidden()
+            expect(dialog.get_by_role("table",name="Права по группам")).to_be_hidden()
             with page.expect_response(lambda r:r.url.endswith("/api/mcp/tokens")) as issued:
                 dialog.get_by_role("button",name="Выдать токен").click()
             assert issued.value.ok and issued.value.request.post_data_json["super_access"] is True

@@ -142,3 +142,4 @@ class FileOperationsTests(unittest.TestCase):
                             read.result(8)
                         self.wait(lambda: job.status=="cancelled")
                 conn.close()
+

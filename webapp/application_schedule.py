@@ -39,7 +39,10 @@ def configure(desk, app, data):
         if not release_update.portable(app):
             raise ValueError("Автообновление доступно в сборке Windows x64.")
         if desk.service_mode:
-            release_update.verify_service(app)
+            if release_update.managed_service(desk.root):
+                release_update.update_task("/Query")
+            else:
+                release_update.verify_service(app)
     with desk.db() as db:
         db.execute("BEGIN IMMEDIATE")
         old = read(db)
@@ -73,8 +76,8 @@ def snapshot(db, root):
         config["message"] = "Окно обновления завершилось, пока сервер был занят."
     if config.get("stage"):
         try:
-            report = json.loads((root/"application-update.json").read_text(encoding="utf-8"))
-            if report.get("stage") == config["stage"]:
+            report = release_update.update_report(root,config["stage"])
+            if report:
                 config["message"] = ("Установлена версия " + report["version"] + "." if report["ok"]
                                      else "Ошибка установки. " + report["error"])
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -135,7 +138,8 @@ def tick(control, app, clock=datetime.now):
                     record(db, waiting)
                 return
             record(db, "Проверяем стабильный выпуск на GitHub…")
-        release = release_update.latest(VERSION)
+        msi = desk.service_mode and release_update.managed_service(desk.root)
+        release = release_update.latest(VERSION,msi=msi)
         if not release["available"]:
             with desk.db() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -150,7 +154,7 @@ def tick(control, app, clock=datetime.now):
                 if desk.stopping.is_set() or not current(db):
                     return
                 record(db, "Загружаем и проверяем версию " + release["version"] + "…")
-            package = release_update.stage_release(desk.root, VERSION, release["version"])
+            package = release_update.stage_release(desk.root, VERSION, release["version"],msi=msi)
         unused = desk.root/"application-updates"/package["id"]
         with control.request_lock, desk.staging_lock, desk.db() as db:
             db.execute("BEGIN IMMEDIATE")

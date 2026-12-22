@@ -37,11 +37,13 @@ import engine
 import job_control
 import job_reports
 import mcp_access
+import code_rag
 import mcp_designer
 import mcp_os
 import server_panel
 import mcp_techlog
 import mcp_server
+import mcp_groups
 import build_identity
 
 BUILD = build_identity.describe(mcp_server.tool_catalog())
@@ -275,6 +277,7 @@ class Desk:
             db.execute("UPDATE mcp_journal SET finished=?,status='interrupted' WHERE status='running'",
                        (mcp_access.timestamp(),))
             mcp_designer.prepare(db)
+            code_rag.prepare(db)
             update_policy.prepare(db)
             config_repositories.prepare(db)
             server_profiles.prepare(db)
@@ -339,6 +342,7 @@ class Desk:
                     self.save_package(db,package,"scan")
                 db.execute("INSERT INTO settings VALUES ('initial_catalog','1')")
         self.designer=mcp_designer.DesignerTools(self)
+        self.rag_cleanup_at=0
         self.os_management=mcp_os.OSManager(self)
         self.server_panel=server_panel.Panel(self.root)
         self.techlog=mcp_techlog.TechLog(self)
@@ -551,6 +555,9 @@ class Desk:
                     schedule["last_jobs"]=batch
             status["creating_targets"]=dict(db.execute("SELECT base_id,job_id FROM restore_targets"))
             status["duplicate_targets"]=server_profiles.aliases(db)
+            rag={r["base_id"]:code_rag.public(r) for r in db.execute("SELECT * FROM code_rag")}
+            for card in status["bases"]:
+                card["rag"]=rag.get(card["id"],code_rag.public(None))
             self.attach_archive_progress(status["jobs"])
             status["application_schedule"]=application_schedule.snapshot(db,self.root)
             if live:
@@ -706,6 +713,7 @@ class Desk:
                 mcp_access.remove_base_grants(db,row_id,mcp_server.DISPATCHER_GLOBAL_TOOLS)
                 db.execute("DELETE FROM patch_ids WHERE base_id=?",(row_id,))
             elif platform!=old["platform"] or user!=old["user"] or password:
+                code_rag.forget(db,row_id)
                 db.execute("UPDATE base_configurations SET checked_at=0 WHERE base_id=?",(row_id,))
                 db.execute("DELETE FROM configuration_attempts WHERE base_id=?",(row_id,))
         existing = db.execute("SELECT id FROM bases WHERE connection=? AND id<>?",(conn,row_id)).fetchone()
@@ -734,6 +742,10 @@ class Desk:
         db.execute("UPDATE bases SET backup_method=?,sql_profile_id=?,sql_database=? WHERE id=?",
                    (backup_method,sql_profile_id,database,row_id))
         managed=kind in ("file","server")
+        if "rag" in data and not managed:
+            raise ValueError("Индекс BSL доступен только для баз 1С 8.")
+        if changing_target or "rag" in data:
+            code_rag.save(db,row_id,data.get("rag",{}),reset=changing_target)
         previous_managed=old is not None and old["kind"] in ("file","server")
         bsp=data.get("run_bsp",bool(old["run_bsp"]) if previous_managed else managed)
         if type(bsp) is not bool:
@@ -841,6 +853,7 @@ class Desk:
 
     def archive_base(self,db,base):
         identifier=base["id"]
+        db.execute("DELETE FROM code_rag WHERE base_id=?",(identifier,))
         snapshot={}
         for table,key in (("bases","id"),("registry_bases","base_id"),("publications","base_id"),
                           ("patch_ids","base_id")):
@@ -1309,16 +1322,19 @@ class Desk:
         if guard is None and url=="/api/application/schedule":
             return application_schedule.configure(self,APP_DIR,data)
         if url=="/api/application/check-updates":
-            release=release_update.latest(VERSION)
+            msi=self.service_mode and release_update.managed_service(self.root)
+            release=release_update.latest(VERSION,msi=msi)
             return {key:release[key] for key in ("current","version","available","link","size")} | {
-                "installable":release_update.portable(APP_DIR) and bool(release["archive"]) and not self.service_mode}
+                "installable":release["available"] and release_update.portable(APP_DIR) and bool(release["archive"]),
+                "service":self.service_mode}
         if url=="/api/application/stage-update":
             if data.get("confirm") is not True:
                 raise ValueError("Подтвердите установку новой версии диспетчера.")
-            if self.service_mode or not release_update.portable(APP_DIR):
-                raise ValueError("Установка из GitHub доступна в обычном режиме переносимой сборки.")
+            if not release_update.portable(APP_DIR):
+                raise ValueError("Установка из GitHub доступна в сборке Windows x64.")
             with self.staging_lock:
-                return release_update.stage_release(self.root,VERSION,data.get("version"))
+                msi=self.service_mode and release_update.managed_service(self.root)
+                return release_update.stage_release(self.root,VERSION,data.get("version"),msi=msi)
         if url=="/api/application/service":
             return windows_service.status(APP_DIR,self.service_mode,port=self.service_port)
         if url in ("/api/application/service/install","/api/application/service/remove"):
@@ -3807,6 +3823,8 @@ class Desk:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE jobs SET status=?,message=?,finished=? WHERE id=?",(status,msg,now(),job["id"]))
+            if job["action"] in (*MUTATIONS,"import_backup"):
+                code_rag.invalidate(db,job["base_id"])
             params=json.loads(job["args"])
             if status=="success":
                 db.execute("DELETE FROM restore_targets WHERE job_id=?",(job["id"],))
@@ -3826,6 +3844,13 @@ class Desk:
         self.write_report(job["id"])
         for job_id in cancelled:
             self.write_report(job_id)
+
+    def background_refresh(self, allow_login=True):
+        if time.monotonic() >= self.rag_cleanup_at:
+            self.rag_cleanup_at=time.monotonic()+60
+            code_rag.cleanup(self)
+        if not code_rag.refresh_one(self) and allow_login:
+            self.refresh_configuration()
 
     def worker(self):
         active={}
@@ -3852,8 +3877,8 @@ class Desk:
                         active[future]=job["base_id"]
                         future.add_done_callback(lambda _: self.wake.set())
                         continue
-                    if not active and refresh is None and not self.stopping.is_set():
-                        refresh=pool.submit(self.refresh_configuration)
+                    if refresh is None and not self.stopping.is_set():
+                        refresh=pool.submit(self.background_refresh,not active)
                 except Exception as exc:
                     print("Ошибка очереди:",exc,flush=True)
                 self.wake.wait(2)
@@ -3959,7 +3984,8 @@ class Handler(BaseHTTPRequestHandler):
     timeout=60
 
     def log_request(self,code="-",size="-"):
-        quiet=urlsplit(self.path).path in ("/api/state","/api/health","/api/mcp","/api/server/terminal-read","/api/server/operations") or self.path.endswith("/log")
+        quiet=urlsplit(self.path).path in ("/api/state","/api/health","/api/mcp","/api/server/operations",
+            "/api/server/terminal-read","/api/server/terminal-send","/api/server/terminal-resize") or self.path.endswith("/log")
         if not quiet or code!=200:
             super().log_request(code,size)
 
@@ -4022,6 +4048,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url=="/api/health":
                 health={"application":"dispatcher-1c","version":VERSION,"build":BUILD}
+                stage=parse_qs(address.query).get("update",[""])[0]
+                if re.fullmatch("[a-f0-9]{32}",stage):
+                    health["update"]=release_update.update_report(desk.root,stage)
                 if getattr(self.server,"startup_gate",None) and self.server.startup_gate.exists():
                     health["installer_pid"]=self.server.installer_pid
                 return self.answer(health)
@@ -4059,7 +4088,8 @@ class Handler(BaseHTTPRequestHandler):
                     snapshot=mcp_access.snapshot(db,before)
                 job_reports.server_times(snapshot["events"],"started","finished")
                 job_reports.server_times(snapshot["tokens"],"created")
-                return self.answer(dict(**snapshot, tool_catalog=mcp_server.tool_catalog(include_super_only=False),
+                return self.answer(dict(**snapshot, tool_catalog=mcp_server.tool_catalog(),
+                                        permission_groups=mcp_groups.GROUPS,
                                         os_profiles=mcp_os.profile_tools(desk.root)))
             cancellation=re.fullmatch(r"/api/jobs/([a-f0-9]{32})/cancel-preview",url)
             if cancellation:
@@ -4120,6 +4150,10 @@ class Handler(BaseHTTPRequestHandler):
             files["/cluster.css"]=("cluster.css","text/css")
             files["/server.js"]=("server.js","text/javascript")
             files["/server.css"]=("server.css","text/css")
+            files["/terminal.js"]=("terminal.js","text/javascript")
+            files["/xterm.js"]=("xterm.js","text/javascript")
+            files["/addon-fit.js"]=("addon-fit.js","text/javascript")
+            files["/xterm.css"]=("xterm.css","text/css")
             files["/admin.js"]=("admin.js","text/javascript")
             files["/workspace.js"]=("workspace.js","text/javascript")
             files["/workspace.css"]=("workspace.css","text/css")
@@ -4169,20 +4203,19 @@ class Handler(BaseHTTPRequestHandler):
                 if desk.stopping.is_set():
                     return self.answer({"error":"Диспетчер завершает работу."},503)
                 if path=="/api/application/install-update":
-                    if data.get("confirm") is not True or desk.service_mode:
-                        raise ValueError("Подтвердите установку в обычном режиме диспетчера.")
+                    if data.get("confirm") is not True:
+                        raise ValueError("Подтвердите установку новой версии диспетчера.")
                     if control.active_posts:
                         raise ValueError("Дождитесь завершения выполняющихся операций и передач.")
                     with desk.staging_lock, desk.db() as db:
                         db.execute("BEGIN IMMEDIATE")
-                        if (db.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone()
-                            or db.execute("SELECT 1 FROM deliveries WHERE status='sending' LIMIT 1").fetchone()
-                            or archive_storage.active(db)):
+                        if application_schedule.busy(control,db):
                             raise ValueError("Дождитесь завершения выполняющихся операций и передач.")
                         _,info=release_update.metadata(desk.root,data.get("id"))
                         if release_update.version_key(info["version"])<=release_update.version_key(VERSION):
                             raise ValueError("Выбранная версия уже установлена или устарела.")
-                        result=release_update.launch_installer(desk.root,data["id"],APP_DIR,control.server_port)
+                        result=release_update.launch_installer(desk.root,data["id"],APP_DIR,control.server_port,
+                                                               service=desk.service_mode)
                         desk.stopping.set()
                         desk.wake.set()
                     threading.Thread(target=control.shutdown,daemon=True).start()
@@ -4250,6 +4283,7 @@ class PanelTunnelHandler(Handler):
             return False
         access=self.server.panel_access
         expected=access.authorization
+        self.checked_panel_auth=expected
         if expected is None:
             if mcp_tunnel.panel_host_allowed(hosts[0].strip(),access.host):
                 return True

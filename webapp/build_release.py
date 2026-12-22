@@ -20,12 +20,14 @@ ROOT=Path(__file__).resolve().parent
 RUNTIME_SHA256="90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 RUNTIME_URL="https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
 WEBSOCKETS_WHEEL = "websockets-16.0-py3-none-any.whl"
-FILES=("cluster_admin.py","cluster_commands.py","file_operations.py","server_panel.py","server_windows.py","server_files.py","web_client.py","README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","work_cleanup.py","bsp_monitor.py","com_bridge.py","com_worker.ps1","mcp_server.py","mcp_data.py",
-       "mcp_access.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_tunnel.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
+FILES=("designer_metadata.py","designer_repository.py","designer_roles.py","code_rag.py","mcp_users.py",
+       "designer_metadata.md","designer_repository.md","mcp_users.md","mcp_development.md",
+       "cluster_admin.py","cluster_commands.py","file_operations.py","server_panel.py","server_windows.py","server_files.py","web_client.py","README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","work_cleanup.py","bsp_monitor.py","com_bridge.py","com_worker.ps1","mcp_server.py","mcp_data.py",
+       "mcp_access.py","mcp_groups.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_tunnel.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
        "update_policy.py","config_repositories.py","repository_locks.py","maintenance.py","platform_ops.py","thin_archives.py","publications.py","web_server_config.py","server_profiles.py","sql_profiles.py","registry.py",
        "releases.py","startup.py","launch.py","shadow.ps1","start.cmd","cloud-config.cmd","dispatcher.cmd","cli.py",
        "archive_storage.py","application_schedule.py","release_update.py","windows_service.py","ssh_http_relay.py",
-       )
+       "server_terminal.py")
 AGENT_WHEELS = {
     "paramiko-4.0.0-py3-none-any.whl": "0e20e00ac666503bf0b4eda3b6d833465a2b7aff2e2b3d79a8bba5ef144ee3b9",
     "bcrypt-5.1.0-cp39-abi3-win_amd64.whl": "d9e79c79748f58817e1b74dcf9b6d838b6079e4b6a5065bb8a2dd8dcc4e62629",
@@ -61,7 +63,7 @@ def source_identity(allow_dirty, *, installer=False):
         return subprocess.check_output(["git","-C",str(ROOT.parent),*args],encoding="utf-8").strip()
 
     revision=git("rev-parse","HEAD")
-    paths=["webapp/"+name for name in (*FILES,"DispatcherLauncher.cs","build_release.py")]
+    paths=["webapp/"+name for name in (*FILES,"DispatcherLauncher.cs","DispatcherUpdate.cs","build_release.py")]
     paths.append("webapp/static")
     if installer:
         paths.extend("webapp/"+name for name in SETUP_FILES)
@@ -79,7 +81,8 @@ def compile_windows(path, *arguments):
     compiler=Path(os.environ["SystemRoot"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([compiler,"/nologo","/utf8output","/optimize+","/target:winexe","/platform:x64",
                     "/reference:System.ServiceProcess.dll","/reference:System.Windows.Forms.dll",
-                    f"/out:{path}", ROOT/"DispatcherLauncher.cs", *arguments],check=True,timeout=60)
+                    "/reference:System.Management.dll","/reference:Microsoft.CSharp.dll",
+                    f"/out:{path}", ROOT/"DispatcherLauncher.cs",ROOT/"DispatcherUpdate.cs", *arguments],check=True,timeout=60)
 
 
 def launcher_binary():

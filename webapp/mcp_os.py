@@ -22,6 +22,7 @@ import uuid
 
 import job_control
 import mcp_access
+import mcp_groups
 import mcp_files as files
 import mcp_scripts as scripts
 
@@ -138,6 +139,24 @@ def validate_policy(data, profile):
     return dict(**flags,roots=roots,commands=commands,services=services,fingerprint=fingerprint)
 
 
+def profile_groups(policy, *, program=True):
+    result = {}
+    if not program:
+        policy = dict(policy, allow_any_program=False)
+    for (scope, key), names in mcp_groups.RULES.items():
+        if scope != "windows":
+            continue
+        allowed = [n for n in names if permits(policy, SPECS[n][0]) and
+                   (n != "os_service" or mcp_groups.actions(n, {"windows": [key]}, policy))]
+        if key == "files.write" and allowed == ["os_transfer_cancel"]:
+            continue
+        if key == "files.read" and allowed == ["os_transfer_status"]:
+            continue
+        if allowed:
+            result[key] = allowed
+    return result
+
+
 def profile_tools(data):
     try:
         profiles=load_profiles(data)
@@ -151,7 +170,9 @@ def profile_tools(data):
             policy=validate_policy(data,profile)
         except (ValueError,OSError):
             continue
-        result.append(dict(name=name,tools=[name for name,(right,_,_) in SPECS.items() if permits(policy,right)]))
+        result.append(dict(name=name, groups=profile_groups(policy),
+                           restricted=profile_groups(policy, program=False),
+                           tools=[n for n,(right,_,_) in SPECS.items() if permits(policy,right)]))
     return result
 
 
@@ -410,6 +431,11 @@ class OSManager:
             raise mcp_access.Denied("Профиль ОС доступен только на сервере Диспетчера.")
         if not mcp_access.tool_enabled(access,PROGRAM_START,explicit=True):
             policy["allow_any_program"]=False
+        permissions = access.get("permissions")
+        if permissions is not None:
+            actions = mcp_groups.actions("os_service", permissions, policy)
+            policy["services"] = {name: subset for name, values in policy["services"].items()
+                                  if (subset := [a for a in values if a in actions])}
         return policy
 
     def reap(self):
@@ -567,6 +593,18 @@ class OSManager:
         if not permits(policy,right):
             raise mcp_access.Denied("Токену не предоставлено право на этот инструмент.")
         if name=="os_capabilities":
+            if access.get("permissions") is not None:
+                keys = access["permissions"]["windows"]
+                roots = {}
+                for alias, entry in policy["roots"].items():
+                    rights = [right for right in entry["rights"] if
+                              ("files.read" if right == "read" else "files.write") in keys]
+                    if rights:
+                        roots[alias] = rights
+                return dict(roots=roots, commands=policy["commands"] if "processes.write" in keys else [],
+                            services=policy["services"], allow_any_program=policy["allow_any_program"],
+                            script_roots=[alias for alias,entry in policy["roots"].items()
+                                          if entry["run_scripts"] and "scripts.write" in keys])
             return dict(roots={alias:entry["rights"] for alias,entry in policy["roots"].items()},
                         commands=policy["commands"],services=policy["services"],allow_any_program=policy["allow_any_program"],
                         script_roots=[alias for alias,entry in policy["roots"].items() if entry["run_scripts"]])

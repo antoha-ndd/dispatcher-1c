@@ -32,6 +32,12 @@
     <CustomAction Id="CheckServiceHealth" BinaryKey="InstallChecks"
                   ExeCommand='health "$(var.Version)"' Execute="deferred" Impersonate="no"
                   Return="check" />
+    <CustomAction Id="StopDispatcher" BinaryKey="InstallChecks" ExeCommand="stop"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RegisterUpdateTask" BinaryKey="InstallChecks" ExeCommand="register-update"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveUpdateTask" BinaryKey="InstallChecks" ExeCommand="remove-update"
+                  Execute="commit" Impersonate="no" Return="check" />
     <CustomAction Id="RestoreLegacyService" BinaryKey="InstallChecks" ExeCommand="restore"
                   Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="MigrateLegacyService" BinaryKey="InstallChecks" ExeCommand="migrate"
@@ -45,6 +51,9 @@
       <Custom Action="CheckPort" After="CheckDestination">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT LEGACYDISPATCHERSERVICE</Custom>
       <Custom Action="RestoreLegacyService" Before="MigrateLegacyService">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND LEGACYDISPATCHERSERVICE</Custom>
       <Custom Action="MigrateLegacyService" Before="StopServices">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND LEGACYDISPATCHERSERVICE</Custom>
+      <Custom Action="StopDispatcher" Before="StopServices">Installed OR WIX_UPGRADE_DETECTED</Custom>
+      <Custom Action="RegisterUpdateTask" After="CheckServiceHealth">NOT (REMOVE~="ALL") AND (NOT Installed OR REINSTALL)</Custom>
+      <Custom Action="RemoveUpdateTask" Before="InstallFinalize">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="FinishLegacyMigration" Before="InstallFinalize">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND LEGACYDISPATCHERSERVICE</Custom>
       <Custom Action="CheckServiceHealth" After="StartServices">NOT (REMOVE~="ALL") AND (NOT Installed OR REINSTALL)</Custom>
     </InstallExecuteSequence>

@@ -83,28 +83,13 @@ def cleanup():
 
 
 @contextmanager
-def process_tree(args, options, *, kill_on_close=False):
-    if os.name!="nt":
-        with subprocess.Popen(args,**options) as process:
-            yield process,process.kill
-        return
-
-    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+def windows_job(kernel, *, kill_on_close):
     create=kernel.CreateJobObjectW
     create.argtypes=[ctypes.c_void_p,wintypes.LPCWSTR]
     create.restype=wintypes.HANDLE
-    assign=kernel.AssignProcessToJobObject
-    assign.argtypes=[wintypes.HANDLE,wintypes.HANDLE]
-    assign.restype=wintypes.BOOL
-    terminate=kernel.TerminateJobObject
-    terminate.argtypes=[wintypes.HANDLE,wintypes.UINT]
-    terminate.restype=wintypes.BOOL
     close=kernel.CloseHandle
     close.argtypes=[wintypes.HANDLE]
     close.restype=wintypes.BOOL
-    resume=ctypes.WinDLL("ntdll").NtResumeProcess
-    resume.argtypes=[wintypes.HANDLE]
-    resume.restype=ctypes.c_long
 
     group=create(None,None)
     if not group:
@@ -124,6 +109,30 @@ def process_tree(args, options, *, kill_on_close=False):
             configure.argtypes=[wintypes.HANDLE,ctypes.c_int,ctypes.c_void_p,wintypes.DWORD]
             if not configure(group,9,ctypes.byref(info),ctypes.sizeof(info)):
                 raise ctypes.WinError(ctypes.get_last_error())
+        yield group
+    finally:
+        close(group)
+
+
+@contextmanager
+def process_tree(args, options, *, kill_on_close=False):
+    if os.name!="nt":
+        with subprocess.Popen(args,**options) as process:
+            yield process,process.kill
+        return
+
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    assign=kernel.AssignProcessToJobObject
+    assign.argtypes=[wintypes.HANDLE,wintypes.HANDLE]
+    assign.restype=wintypes.BOOL
+    terminate=kernel.TerminateJobObject
+    terminate.argtypes=[wintypes.HANDLE,wintypes.UINT]
+    terminate.restype=wintypes.BOOL
+    resume=ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes=[wintypes.HANDLE]
+    resume.restype=ctypes.c_long
+
+    with windows_job(kernel,kill_on_close=kill_on_close) as group:
         # Assign the child while suspended, so it cannot start an untracked descendant.
         options["creationflags"]=options.get("creationflags",0)|CREATE_SUSPENDED
         with subprocess.Popen(args,**options) as process:
@@ -140,8 +149,6 @@ def process_tree(args, options, *, kill_on_close=False):
                     process.kill()
 
             yield process,kill
-    finally:
-        close(group)
 
 
 def run(args, *, input=None, capture_output=False, timeout=None, check=False, kill_on_close=False,

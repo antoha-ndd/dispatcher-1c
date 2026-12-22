@@ -13,8 +13,10 @@ from zipfile import BadZipFile
 import com_bridge
 import engine
 import mcp_access
+import mcp_groups
 import mcp_cluster
 import mcp_data
+import mcp_users
 import mcp_designer
 import mcp_dispatcher
 import mcp_files
@@ -41,6 +43,16 @@ COM_SLOTS = threading.BoundedSemaphore(2)
 
 def is_path(path):
     return path == PATH or FILE_PATH.fullmatch(path) is not None
+
+
+def public_schema(value):
+    # In JavaScript \w is ASCII. Leave Unicode 1C identifiers to server-side validation.
+    if isinstance(value, dict):
+        return {key:public_schema(v) for key,v in value.items()
+                if key!="pattern" or not isinstance(v,str) or r"\w" not in v}
+    if isinstance(value, list):
+        return [public_schema(item) for item in value]
+    return value
 
 
 def tool(name, description, properties, required=()):
@@ -85,13 +97,13 @@ for name, (description, properties, required) in mcp_data.SPECS.items():
     TOOLS[name] = tool(name, description, dict(base_id=BASE_ID, **properties, confirm=mcp_dispatcher.CONFIRM),
                        ("base_id", *required, "confirm"))
     TOOLS[name]["annotations"].update(readOnlyHint=False, destructiveHint=True)
-for name, (description, properties, required) in mcp_jobs.SPECS.items():
+for name, (description, properties, required) in (mcp_jobs.SPECS | mcp_users.SPECS).items():
     properties = dict(base_id=BASE_ID, **properties)
-    if name in mcp_jobs.WRITES:
+    if name in mcp_jobs.WRITES or name in mcp_users.WRITES:
         properties["confirm"] = mcp_dispatcher.CONFIRM
         required = (*required, "confirm")
     TOOLS[name] = tool(name, description, properties, ("base_id", *required))
-    if name in mcp_jobs.WRITES:
+    if name in mcp_jobs.WRITES or name in mcp_users.WRITES:
         TOOLS[name]["annotations"].update(readOnlyHint=False, destructiveHint=True, openWorldHint=name == mcp_jobs.RUN)
 for name, (description, properties, required) in mcp_techlog.SPECS.items():
     TOOLS[name] = tool(name, description, properties, required)
@@ -124,6 +136,7 @@ BASIC_RIGHTS = {
     "write_catalog_item": mcp_access.DATA_WRITE,
     **dict.fromkeys(mcp_data.SPECS, mcp_access.DATA_WRITE),
     **mcp_jobs.RIGHTS,
+    **mcp_users.RIGHTS,
 }
 
 
@@ -144,6 +157,7 @@ def tool_catalog(*, include_super_only=True):
 
 def _catalog(*, include_super_only):
     base_groups = dict.fromkeys(mcp_jobs.SPECS, "infobase_jobs")
+    base_groups.update(dict.fromkeys(mcp_users.SPECS, "users"))
     base_groups[mcp_jobs.EVENT_LOG] = "event_log"
     return [
         *[dict(name=name, group="registry", description=TOOLS[name]["description"],
@@ -155,13 +169,13 @@ def _catalog(*, include_super_only):
         *[dict(name=name, group=spec.group, description=spec.description,
                base_rights=[[right] for right in spec.rights] if spec.rights else None)
           for name, spec in mcp_dispatcher.TOOLS.items()],
-        *[dict(name=name, group="techlog", description=TOOLS[name]["description"], super_only=True)
+        *[dict(name=name, group="techlog", description=TOOLS[name]["description"], group_required=True)
           for name in mcp_techlog.SPECS if include_super_only],
         *[dict(name=name, group="cluster", description=TOOLS[name]["description"], base_rights=[[right]])
           for name, right in mcp_cluster.RIGHTS.items()],
-        *[dict(name=name, group="cluster", description=TOOLS[name]["description"], super_only=True)
-          for name in mcp_cluster.SPECS if name in mcp_cluster.SUPER_ONLY and include_super_only],
-        *[dict(name=name, group="extensions" if name in mcp_designer.EXTENSION_TOOLS else "designer",
+        *[dict(name=name, group="cluster", description=TOOLS[name]["description"], group_required=True)
+          for name in mcp_cluster.SPECS if name in mcp_cluster.GLOBAL_TOOLS and include_super_only],
+        *[dict(name=name, group="extensions" if name in mcp_designer.EXTENSION_TOOLS else mcp_designer.GROUPS.get(name,"designer"),
                description=spec.description,
                base_rights=[sorted(rights) for rights in mcp_designer.base_requirements(name)])
           for name, spec in mcp_designer.TOOLS.items()],
@@ -171,20 +185,26 @@ def _catalog(*, include_super_only):
 
 
 def explicit_tool(name):
-    return (name in mcp_data.SPECS or name in mcp_dispatcher.TOOLS or name in mcp_scripts.SPECS or name in mcp_jobs.SPECS
+    return (name in mcp_users.SPECS or name in mcp_designer.GROUPS
+            or name in mcp_data.SPECS or name in mcp_dispatcher.TOOLS or name in mcp_scripts.SPECS or name in mcp_jobs.SPECS
             or name in mcp_techlog.SPECS or name in mcp_cluster.SPECS or name == mcp_os.PROGRAM_START)
 
 
-def available_tool(access, name, policy):
+def available_tool(access, name, policy, *, by_base=False):
     dispatcher = mcp_dispatcher.TOOLS.get(name)
     if not mcp_access.tool_enabled(access, name, explicit=explicit_tool(name)):
+        return False
+    if not by_base and name == mcp_cluster.INFO and mcp_groups.common_allowed(access, name):
+        return True
+    access = mcp_groups.scoped(access, name, by_base=by_base)
+    if access is None:
         return False
     kinds = base_kinds(name)
     if kinds and "base_kinds" in access and not access.get("super_access"):
         access = dict(access, grants={k:v for k,v in access["grants"].items()
                                       if access["base_kinds"].get(k) in kinds})
-    if name in mcp_techlog.SPECS or name in mcp_cluster.SUPER_ONLY:
-        return bool(access.get("super_access"))
+    if name in mcp_techlog.SPECS or name in mcp_cluster.GLOBAL_TOOLS:
+        return mcp_groups.common_allowed(access, name)
     if dispatcher:
         return (not dispatcher.rights or access.get("super_access")
                 or any(mcp_dispatcher.permits_base(access, base_id, dispatcher.rights) for base_id in access["grants"]))
@@ -206,6 +226,20 @@ def issue_token(desk, db, data):
     selected = data.get("tools")
     if type(super_access) is not bool or not isinstance(profile, str):
         raise ValueError("Проверьте режим доступа и профиль ОС.")
+    if "permissions" in data:
+        if super_access or "tools" in data or "grants" in data:
+            raise ValueError("Нельзя совмещать группы с полным доступом или отдельными инструментами.")
+        policy = mcp_os.policy_for(desk.root, profile) if profile else None
+        kinds = dict(db.execute("SELECT id,kind FROM bases WHERE id NOT IN (SELECT id FROM archived_bases)"))
+        requested = data["permissions"]
+        os_keys = requested.get("windows") if isinstance(requested, dict) else None
+        program = isinstance(os_keys, list) and "program.write" in os_keys
+        permissions, grants, selected = mcp_groups.expand(
+            requested, kinds, tool_catalog(), mcp_os.profile_groups(policy, program=program) if policy else {})
+        if policy and not permissions["windows"]:
+            raise ValueError("Для выбранного профиля ОС укажите права Windows.")
+        return mcp_access.issue(db, owner, grants, tools=selected, permissions=permissions,
+                                os_profile=profile + ":" + policy["fingerprint"] if policy else "")
     if super_access:
         if grants != {} or profile or selected is not None:
             raise ValueError("Для супер-токена действует полный доступ.")
@@ -303,8 +337,8 @@ def catalog_options(arguments):
 
 def call_tool(desk, access, name, arguments):
     if name in mcp_techlog.SPECS:
-        if not access.get("super_access"):
-            raise mcp_access.Denied("Для технологического журнала требуется супер-токен.")
+        if not mcp_groups.common_allowed(access, name):
+            raise mcp_access.Denied("Для технологического журнала требуется право группы или супер-токен.")
         return desk.techlog.call(name, arguments)
     if name in mcp_dispatcher.TOOLS:
         return mcp_dispatcher.call(desk, access, name, arguments)
@@ -337,6 +371,8 @@ def call_tool(desk, access, name, arguments):
                        parameters=query_parameters(arguments.get("parameters", {})))
     elif name in mcp_data.SPECS:
         operation, options = "mcp_" + name, mcp_data.options(name, arguments)
+    elif name in mcp_users.SPECS:
+        operation, options = "mcp_" + name, mcp_users.options(name, arguments)
     elif name == "write_catalog_item":
         operation, options = "mcp_write_catalog", catalog_options(arguments)
     else:
@@ -357,7 +393,8 @@ def call_tool(desk, access, name, arguments):
     if not COM_SLOTS.acquire(blocking=False):
         raise ValueError("Оба соединения 1С заняты. Повторите вызов после завершения запросов.")
     try:
-        lease = (desk.designer.local_operation(base_id, access) if BASIC_RIGHTS[name] == mcp_access.DATA_WRITE
+        lease = (desk.designer.local_operation(base_id, access)
+                 if BASIC_RIGHTS[name] == mcp_access.DATA_WRITE or name in mcp_users.WRITES
                  else nullcontext(dict(row)))
         with lease as base:
             credentials = engine.com_credentials(base)
@@ -458,8 +495,9 @@ def token_details(desk, identifier):
     for key, kind in access["base_kinds"].items():
         scope = dict(access, grants={key:access["grants"].get(key, [])})
         by_base[key] = [i["name"] for i in effective if i.get("base_rights")
-                        and (not i["kinds"] or kind in i["kinds"]) and available_tool(scope, i["name"], policy)]
-    return dict(bases=by_base, common=[i["name"] for i in effective if not i.get("base_rights")],
+                        and (not i["kinds"] or kind in i["kinds"]) and available_tool(scope, i["name"], policy, by_base=True)]
+    return dict(bases=by_base, common=[i["name"] for i in effective if not i.get("base_rights")
+                                       or i["name"] == mcp_cluster.INFO and mcp_groups.common_allowed(access, i["name"])],
                 unavailable=sorted(set(access["tools"] or []) - {i["name"] for i in effective}))
 
 
@@ -473,6 +511,16 @@ def invoke_tool(desk, access, params, version, modern):
         base_id = ""
     dispatcher_tool = isinstance(name, str) and name in mcp_dispatcher.TOOLS
     target = mcp_os.audit_target(args) if os_tool else extension_target(name,args)
+    if known and isinstance(args,dict):
+        if name in mcp_users.SPECS:
+            identifier = args.get("user_id")
+            if isinstance(identifier,str) and re.fullmatch(r"[a-fA-F0-9-]{36}",identifier):
+                target = identifier
+        elif name in mcp_designer.GROUPS:
+            scope = args.get("extension","Основная конфигурация")
+            item = args.get("name",args.get("object",args.get("path","")))
+            if all(isinstance(s,str) and re.fullmatch(r"[\w./\\ ]{0,400}",s) for s in (scope,item)):
+                target = (scope+" "+item).strip()[:250]
     if known and name in mcp_data.SPECS and isinstance(args, dict):
         source = args.get("source")
         if isinstance(source, str) and re.fullmatch(rf"{IDENTIFIER}\.{IDENTIFIER}", source):
@@ -507,6 +555,7 @@ def invoke_tool(desk, access, params, version, modern):
             raise mcp_access.Denied("Доступ по этому токену отозван.")
         if not mcp_access.tool_enabled(active, name, explicit=explicit_tool(name)):
             raise mcp_access.Denied("Токену не предоставлен доступ к этому инструменту MCP.")
+        active = mcp_groups.require(active, name, args)
         if base_id:
             with desk.db() as db:
                 if db.execute("SELECT 1 FROM archived_bases WHERE id=?",(base_id,)).fetchone():
@@ -590,11 +639,13 @@ def dispatch(desk, headers, request, access):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        available = [spec for name, spec in TOOLS.items() if available_tool(access, name, None)]
+        available = [mcp_groups.service_schema(spec, access) for name, spec in TOOLS.items()
+                     if available_tool(access, name, None)]
         for name, spec in mcp_designer.TOOLS.items():
             if not available_tool(access, name, None):
                 continue
             entry = tool(name, spec.description, *mcp_designer.schema(spec))
+            entry["inputSchema"] = public_schema(entry["inputSchema"])
             if spec.admin or name in ("agent_start", "agent_stop", "infobase_connect", "infobase_disconnect",
                                       "config_dump_to_file", "config_dump_to_xml", "metadata_export"):
                 entry["annotations"].update(readOnlyHint=False, destructiveHint=spec.admin)
@@ -613,7 +664,7 @@ def dispatch(desk, headers, request, access):
                             destructiveHint=name in mcp_scripts.DESTRUCTIVE
                             or name in ("os_file_delete","os_upload_commit","os_service","os_process_stop",mcp_os.PROGRAM_START),
                             openWorldHint=name in ("os_script_run",mcp_os.PROGRAM_START))
-                        available.append(entry)
+                        available.append(mcp_groups.service_schema(entry, access, policy))
         result = dict(tools=available)
     elif method == "tools/call":
         result = invoke_tool(desk, access, params, version, modern)
@@ -647,7 +698,7 @@ def handle(handler):
         if handler.headers.get("Transfer-Encoding") is not None or len(sizes) != 1 or not re.fullmatch(r"[0-9]{1,10}", sizes[0]):
             return handler.answer({"error": "Ожидается Content-Length."}, 400)
         size = int(sizes[0])
-        if size > 65536:
+        if size > 4 * 1024 * 1024:
             return handler.answer({"error": "Запрос слишком велик."}, 413)
         try:
             body = json.loads(handler.rfile.read(size).decode("utf-8"))
@@ -696,7 +747,8 @@ def handle_file(handler,control,access,identifier,query):
             event=mcp_access.start_event(db,access,"os_transfer_http_"+method.lower(),target=identifier)
         if active is None:
             raise mcp_access.Denied("Доступ отозван.")
-        if not mcp_access.tool_enabled(active, "os_upload_chunk" if method == "POST" else "os_download_chunk"):
+        name = "os_upload_chunk" if method == "POST" else "os_download_chunk"
+        if not mcp_access.tool_enabled(active, name) or mcp_groups.scoped(active, name) is None:
             raise mcp_access.Denied("Токену не предоставлен доступ к передаче порций файла.")
         active["via_tunnel"]=access.get("via_tunnel",False)
         policy=desk.os_management.policy(active)

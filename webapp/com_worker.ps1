@@ -494,6 +494,170 @@ function Write-Data($connection) {
     }
 }
 
+function User-Id($connection, $user) {
+    [string](Method $connection 'XMLString' @((Property $user 'UUID')))
+}
+
+function User-AuthMethods {
+    [ordered]@{
+        standard = 'StandardAuthentication'; os = 'OSAuthentication'; openid = 'OpenIDAuthentication'
+        openid_connect = 'OpenIDConnectAuthentication'; access_token = 'AccessTokenAuthentication'
+        qr_code = 'QRCodeAuthentication'; email = 'EmailAuthentication'
+    }
+}
+
+function User-Methods($user) {
+    foreach ($pair in (User-AuthMethods).GetEnumerator()) {
+        if (Optional-Property $user $pair.Value) { $pair.Key }
+    }
+}
+
+function Read-User($connection, $user, $current, [bool]$details) {
+    $id = User-Id $connection $user
+    $methods = @(User-Methods $user)
+    $item = @{
+        user_id = $id; current = $id -eq $current
+        name = [string](Property $user 'Name'); full_name = [string](Property $user 'FullName')
+        show_in_list = [bool](Property $user 'ShowInList'); active = $methods.Count -gt 0
+    }
+    if ($details) {
+        $item.methods = $methods
+        $item.roles = @(foreach ($role in (Property $user 'Roles')) { [string](Property $role 'Name') })
+        $item.administrator = [bool](Method $connection 'AccessRight' @('Administration',(Property $connection 'Metadata'),$user))
+    }
+    return $item
+}
+
+function List-Users($connection, $manager, $current) {
+    $users = Method $manager 'GetUsers'
+    $count = [int](Method $users 'Count')
+    $seen = 0
+    $items = @(
+        for ($i = 0; $i -lt $count; $i++) {
+            $user = Method $users 'Get' @($i)
+            if ($request.prefix -and
+                !([string](Property $user 'Name')).StartsWith($request.prefix, [StringComparison]::OrdinalIgnoreCase) -and
+                !([string](Property $user 'FullName')).StartsWith($request.prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $seen++
+            if ($seen -gt $request.offset + $request.limit) { break }
+            if ($seen -gt $request.offset) { Read-User $connection $user $current $false }
+        }
+    )
+    return @{ items = $items; offset = $request.offset; truncated = $seen -gt $request.offset + $request.limit }
+}
+
+function Set-UserMethods($user, $methods) {
+    foreach ($pair in (User-AuthMethods).GetEnumerator()) {
+        $enabled = $pair.Key -in $methods
+        $before = Optional-Property $user $pair.Value
+        if (!(Has-Value $before)) {
+            if ($enabled) { throw 'Платформа не поддерживает указанный способ аутентификации.' }
+            continue
+        }
+        if ($enabled -eq [bool]$before) { continue }
+        if ($enabled -and $pair.Key -eq 'standard' -and !(Property $user 'PasswordIsSet')) {
+            throw 'Перед включением стандартной аутентификации задайте пароль пользователя ИБ.'
+        }
+        if ($enabled -and $pair.Key -eq 'os' -and !(Property $user 'OSUser')) {
+            throw 'Для этого пользователя не задана учётная запись ОС.'
+        }
+        Set-Property $user $pair.Value $enabled
+    }
+}
+
+function Manage-Users($connection) {
+    $script:failure = 'error'
+    $manager = Property $connection 'InfoBaseUsers'
+    $current = User-Id $connection (Method $manager 'CurrentUser')
+    if ($request.operation -eq 'mcp_list_infobase_users') { return (List-Users $connection $manager $current) }
+    $metadata = Property $connection 'Metadata'
+    $create = $request.operation -eq 'mcp_create_infobase_user'
+    if ($create) {
+        $first = [int](Method (Method $manager 'GetUsers') 'Count') -eq 0
+        if ($first -ne [bool]$request.first_user) {
+            throw 'Сверьте список пользователей. Только создание первого администратора требует first_user=true.'
+        }
+        $user = Method $manager 'CreateUser'
+    } else {
+        $uuid = Method $connection 'NewObject' @('UUID', [string]$request.user_id)
+        $user = Method $manager 'FindByUUID' @($uuid)
+        if (!(Has-Value $user)) { throw 'Пользователь ИБ с таким UUID не найден.' }
+        if ($request.operation -eq 'mcp_get_infobase_user') { return (Read-User $connection $user $current $true) }
+        if (![string]::Equals((Property $user 'Name'), $request.expected_name, [StringComparison]::Ordinal)) {
+            throw 'Имя пользователя изменилось. Перечитайте пользователя ИБ перед изменением.'
+        }
+        if ($request.user_id -eq $current) {
+            throw 'Изменять текущую учётную запись соединения нельзя. Подключитесь от другого администратора.'
+        }
+        # Require a separate, persisted administrator able to sign in, regardless of role names.
+        $admin = Method $manager 'FindByUUID' @((Property (Method $manager 'CurrentUser') 'UUID'))
+        if (!(Has-Value $admin) -or !(Method $connection 'AccessRight' @('Administration',$metadata,$admin)) -or
+            !(User-Methods $admin)) { throw 'Не удалось подтвердить независимый доступ администратора ИБ.' }
+        if ($request.operation -eq 'mcp_delete_infobase_user') {
+            Start-Modification
+            [void](Method $user 'Delete')
+            if (Has-Value (Method $manager 'FindByUUID' @($uuid))) { throw 'Удаление пользователя ИБ не подтверждено.' }
+            return @{ ok = $true; deleted = $true; user_id = $request.user_id }
+        }
+    }
+    if ($request.name) {
+        $existing = Method $manager 'FindByName' @([string]$request.name)
+        if ((Has-Value $existing) -and ($create -or (User-Id $connection $existing) -ne $request.user_id)) {
+            throw 'Пользователь ИБ с таким именем уже существует.'
+        }
+        Set-Property $user 'Name' $request.name
+    }
+    if ($null -ne $request.full_name) { Set-Property $user 'FullName' $request.full_name }
+    if ($null -ne $request.show_in_list) { Set-Property $user 'ShowInList' $request.show_in_list }
+    if ($null -ne $request.roles) {
+        $roles = Property $user 'Roles'
+        $collection = Property $metadata 'Roles'
+        [void](Method $roles 'Clear')
+        foreach ($name in $request.roles) {
+            $role = Method $collection 'Find' @($name)
+            if (!(Has-Value $role)) { throw "Роль конфигурации не найдена: $name" }
+            [void](Method $roles 'Add' @($role))
+        }
+    }
+    if ($create) {
+        Set-Property $user 'StandardAuthentication' $true
+        if ($first -and (!(Method $connection 'AccessRight' @('Administration',$metadata,$user)) -or
+                         !(Method $connection 'AccessRight' @('ExternalConnection',$metadata,$user)))) {
+            throw 'Первому пользователю нужны права администрирования и внешнего соединения.'
+        }
+    }
+    if ($request.operation -eq 'mcp_set_infobase_user_active') {
+        $previous = @(User-Methods $user)
+        Set-UserMethods $user $request.methods
+    }
+    if ($request.new_password) {
+        try { Set-Property $user 'Password' $request.new_password }
+        catch { throw 'Платформа отклонила новый пароль. Проверьте парольную политику ИБ.' }
+    }
+    Start-Modification
+    try { [void](Method $user 'Write') }
+    catch {
+        if ($request.new_password) { throw 'Запись пользователя с паролем не подтверждена. Проверьте пользователя и парольную политику ИБ.' }
+        throw
+    }
+    $saved = Method $manager 'FindByUUID' @((Property $user 'UUID'))
+    if (!(Has-Value $saved)) { throw 'Платформа не подтвердила запись пользователя ИБ.' }
+    $item = Read-User $connection $saved $current $true
+    if ((!$create -and $item.user_id -ne $request.user_id) -or
+        ($request.name -and $request.name -cne $item.name) -or
+        ($null -ne $request.full_name -and $request.full_name -cne $item.full_name) -or
+        ($null -ne $request.show_in_list -and $request.show_in_list -ne $item.show_in_list) -or
+        ($null -ne $request.roles -and (($request.roles | Sort-Object) -join ',') -ne (($item.roles | Sort-Object) -join ',')) -or
+        ($request.new_password -and !(Property $saved 'PasswordIsSet')) -or
+        ($create -and 'standard' -notin $item.methods) -or
+        ($null -ne $request.active -and (($request.methods | Sort-Object) -join ',') -ne (($item.methods | Sort-Object) -join ','))) {
+        throw 'Сохранённые свойства отличаются от запроса. Перечитайте пользователя ИБ.'
+    }
+    if ($null -ne $request.active) { $item.previous_methods = $previous }
+    $item.ok = $true
+    return $item
+}
+
 function Schedule-Fields {
     [ordered]@{
         begin_date='BeginDate'; end_date='EndDate'; begin_time='BeginTime'; end_time='EndTime'
@@ -823,6 +987,9 @@ function Run-Infobase($connector) {
         'ping' { return $true }
         'mcp_describe' { $script:failure = 'error'; return (Describe-Infobase $connection) }
         'mcp_query' { $script:failure = 'error'; return (Read-Query $connection) }
+        { $_ -in @('mcp_list_infobase_users','mcp_get_infobase_user','mcp_create_infobase_user',
+                   'mcp_update_infobase_user','mcp_set_infobase_user_active','mcp_set_infobase_user_password',
+                   'mcp_delete_infobase_user') } { return (Manage-Users $connection) }
         'mcp_write_catalog' { return (Write-CatalogItem $connection) }
         { $_ -in @('mcp_write_infobase_object','mcp_write_register_records','mcp_set_infobase_constant',
                    'mcp_create_document','mcp_update_document','mcp_write_tabular_section','mcp_post_document','mcp_unpost_document') } {

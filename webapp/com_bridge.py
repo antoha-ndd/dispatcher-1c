@@ -15,6 +15,8 @@ MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "ap
              "mcp_write_infobase_object", "mcp_write_register_records", "mcp_set_infobase_constant",
              "mcp_create_document", "mcp_update_document", "mcp_post_document", "mcp_unpost_document",
              "mcp_write_tabular_section",
+             "mcp_create_infobase_user", "mcp_update_infobase_user", "mcp_delete_infobase_user",
+             "mcp_set_infobase_user_active", "mcp_set_infobase_user_password",
              "update_infobase_scheduled_job", "run_infobase_scheduled_job"}
 
 
@@ -85,7 +87,7 @@ def call(platform, operation, *, timeout=60, on_start=None, **fields):
     if status == "ok":
         return result["value"]
     details = str(result.get("error") or "Платформа не вернула описание.")
-    secrets = [fields.get(key) for key in ("connection", "password", "agent_password", "permission_code")]
+    secrets = [fields.get(key) for key in ("connection", "password", "agent_password", "permission_code", "new_password")]
     secrets.append(fields.get("previous", {}).get("PermissionCode"))
     for secret in filter(None, secrets):
         details = details.replace(secret.replace('"', '""'), "••••").replace(secret, "••••")

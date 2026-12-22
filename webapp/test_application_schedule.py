@@ -85,7 +85,7 @@ class ScheduledReleaseTests(unittest.TestCase):
     @patch("release_update.latest",return_value=dict(available=True,version="9.0.0"))
     def test_recheck_before_shutdown(self, latest, stage, launch):
         package=dict(id="a"*32,version="9.0.0")
-        def became_busy(*args):
+        def became_busy(*args,**kwargs):
             self.control.active_posts = 1
             return package
         self.save()
@@ -93,7 +93,7 @@ class ScheduledReleaseTests(unittest.TestCase):
         self.tick()
         launch.assert_not_called()
         self.control.active_posts = 0
-        def disable(*args):
+        def disable(*args,**kwargs):
             self.save(enabled=False)
             return package
         stage.side_effect = disable
@@ -141,13 +141,19 @@ class ScheduledReleaseTests(unittest.TestCase):
                     if seconds==0:
                         raise TimeoutError
                 health=dict(application="dispatcher-1c",version="9.0.0",installer_pid=os.getpid())
-                with patch("release_update.__file__",str(stage/"apply_release.py")),                      patch("release_update.wait_exit",side_effect=wait),                      patch("release_update.service_command",side_effect=command),                      patch("release_update.wait_service_stopped"),                      patch("release_update.service_state",return_value=4),                      patch("release_update.urllib.request.build_opener") as client:
+                with patch("release_update.__file__",str(stage/"apply_release.py")), \
+                     patch("release_update.wait_exit",side_effect=wait), \
+                     patch("release_update.service_command",side_effect=command), \
+                     patch("release_update.stop_service_for_update") as stop, \
+                     patch("release_update.service_state",return_value=4), \
+                     patch("release_update.urllib.request.build_opener") as client:
                     if ok:
                         client.return_value.open.return_value = BytesIO(json.dumps(health).encode())
                     else:
                         client.return_value.open.side_effect=RuntimeError("test rejection")
                     updater.apply_release(self.app,self.desk.root,8791,42,"9.0.0",service=True)
-                self.assertEqual(commands,["start"] if ok else ["start","stop","start"])
+                self.assertEqual(commands,["start"] if ok else ["start","start"])
+                self.assertEqual(stop.call_count,1 if ok else 2)
                 self.assertEqual((self.app/"product").read_text(),"new" if ok else "old")
                 self.assertFalse((self.app/updater.UPDATE_POINTER).exists())
                 report=json.loads((self.desk.root/"application-update.json").read_bytes())

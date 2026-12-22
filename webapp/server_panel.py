@@ -10,6 +10,7 @@ import secrets
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, quote, unquote
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, quote, unquote
 from file_operations import CHUNK, Operations
 import server_files as files
 import server_windows as windows
+from server_terminal import dimensions
 
 SESSION_TTL = 15 * 60
 FILE_CHANGES = {"mkdir", "create", "delete", "rename", "copy", "move", "write"}
@@ -83,15 +85,17 @@ class Panel:
         with self.lock, (self.directory / "server-panel.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def terminal(self, session, action, data):
+    def terminal(self, token, scope, action, data):
         with self.lock:
+            session = self.authorize(token, scope, action not in ("terminal-read", "terminal-resize"))
             if action == "terminal-start":
                 if session.process and not session.process.done.is_set():
                     raise ValueError("Сначала закройте текущий терминал.")
+                self.audit(action, data)
                 cwd = files.local(data["path"], root=True) if data.get("path") else self.directory
-                session.process = windows.terminal(data["shell"], cwd)
+                session.process = windows.terminal(data["shell"], cwd, data["cols"], data["rows"])
                 session.terminal_id = secrets.token_urlsafe(16)
-                return dict(id=session.terminal_id)
+                return dict(id=session.terminal_id, build=sys.getwindowsversion().build)
             process = session.process
             if not process or session.terminal_id != data.get("id"):
                 raise ValueError("Терминал закрыт.")
@@ -99,24 +103,16 @@ class Panel:
                 session.close()
                 return {}
             if action == "terminal-send":
-                line = data["line"]
-                if not isinstance(line, str) or len(line) > 8192 or "\0" in line:
-                    raise ValueError("Допустимо до 8192 символов.")
-                try:
-                    raw = (line + "\r\n").encode("oem" if process.command == "cmd" else "utf-8")
-                except UnicodeError:
-                    raise ValueError("CMD не поддерживает эти символы. Используйте PowerShell.") from None
-                return process.send(raw, False)
-            if action == "terminal-read":
-                result = process.status()
-                for stream in ("stdout", "stderr"):
-                    part = process.receive(stream, data.get(stream, 0), 24576)
-                    if process.command == "cmd":
-                        text = base64.b64decode(part["data"]).decode("oem", "replace")
-                        part["data"] = base64.b64encode(text.encode()).decode("ascii")
-                    result[stream] = part
-                return result
-            raise ValueError("Неизвестная команда терминала.")
+                raw = base64.b64decode(data["data"], validate=True)
+                if not 0 < len(raw) <= 32768:
+                    raise ValueError("Проверьте размер ввода терминала.")
+                return process.send(raw)
+            if action == "terminal-resize":
+                return process.send(dimensions(data["cols"], data["rows"]))
+        # A long poll must never block input, logout or another tab.
+        if action == "terminal-read":
+            return process.receive(data.get("offset", 0))
+        raise ValueError("Неизвестная команда терминала.")
 
     def call(self, token, scope, action, data):
         if action in FILE_ACTIONS:
@@ -134,15 +130,13 @@ class Panel:
             return files.file_action(action, data)
         if action == "login":
             return self.login(scope)
+        if action.startswith("terminal-"):
+            return self.terminal(token, scope, action, data)
         with self.lock:
-            session = self.authorize(token, scope, action != "terminal-read")
+            self.authorize(token, scope)
             if action == "logout":
                 self.sessions.pop(token).close()
                 return {}
-            if action.startswith("terminal-"):
-                if action == "terminal-start":
-                    self.audit(action, data)
-                return self.terminal(session, action, data)
         if action == "processes":
             return dict(rows=windows.processes())
         if action == "services":
@@ -271,9 +265,9 @@ def handle(handler, control, action):
     panel = desk.server_panel
     access = getattr(handler.server, "panel_access", None)
     tunnel = access is not None
-    panel_auth = access.authorization if tunnel else None
-    if tunnel and panel_auth is None and action not in FILE_ACTIONS:
-        return handler.answer({"error": "Для управления сервером включите пароль веб-панели туннеля."}, 403)
+    # PanelTunnelHandler has already applied the configured web login policy.
+    # Keep the exact policy checked for this request, even if it changes mid-read.
+    panel_auth = handler.checked_panel_auth if tunnel else None
     with control.request_lock:
         if desk.stopping.is_set():
             return handler.answer({"error": "Диспетчер завершает работу."}, 503)
@@ -335,7 +329,9 @@ def handle(handler, control, action):
                 elif action == "operation-start":
                     result = start_operation(panel, control, data, check_access)
                 else:
-                    scope = hashlib.sha256(panel_auth).digest() if panel_auth else b"local"
+                    scope = b"local"
+                    if tunnel:
+                        scope = hashlib.sha256(panel_auth).digest() if panel_auth else b"tunnel"
                     result = panel.call(token, scope, action, data)
         except Locked as exc:
             return handler.answer({"error": str(exc)}, 403)

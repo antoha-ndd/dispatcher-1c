@@ -293,8 +293,22 @@ class DesignerAgent:
         self.last_used = time.monotonic()
         password = engine.protect(self.base["secret"] or b"", decrypt=True).decode("utf-8")
         try:
-            records = json.loads(raw)
+            # AgentMode can concatenate progress and final JSON arrays without a separator.
+            decoder = json.JSONDecoder()
+            records = []
+            pos = 0
+            while pos < len(raw):
+                part, pos = decoder.raw_decode(raw, pos)
+                if not isinstance(part, list):
+                    raise AgentError("Конфигуратор вернул неожиданный JSON.")
+                records.extend(part)
+                while pos < len(raw) and raw[pos].isspace():
+                    pos += 1
+        except AgentError:
+            raise
         except ValueError:
+            if raw.startswith(("[", "{")):
+                raise AgentError("Конфигуратор вернул неполный или некорректный JSON.")
             if password:
                 raw = raw.replace(password, "••••")
             return dict(ok=bool(raw) and not re.search(
@@ -308,6 +322,12 @@ class DesignerAgent:
         if password:
             records = sanitize(records, password)
         records_output = [item.get("message", "") for item in records if item.get("message")]
+        if not ok:
+            for item in records:
+                body = item.get("body")
+                for issue in body if isinstance(body, list) else [body]:
+                    if isinstance(issue, dict) and issue.get("message"):
+                        records_output.append(issue["message"])
         return dict(ok=ok, output="\n".join(map(str, records_output)), records=records)
 
     def disconnect_channel(self):

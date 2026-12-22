@@ -6,6 +6,7 @@ import threading
 
 import maintenance
 import mcp_access
+import mcp_groups
 import mcp_os
 import server_profiles
 
@@ -27,7 +28,7 @@ RIGHTS = {
     TERMINATE: mcp_access.SETTINGS_WRITE,
     INFO: mcp_access.SETTINGS_READ,
 }
-SUPER_ONLY = {INFOBASES, PROCESSES, TURN_OFF, AGENT}
+GLOBAL_TOOLS = {INFOBASES, PROCESSES, TURN_OFF, AGENT}
 WRITES = {SCHEDULED, SESSIONS_LOCK, TERMINATE, TURN_OFF}
 BASE_ID = dict(type="string", description="ID серверной карточки из list_infobases или list_managed_infobases.")
 UUID = dict(type="string", format="uuid")
@@ -64,7 +65,7 @@ SPECS = {
                 dict(base_id=BASE_ID, session_id=UUID, message=MESSAGE), ("base_id", "session_id")),
     INFOBASES: ("Получить все ИБ кластера, в том числе без карточки Диспетчера.",
                 dict(**SERVER, **PAGE), ("server_id",)),
-    INFO: ("Прочитать настройки ИБ из кластера. Укажите base_id или, для супер-токена, server_id и infobase_id "
+    INFO: ("Прочитать настройки ИБ из кластера. Укажите base_id или, для общего доступа к кластеру, server_id и infobase_id "
            "из list_cluster_infobases.",
            dict(base_id=BASE_ID, **SERVER, infobase_id=UUID), ()),
     PROCESSES: ("Получить рабочие процессы кластера или свойства одного процесса по UUID.",
@@ -275,8 +276,8 @@ def agent_call(args):
 
 def call(desk, token, name, args):
     scoped = name in RIGHTS and "base_id" in args
-    if not scoped and not token.get("super_access"):
-        raise mcp_access.Denied("Для операции с кластером или службой агента 1С требуется супер-токен.")
+    if not scoped and not mcp_groups.common_allowed(token, name):
+        raise mcp_access.Denied("Нет общего доступа к этой операции кластера или службы агента 1С.")
     if name in WRITES and args.get("confirm") is not True:
         raise ValueError("Подтвердите изменение через confirm=true.")
     if "message" in args:
