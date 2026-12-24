@@ -1,5 +1,6 @@
 """Run explicitly with the Windows release ZIP. Exercise only an isolated local profile."""
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -300,13 +301,15 @@ def verify(archive):
             assert cli("run",base,"check","--wait")["job"]["status"]=="success"
             report=cli("run",base,"backup_zip","--wait")
             assert report["job"]["status"]=="success"
-            for artifact in report["artifacts"]:
-                body=get(artifact["url"])
-                if artifact["name"].endswith(".dt"):
-                    assert body.startswith(b"1CIBDmp")
-                elif artifact["name"].endswith(".zip"):
-                    assert body.startswith(b"PK")
-            assert len(report["artifacts"])==2 and len(cli("backups"))==1
+            # A fresh profile keeps the DT inside a single restorable ZIP.
+            artifact,=report["artifacts"]
+            backup,=cli("backups")
+            assert artifact["kind"]==backup["kind"]=="dt_zip" and backup["verified"]
+            assert artifact["id"]==backup["id"] and artifact["name"].endswith(".zip")
+            with zipfile.ZipFile(io.BytesIO(get(artifact["url"]))) as packed:
+                member,=packed.infolist()
+                assert member.filename==Path(artifact["name"]).with_suffix(".dt").name
+                assert packed.read(member).startswith(b"1CIBDmp")
             # The diagnostic localhost card can still be waiting for server COM when
             # the last file-base backup finishes. Shutdown drains that read normally.
             with sqlite3.connect((root/"profile"/"desk.sqlite3").as_uri()+"?mode=ro",uri=True) as db:
