@@ -548,7 +548,9 @@ class ArchiveTransportTests(unittest.TestCase):
         def run(action,base_id,**args):
             return finish(desk.post("/api/jobs",dict(base_id=base_id,action=action,**args))["id"])
 
+        desk.post("/api/settings",dict(dt_zip=False))
         run("backup",source_id)
+        desk.post("/api/settings",dict(dt_zip=True))
         run("backup_zip",source_id)
         run("send_archives",source_id,storage_id=storage)
         with desk.db() as db:

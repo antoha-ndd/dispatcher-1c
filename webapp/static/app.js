@@ -942,6 +942,16 @@ function settingsPage() {
     '<div class="form"><label>Основной каталог резервных копий'+
     pathControl('<input name="backup_root" value="'+esc(state.backup_root || "")+'" placeholder="D:\\Резервные копии">')+
     '<small>Пустое поле оставляет копии в папке данных Диспетчера.</small></label>'+
+    '<label class="risk-check neutral"><input type="checkbox" name="dt_zip"'+
+    (state.dt_zip ? " checked" : "")+' aria-describedby="dt-zip-help">'+
+    '<span>Сжимать выгрузки DT в ZIP'+
+    '<br><small id="dt-zip-help">Для обычных копий и копий перед изменениями Диспетчер сохраняет только ZIP. '+
+    'При восстановлении он сам распакует DT.</small></span></label>'+
+    '<label class="risk-check neutral"><input type="checkbox" name="mssql_compression"'+
+    (state.mssql_compression ? " checked" : "")+' aria-describedby="mssql-compression-help">'+
+    '<span>Сжимать копии Microsoft SQL Server'+
+    '<br><small id="mssql-compression-help">Диспетчер запрашивает сжатие BAK, если сервер его поддерживает. '+
+    'Если снять флажок, действует настройка SQL Server.</small></span></label>'+
     '<label>Папка для второй копии'+pathControl('<input name="delivery" value="' +
     esc(state.delivery) +
     '" placeholder="D:\\Архивы">')+'<small>Укажите папку на диске или rclone:remote:folder. Подключение к облаку настраивается через cloud-config.cmd из комплекта диспетчера. Пустое поле отключает доставку.</small></label>' +
@@ -1726,9 +1736,74 @@ function mcpPage() {
       (paging ? '<div class="form-area actions">'+paging+'</div>' : "") :
       empty("jobs","Журнал пуст","Здесь появятся вызовы инструментов, выпуск и отзыв токенов."))
 }
-function accessBreakdown(entries,common,unavailable=[]) {
+const mcpGroupActions = {
+  cards: "Просматривать и менять карточки баз",
+  data: "Запрашивать и изменять данные 1С, проводить документы",
+  metadata: "Изучать и изменять метаданные и код модулей 1С",
+  rag: "Искать по коду 1С и обновлять поисковый индекс",
+  roles: "Сравнивать права и изменять роли 1С",
+  users: "Управлять учётными записями и паролями 1С",
+  extensions: "Проверять, включать и удалять расширения",
+  repository: "Подключать хранилище, захватывать объекты и сохранять версии",
+  config: "Выгружать и загружать конфигурацию, обновлять базу данных",
+  dt: "Выгружать базу в DT, восстанавливать её и создавать файловую базу",
+  jobs: "Проверять фоновые задания и настраивать регламентные задания 1С",
+  events: "Читать события журнала регистрации 1С",
+  sessions: "Завершать сеансы, блокировать вход и регламентные задания",
+  operations: "Запускать, отслеживать и отменять операции Диспетчера",
+  schedules: "Просматривать и менять расписания операций Диспетчера",
+  settings: "Настраивать базу, её обновление и веб-публикацию",
+  bindings: "Проверять назначенные сценарии обслуживания и читать их журналы",
+  designer: "Запускать и останавливать агент Конфигуратора, подключать его к базе",
+  command: "Выполнять произвольные команды агента Конфигуратора",
+  registry: "Просматривать весь реестр, добавлять базы и управлять группами",
+  storage: "Настраивать, проверять и удалять хранилища архивов",
+  publication: "Читать и менять сценарий перезапуска веб-сервера",
+  dispatcher: "Менять общие настройки, профили, правила копирования и обновления",
+  techlog: "Включать, анализировать и очищать технологический журнал 1С",
+  cluster: "Просматривать базы и процессы кластера, выключать рабочие процессы",
+  agent: "Проверять, запускать и останавливать службы агента 1С",
+  program: "Запускать любые программы с правами Диспетчера",
+}
+function mcpGroupAction(group,read,write) {
+  switch (group.key) {
+    case "diagnostics": return read.includes("os_status") ? "Проверять права профиля, нагрузку и события Windows" : "Проверять права профиля Windows"
+    case "files": return write.length ? "Работать с файлами в каталогах профиля" : "Просматривать файлы в каталогах профиля"
+    case "v8unpack": return write.length ? "Разбирать и собирать файлы 1С без платформы (v8unpack)" : "Просматривать блоки файлов 1С (v8unpack)"
+    case "services": return write.length ? "Управлять службами Windows в рамках профиля" : "Проверять состояние служб Windows"
+    case "scripts": return write.length ? "Управлять сценариями PowerShell в рамках профиля" : "Проверять сценарии PowerShell"
+    case "processes": return write.length ? "Управлять выполнением команд и процессов" : "Просматривать процессы Windows"
+    default: return mcpGroupActions[group.key] || group.title
+  }
+}
+const mcpServiceActions = {
+  manage_1c_agent_service: {
+    scope:"common", key:"agent",
+    read:"Показать службы агента 1С и их состояние.",
+    write:"Запустить, остановить или перезапустить службу агента 1С.",
+  },
+  os_service: {
+    scope:"windows", key:"services",
+    read:"Проверить состояние службы Windows.",
+    write:"Изменить состояние службы Windows в пределах прав профиля.",
+  },
+}
+function mcpToolList(names,catalog,{mode,permissions}={}) {
+  return '<ul class="mcp-tools">'+names.map(name=>{
+    let description=catalog.get(name)?.description
+    const service=mcpServiceActions[name]
+    if (service && mode) description=service[mode]
+    else if (service && permissions) {
+      const modes=["read","write"].filter(m=>permissions[service.scope].includes(service.key+"."+m))
+      description=modes.map(m=>service[m]).join(" ") || description
+    }
+    return '<li>'+esc(description)+'<code>'+esc(name)+'</code></li>'
+  }).join("")+'</ul>'
+}
+function accessBreakdown(entries,common,unavailable=[],permissions) {
+  const catalog=new Map(mcpState.tool_catalog.map(item=>[item.name,item]))
   const section=(title,names)=>'<details><summary>'+esc(title)+' · '+names.length+'</summary>'+
-    names.map(name=>'<code class="sub">'+esc(name)+'</code>').join("")+'</details>'
+    mcpToolList(names,catalog,{permissions})+'</details>'
   return Object.entries(entries).map(([id,names])=>section(idOf(state.bases,id)?.name || "Удалённая база",names)).join("")+
     section("Глобальные и ОС",common)+(unavailable.length ? section("Недоступны",unavailable) : "")
 }
@@ -1740,13 +1815,13 @@ async function inspectMcpToken(id) {
   try {
     const data=await api("/api/mcp/access",{id})
     box.innerHTML='<p>Доступ по правам токена. Подключение к 1С проверяется при вызове.</p>'+
-      (token.permissions ? mcpPermissionSummary(token.permissions) : "")+accessBreakdown(data.bases,data.common,data.unavailable)
+      (token.permissions ? mcpPermissionSummary(token.permissions) : "")+accessBreakdown(data.bases,data.common,data.unavailable,token.permissions)
   } catch (e) { box.textContent=e.message }
 }
 function mcpIssueForm(template=null) {
-  const {permission_groups:groups, tool_catalog:catalog, os_profiles:profiles}=mcpState
+  const {permission_groups:groups, tool_catalog, os_profiles:profiles}=mcpState
   const bases=state.bases
-  const kinds=new Map(catalog.map(item=>[item.name,item.kinds]))
+  const catalog=new Map(tool_catalog.map(item=>[item.name,item]))
   const permissions=structuredClone(template?.permissions || {bases:{},common:[],windows:[]})
   permissions.windows=[]
   const tabs={bases:"Базы 1С",common:"Диспетчер",windows:"Windows"}
@@ -1798,7 +1873,7 @@ function mcpIssueForm(template=null) {
       "Проверить выбор · баз "+Object.keys(bases).length+" · общих прав "+common.length+" · Windows "+windows.length :
       "Выберите права для токена"
     find("[data-access-preview]").innerHTML=count ? mcpPermissionSummary(permissions) :
-      "Чтение и запись выдаются независимо. Нажмите на название группы, чтобы увидеть её команды."
+      "Чтение и запись выдаются независимо. Раскройте строку, чтобы увидеть инструменты и их назначение."
     find("[data-program-warning]").hidden=!windows.includes("program.write")
     find("[data-command-warning]").hidden=!keys.includes("command.write")
     const full=form.elements.mode.value==="super"
@@ -1816,20 +1891,21 @@ function mcpIssueForm(template=null) {
     const profile=profiles.find(p=>p.name===form.elements.os_profile.value)
     const osGroups=permissions.windows.includes("program.write") ? profile?.groups : profile?.restricted
     const rows=groups.filter(g=>g.scope===scope).map(g=>{
-      const cells=[], descriptions=[]
+      const cells=[], descriptions=[], tools={}
       for (const [mode,title] of [["read","Чтение"],["write","Запись"]]) {
         const key=g.key+"."+mode
         const names=scope==="windows" ? (g.key==="program" ? profile?.groups : osGroups)?.[key] || [] :
-          g[mode].filter(n=>scope!=="bases" || base && (!kinds.get(n).length || kinds.get(n).includes(base.kind)))
-        if (names.length) descriptions.push('<div>'+title+'<code>'+names.map(esc).join(", ")+'</code></div>')
+          g[mode].filter(n=>scope!=="bases" || base && (!catalog.get(n).kinds.length || catalog.get(n).kinds.includes(base.kind)))
+        tools[mode]=names
+        if (names.length) descriptions.push('<div><strong>'+title+'</strong>'+mcpToolList(names,catalog,{mode})+'</div>')
         cells.push(names.length ? '<td><label><input type="checkbox" aria-label="'+esc(title+" · "+g.title)+
           '" data-permission="'+key+'"'+(selected().includes(key) ? " checked" : "")+'></label></td>' :
           '<td title="Недоступно">—</td>')
       }
-      return descriptions.length ? '<tr><th scope="row"><details><summary>'+esc(g.title)+'</summary>'+
+      return descriptions.length ? '<tr><th scope="row"><details><summary>'+esc(mcpGroupAction(g,tools.read,tools.write))+'</summary>'+
         descriptions.join("")+'</details></th>'+cells.join("")+'</tr>' : ""
     }).join("")
-    matrix.innerHTML=rows ? '<table aria-label="Права по группам"><thead><tr><th>Функции</th><th>Чтение</th><th>Запись</th></tr></thead>'+
+    matrix.innerHTML=rows ? '<table aria-label="Права по группам"><thead><tr><th>Что разрешить</th><th>Чтение</th><th>Запись</th></tr></thead>'+
       '<tbody>'+rows+'</tbody></table>' : ""
     matrix.hidden=!rows
     matrix.scrollTop=0
@@ -2587,14 +2663,15 @@ async function loadBackupPages(baseId) {
   return available
 }
 const backupLabel = (copy) => copy.created ? date(copy.created,true)+" · "+copy.file_name : copy.name
+const isDtCopy = copy => copy.kind==="dt" || copy.kind==="dt_zip"
 const backupOptions = (copy) => backupLabel(copy)+(copy.current_target ? "" : " · прежнее подключение")+
   (copy.verified ? "" : " · без исходной SHA-256")
 async function copiesForm(baseId, artifactId="") {
   const base = idOf(state.bases,baseId)
   if (!base) return
   const available=await loadBackupPages(baseId)
-  const canReplace=available.some(copy=>copy.kind==="dt" && copy.current_target)
-  const copies=available.filter(copy=>copy.kind==="dt" || !copy.kind)
+  const canReplace=available.some(copy=>isDtCopy(copy) && copy.current_target)
+  const copies=available.filter(copy=>isDtCopy(copy) || !copy.kind)
   const native=available.filter(copy=>["bak","pgdump"].includes(copy.kind))
   const external = btn("Подключить файл DT","import-backup","folder","",baseId)
   const remote = state.archive_storages?.length ?
@@ -3004,7 +3081,7 @@ function batchOperationForm(action,baseIds) {
 
 const batchBackups=new Map()
 const batchDtCopies = (base,action) => (batchBackups.get(base.id)||[]).filter(copy=>
-  copy.kind==="dt" && (action==="restore_new" || copy.current_target))
+  isDtCopy(copy) && (action==="restore_new" || copy.current_target))
 async function loadBatchBackups(form) {
   const tasks=new Set(new FormData(form).getAll("selected_base"))
   await Promise.all(Array.from({length:Math.min(tasks.size,6)},async () => {
@@ -4304,6 +4381,8 @@ document.addEventListener("submit", async (ev) => {
   }
   if (name === "settings") {
     if (form.elements.autostart) body.autostart=form.elements.autostart.checked
+    if (form.elements.mssql_compression) body.mssql_compression=form.elements.mssql_compression.checked
+    if (form.elements.dt_zip) body.dt_zip=form.elements.dt_zip.checked
     for (const key of ["job_workers","retain_count","retain_weeks","retain_months","retain_quarters","retain_years"])
       if (values.has(key)) body[key] = Number(body[key])
   }

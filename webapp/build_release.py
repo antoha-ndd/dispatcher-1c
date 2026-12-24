@@ -17,6 +17,7 @@ import cloud
 
 
 ROOT=Path(__file__).resolve().parent
+NOTICES = ("LICENSE.md", "THIRD_PARTY.md")
 RUNTIME_SHA256="90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 RUNTIME_URL="https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
 WEBSOCKETS_WHEEL = "websockets-16.0-py3-none-any.whl"
@@ -27,8 +28,11 @@ FILES=("designer_metadata.py","designer_repository.py","designer_roles.py","code
        "update_policy.py","config_repositories.py","repository_locks.py","maintenance.py","platform_ops.py","thin_archives.py","publications.py","web_server_config.py","server_profiles.py","sql_profiles.py","registry.py",
        "releases.py","startup.py","launch.py","shadow.ps1","start.cmd","cloud-config.cmd","dispatcher.cmd","cli.py",
        "archive_storage.py","application_schedule.py","release_update.py","windows_service.py","ssh_http_relay.py",
-       "server_terminal.py")
+       "server_terminal.py","mcp_v8unpack.py","v8container.py","v8prefix.py","v8worker.py")
 AGENT_WHEELS = {
+    "v8unpack-1.2.13-py3-none-any.whl": "4977575013c9a68d7a37c5d1efccf14b1fe7c43ed3acd793d30d7f0365a941f4",
+    "tqdm-4.70.0-py3-none-any.whl": "7f585706bfddbdebf89daac705b2dfcc16890130727d3197ca62c732b4310953",
+    "colorama-0.4.6-py2.py3-none-any.whl": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
     "paramiko-4.0.0-py3-none-any.whl": "0e20e00ac666503bf0b4eda3b6d833465a2b7aff2e2b3d79a8bba5ef144ee3b9",
     "bcrypt-5.1.0-cp39-abi3-win_amd64.whl": "d9e79c79748f58817e1b74dcf9b6d838b6079e4b6a5065bb8a2dd8dcc4e62629",
     "cffi-2.1.1-cp314-cp314-win_amd64.whl": "3222ba5d678f80a030e6afbcc33dc1ae5cb45facabb61cee2c7016b8432fde48",
@@ -64,7 +68,7 @@ def source_identity(allow_dirty, *, installer=False):
 
     revision=git("rev-parse","HEAD")
     paths=["webapp/"+name for name in (*FILES,"DispatcherLauncher.cs","DispatcherUpdate.cs","build_release.py")]
-    paths.append("webapp/static")
+    paths.extend(("webapp/static", *NOTICES))
     if installer:
         paths.extend("webapp/"+name for name in SETUP_FILES)
     dirty=bool(git("status","--porcelain","--untracked-files=all","--",*paths))
@@ -98,7 +102,7 @@ def verify_package(archive):
         archive.extractall(directory)
         python = Path(directory)/"runtime"/"python.exe"
         checked = subprocess.run([python, "-B", "-c",
-            "import app,json,websockets.asyncio.server,websockets.sync.client;print(json.dumps(app.BUILD))"], cwd=directory,
+            "import app,json,v8unpack,websockets.asyncio.server,websockets.sync.client;print(json.dumps(app.BUILD))"], cwd=directory,
             capture_output=True, timeout=60, check=False)
         if checked.returncode:
             raise ValueError("Ошибка импорта из дистрибутива. "+checked.stderr.decode(errors="replace")[-1400:])
@@ -128,6 +132,8 @@ def build(runtime, rclone, dest, supplied_wheels=None, *, allow_dirty=False, wix
                 out.writestr(entry,data)
                 manifest[name]=hashlib.sha256(data).hexdigest()
             put("Dispatcher1C.exe",launcher_binary())
+            for name in NOTICES:
+                put(name, (ROOT.parent / name).read_bytes())
             for name in FILES:
                 data=(ROOT/name).read_bytes()
                 if name.endswith(".cmd"):
@@ -191,6 +197,9 @@ def build_relay(dest, supplied_wheels, allow_dirty):
         ):
             main = zipfile.ZipInfo("__main__.py", date_time=(2026,12,8,0,0,0))
             archive.writestr(main, (ROOT / "ssh_http_relay.py").read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+            for name in NOTICES:
+                archive.writestr(zipfile.ZipInfo(name, date_time=main.date_time),
+                                 (ROOT.parent / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
             for entry in source.infolist():
                 if not entry.is_dir():
                     archive.writestr(entry, source.read(entry), compress_type=zipfile.ZIP_DEFLATED)

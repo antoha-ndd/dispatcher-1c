@@ -12,6 +12,8 @@ import zipfile
 
 from app import Desk
 from engine import protect
+import job_reports
+import native_backups
 from native_backups import database_backup, postgres_address, shadow_backup, sql_share_directory
 import sql_profiles
 
@@ -28,6 +30,73 @@ class NativeBackups(unittest.TestCase):
         self.root = Path(temp.name)
         self.job = self.root / "job"
         self.job.mkdir()
+
+    def test_compression_preference_preserves_existing_settings(self):
+        desk = Desk(self.root / "desk")
+        self.assertIs(desk.state()["mssql_compression"], True)
+        desk.post("/api/settings", dict(mssql_compression=False))
+        desk = Desk(self.root / "desk")
+        self.assertIs(desk.state()["mssql_compression"], False)
+        with self.assertRaises(ValueError):
+            desk.post("/api/settings", dict(mssql_compression="false"))
+
+    def test_sql_compression_editions(self):
+        for version, engine, edition, expected in (
+            ("10.0.6","3","Enterprise Edition",True),
+            ("10.0.6","2","Standard Edition",False),
+            ("10.50.6","2","Standard Edition",True),
+            ("16.0","3","Developer Edition (64-bit)",True),
+            ("17.0","2","Standard Developer Edition",True),
+            ("16.0","2","Web Edition",False),
+            ("16.0","4","Express Edition",False),
+            ("16.0","5","SQL Azure",False),
+            ("NULL","3","Unknown",False),
+        ):
+            with self.subTest(version=version, edition=edition):
+                self.assertIs(native_backups.supports_compression(version,engine,edition),expected)
+
+    def test_sql_space_plan_only_uses_recent_matching_compressed_backups(self):
+        info = "D1C_INFO|16.0.1|2|Standard Edition|0\n"
+        sample = "D1C_HISTORY|100000|20000\n"
+        history = sample + "D1C_HISTORY|90000|19000\n"
+        plan = lambda text, request: native_backups.sql_backup_plan(text,request,self.job)
+        self.assertEqual(plan(info+sample,True),(True,None))
+        self.assertEqual(plan(info+history,True),(True,(212,20000)))
+        self.assertEqual(plan(info+history,False),(False,None))
+        self.assertEqual(plan(info+"D1C_NO_HISTORY",True),(True,None))
+        self.assertEqual(plan(info+sample+"D1C_HISTORY|0|NULL",True),(True,None))
+        self.assertEqual(plan(info.replace("Edition|0","Edition|1")+history,False),(False,(212,20000)))
+        self.assertEqual(plan("D1C_INFO|15.0|4|Express Edition|0\n"+history,True),(False,None))
+        self.assertIn("backup compression default",native_backups.sql_space_guard(1000,(212,20000),False))
+        self.assertNotIn("@packed",native_backups.sql_space_guard(1000,None,True))
+
+    def test_header_metrics_without_msdb_or_header(self):
+        with patch("job_reports.event") as event:
+            native_backups.sql_backup_metrics("Compressed|BackupSize|CompressedBackupSize\n0|4000|4000",4096,self.job)
+            facts = event.call_args.kwargs
+            self.assertIs(facts["sql_compressed"],False)
+            self.assertEqual(facts["sql_saved_percent"],0)
+            self.assertEqual(facts["sql_compression_ratio"],1)
+            self.assertEqual(facts["sql_bak_bytes"],4096)
+            native_backups.sql_backup_metrics("D1C_NO_HEADER",1024,self.job)
+            self.assertNotIn("sql_saved_percent",event.call_args.kwargs)
+            self.assertIn("нет данных",job_reports.read_log(self.job))
+
+    def test_sql_probe_failure_keeps_guard_and_never_retries_failed_backup(self):
+        error = subprocess.CompletedProcess([],1,stdout=b"",stderr=b"denied")
+        with (patch("native_backups.utility",return_value="sqlcmd.exe"),
+              patch("native_backups.sql_share_directory",return_value=self.job),
+              patch("native_backups.job_control.run",return_value=error) as run,
+              self.assertRaisesRegex(ValueError,"denied")):
+            database_backup(server_base("mssql",sql_compression=True),self.job)
+        self.assertEqual(run.call_count,2)
+        self.assertIn("SERVERPROPERTY",run.call_args_list[0].args[0][-1])
+        batch=run.call_args.args[0][-1]
+        self.assertIn("WITH COPY_ONLY,CHECKSUM;",batch)
+        self.assertIn("@bytes+@bytes/10",batch)
+        self.assertNotIn("@packed",batch)
+        self.assertNotIn("VERIFYONLY",job_reports.read_log(self.job))
+        self.assertFalse((self.job/"database.bak").exists())
 
     def test_explicit_postgres_port_and_ipv6(self):
         self.assertEqual(postgres_address("localhost:56321"), ("localhost", "56321"))
@@ -54,6 +123,9 @@ class NativeBackups(unittest.TestCase):
         sql = server_base("mssql", sql_database="bracket]test", sql_trust_server_certificate=True)
         data = b"mock SQL server archive"
         def sqlcmd(args, env=None, **options):
+            if "SERVERPROPERTY" in args[-1]:
+                self.assertIn("USE [bracket]]test]", args[-1])
+                return "D1C_INFO|16.0.1|4|Express Edition|0"
             self.assertIn("BACKUP DATABASE [bracket]]test]", args[-1])
             self.assertIn("WITH COPY_ONLY,CHECKSUM", args[-1])
             self.assertNotIn(",COMPRESSION",args[-1])
@@ -83,10 +155,18 @@ class NativeBackups(unittest.TestCase):
         rel=Path("base","date","archive.bak")
         def sqlcmd(args,env=None,**kwargs):
             batch=args[-1]
+            if "SERVERPROPERTY" in batch:
+                for condition in ("TOP (5)","database_guid","is_compressed=1","DATEADD(day,-30","b.type=''D''"):
+                    self.assertIn(condition,batch)
+                return "D1C_INFO|16.0.1|2|Standard Edition|0\nD1C_HISTORY|1000|250\nD1C_HISTORY|2000|300"
             self.assertLess(batch.index("sys.database_files"),batch.index("BACKUP DATABASE"))
+            self.assertIn("@bytes*250.0",batch)
+            self.assertIn("IF @packed<300",batch)
             self.assertIn("RETURN",batch)
             self.assertIn("WITH COPY_ONLY,CHECKSUM,COMPRESSION;",batch)
+            self.assertLess(batch.index("RESTORE VERIFYONLY"),batch.index("RESTORE HEADERONLY"))
             (share/"dispatcher-job.bak").write_bytes(b"verified")
+            return "BackupName|Compressed|BackupSize|CompressedBackupSize|Extra\n---|---|---|---|---\nNULL|1|32|8|NULL"
         with (patch("native_backups.utility",return_value="sqlcmd.exe"),
               patch("native_backups.sql_share_directory",return_value=share),
               patch("native_backups.run",side_effect=sqlcmd),
@@ -94,6 +174,14 @@ class NativeBackups(unittest.TestCase):
             saved=database_backup(server_base("mssql",sql_compression=True),self.job,destination=share,relative=rel)
         self.assertEqual(saved,share/rel)
         self.assertEqual(saved.read_bytes(),b"verified")
+        log=job_reports.read_log(self.job)
+        for field in ("включено","4,00×","75,00 %","24 байт","32 байт","8 байт","VERIFYONLY"):
+            self.assertIn(field,log)
+        job=dict(status="success",label="Копия",message="",base_name="test",id="job",created=None,finished=None)
+        report=job_reports.progress(self.job,job)
+        self.assertEqual(report["facts"]["sql_saved_bytes"],24)
+        html=job_reports.content(dict(report,job=job,children=[],artifacts=[],deliveries=[]),journal=True)
+        self.assertIn("24 байт (75,00 %)",html)
         self.assertFalse((share/"dispatcher-job.bak").exists())
         self.assertFalse((self.job/"database.bak").exists())
 
@@ -139,6 +227,8 @@ class NativeBackups(unittest.TestCase):
         added = desk.post("/api/jobs/batch",dict(action="backup",base_ids=[inherited,overridden]))["ids"]
         added.append(desk.post("/api/jobs",dict(base_id=overridden,action="sql_backup"))["id"])
         def dump(base,folder,*,destination=None,relative=None):
+            if base["sql_kind"]=="mssql":
+                self.assertIs(base["sql_compression"],True)
             used.append((base["sql_host"],base["sql_database"]))
             path=folder/"database.pgdump" if base["sql_kind"]=="postgres" else destination/relative
             path.parent.mkdir(parents=True,exist_ok=True)

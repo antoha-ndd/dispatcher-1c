@@ -145,14 +145,14 @@ def call(desk, access, name, arguments, slots):
         with desk.designer.local_operation(arguments["base_id"], access) as base:
             if name == RUN and base["kind"] == "file":
                 raise ValueError("Для ручного запуска через COM требуется серверная база 1С.")
-            platform = base["platform"] or desk.default
+            platform = desk.base_platform(base)
             credentials = engine.com_credentials(base)
             if credentials is None:
                 raise ValueError("Файл информационной базы 1С не найден.")
-            result = com_bridge.call(platform, name, timeout=engine.infobase_com_timeout(base, 45),
+            result = com_bridge.call_for_base(base, platform, name, timeout=engine.infobase_com_timeout(base, 45),
                                      **credentials, **request)
             if name == SCHEDULED:
-                flag, warning = cluster_setting(desk, base, platform)
+                flag, warning = cluster_setting(desk, base, base["platform"] or platform)
                 result["cluster_scheduled_jobs_denied"] = flag
                 if warning:
                     result["cluster_warning"] = warning

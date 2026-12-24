@@ -15,6 +15,7 @@ import subprocess
 import time
 
 import engine
+import work_cleanup
 
 
 PROMPT = b"designer> "
@@ -166,6 +167,7 @@ class DesignerAgent:
         self.port = None
         self.process = None
         self.close_job = None
+        self.resources = ExitStack()
         self.client = None
         self.channel = None
         self.connected = False
@@ -194,12 +196,13 @@ class DesignerAgent:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.files.mkdir(exist_ok=True)
         self.port = port or available_port()
-        key_path = self.workdir / f"host-{self.port}.pem"
         self.key = paramiko.RSAKey.generate(2048)
-        self.key.write_private_key_file(str(key_path))
+        temp, env = self.resources.enter_context(work_cleanup.platform_temp("agent"))
+        key_path = temp / "host.pem"
         platform_log = self.workdir / "designer.log"
-        platform_log.unlink(missing_ok=True)
         try:
+            self.key.write_private_key_file(str(key_path))
+            platform_log.unlink(missing_ok=True)
             option = "/F" if self.base["kind"] == "file" else "/S"
             args = [self.platform, "DESIGNER", option, self.base["connection"], "/AgentMode",
                     "/AgentPort", str(self.port), "/AgentListenAddress", "127.0.0.1",
@@ -207,7 +210,7 @@ class DesignerAgent:
                     "/Out", str(platform_log), "/DisableStartupDialogs", "/DisableStartupMessages"]
             if visible:
                 args.append("/Visible")
-            self.process = subprocess.Popen(args, cwd=self.workdir, stdin=subprocess.DEVNULL,
+            self.process = subprocess.Popen(args, cwd=self.workdir, env=env, stdin=subprocess.DEVNULL,
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             creationflags=subprocess.CREATE_NO_WINDOW)
             self.close_job = attached_job(self.process)
@@ -350,6 +353,7 @@ class DesignerAgent:
             self.close_job = None
         if self.process is not None:
             self.process.wait(timeout=10)
+        self.resources.close()
 
 
 def sanitize(value, password):

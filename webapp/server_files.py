@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
-import tempfile
+import work_cleanup
 import zipfile
 
 from file_operations import Operation
@@ -169,10 +169,9 @@ def read_text(path, encoding):
 
 
 def publish(path, write, expected=None):
-    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, prefix=".dispatcher-")
-    temp = Path(stream.name)
-    try:
-        with stream:
+    with work_cleanup.staging(path.parent) as directory:
+        temp = directory / "writing.partial"
+        with temp.open("xb") as stream:
             write(stream)
         if expected:
             check(path, expected)
@@ -183,8 +182,6 @@ def publish(path, write, expected=None):
                 raise ctypes.WinError()
         else:
             temp.rename(path)  # Windows refuses to overwrite an existing destination.
-    finally:
-        temp.unlink(missing_ok=True)
     return dict(revision=revision(path.stat()))
 
 
@@ -278,8 +275,8 @@ def _remove_entries(entries, job, copies=None):
 def _copy_entries(entries, root, target, job, last):
     # Publish a whole selected tree by one rename, never a partial file/tree.
     copies = {}
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".dispatcher-") as temp:
-        staging = Path(temp) / "copy"
+    with work_cleanup.staging(target.parent) as temp:
+        staging = temp / "copy"
         for path, _, st in entries:
             job.checkpoint(path)
             local(str(path))

@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import work_cleanup
 import threading
 import time
 import uuid
@@ -533,7 +534,7 @@ class DesignerTools:
             raise ValueError("Платформа 1С не найдена.")
         workspace.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="create-", dir=workspace) as trace, \
-                tempfile.TemporaryDirectory(prefix=".dispatcher-create-", dir=target.parent) as stage:
+                work_cleanup.staging(target.parent) as stage:
             created = Path(stage) / "base"
             created.mkdir()
             engine.create_empty(platform, created, Path(trace) / "create.log", timeout=120, locale=locale)
@@ -743,7 +744,7 @@ def export_xml(agent, args, timeout):
 
 
 def dump_file(agent, command, filename, target, timeout):
-    staged = target.with_name(".writing-" + uuid.uuid4().hex + target.suffix)
+    staged = agent.files / (".writing-" + uuid.uuid4().hex + target.suffix)
     relative = staged.relative_to(agent.files).as_posix()
     try:
         result = checked(agent.run(command + option("file", relative), timeout))

@@ -4,7 +4,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-import tempfile
+import work_cleanup
 import winreg
 from xml.etree import ElementTree as ET
 
@@ -83,7 +83,7 @@ def windows_schedule(name,plan,install):
         ET.SubElement(execute,"Command").text=str(Path(sys.executable).with_name("pythonw.exe"))
         ET.SubElement(execute,"Arguments").text=subprocess.list2cmdline(
             ["-B",str(Path(__file__).resolve().with_name("launch.py")),"--background"])
-        with tempfile.TemporaryDirectory(prefix="dispatcher-windows-task-") as directory:
+        with work_cleanup.scratch("schedule") as directory:
             xml=Path(directory)/"schedule.xml"
             ET.ElementTree(root).write(xml,encoding="utf-16",xml_declaration=True)
             result=subprocess.run([scheduler,"/Create","/TN",task,"/XML",xml,"/F"],**options)

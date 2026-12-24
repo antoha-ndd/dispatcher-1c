@@ -280,7 +280,7 @@ class Workspaces:
         inspected(folder)
         return folder
 
-    def cleanup_staging(self):
+    def cleanup_staging(self, cutoff=None, scripts=()):
         folder=self.base/"staging"
         try:
             folder_stat=inspected(folder,missing=True)
@@ -288,12 +288,17 @@ class Workspaces:
             return
         if folder_stat is None:
             return
-        for path in folder.glob("mcp-*"):
-            try:
-                if stat.S_ISREG(inspected(path).st_mode):
-                    path.unlink()
-            except (Denied,OSError):
-                continue
+        with self.lock:
+            active={item.temporary for item in self.transfers.values()}
+            for path in folder.glob("mcp-*"):
+                if path in active or path in scripts or not re.fullmatch(r"mcp-[a-z0-9_]{8}(?:\.ps1)?",path.name):
+                    continue
+                try:
+                    info=inspected(path)
+                    if stat.S_ISREG(info.st_mode) and (cutoff is None or info.st_mtime<=cutoff):
+                        path.unlink()
+                except (Denied,OSError):
+                    continue
 
     def reap(self, allowed=None):
         with self.lock:

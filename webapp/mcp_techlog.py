@@ -363,7 +363,14 @@ class TechLog:
                        original_sha=sha(original), applied_sha=sha(modified))
         directory.mkdir()
         # Record rollback data before publishing logcfg.xml.
-        self.save(session)
+        try:
+            self.save(session)
+        except OSError:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+            raise
         self.ensure_monitor()
         if sha(read_config(config)) != session["original_sha"]:
             self.finish(session, "start_conflict")

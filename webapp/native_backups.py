@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import job_control
 import job_reports
+import work_cleanup
 import tempfile
 import zipfile
 
@@ -51,10 +52,10 @@ def sqlcmd_text(data):
         return data.decode(f"cp{codepage}",errors="replace")
 
 
-def run(args, env=None, *, timeout=None, password=""):
+def run(args, env=None, *, timeout=None, password="", capture=False):
     try:
         process = job_control.run(
-            args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=timeout,
+            args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, timeout=timeout,
             stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except subprocess.TimeoutExpired:
@@ -67,6 +68,8 @@ def run(args, env=None, *, timeout=None, password=""):
             message = message.replace(password,"••••")
         message = message[-1400:].strip()
         raise ValueError(f"{command}: код {process.returncode}. {message}")
+    if capture:
+        return sqlcmd_text(process.stdout)
 
 
 def postgres_address(value):
@@ -170,6 +173,120 @@ def database_backup(base, folder, *, destination=None, relative=None):
         return sql_backup(base, folder, root, root / (relative or "database.bak"), options, env, password)
 
 
+SQL_BACKUP_INFO = """
+SET NOCOUNT ON;
+SELECT 'D1C_INFO', CONVERT(varchar(40),SERVERPROPERTY('ProductVersion')),
+       CONVERT(int,SERVERPROPERTY('EngineEdition')), CONVERT(nvarchar(128),SERVERPROPERTY('Edition')),
+       COALESCE((SELECT CONVERT(int,value_in_use) FROM sys.configurations
+                 WHERE name='backup compression default'),0);
+-- Keep the edition result even when the login cannot read msdb.
+BEGIN TRY
+    EXEC(N'SELECT TOP (5) ''D1C_HISTORY'', b.backup_size, b.compressed_backup_size
+        FROM msdb.dbo.backupset AS b
+        JOIN msdb.dbo.backupmediaset AS m ON m.media_set_id=b.media_set_id
+        WHERE b.database_name=DB_NAME() AND b.database_guid=(
+            SELECT database_guid FROM sys.database_recovery_status WHERE database_id=DB_ID())
+          AND b.type=''D'' AND b.is_damaged=0 AND b.is_snapshot=0 AND m.is_compressed=1
+          AND b.backup_size>0 AND b.compressed_backup_size>0
+          AND b.backup_finish_date BETWEEN DATEADD(day,-30,GETDATE()) AND GETDATE()
+        ORDER BY b.backup_finish_date DESC, b.backup_set_id DESC');
+END TRY
+BEGIN CATCH
+    SELECT 'D1C_NO_HISTORY';
+END CATCH;
+"""
+
+
+def supports_compression(version, engine, edition):
+    # EngineEdition 2 also covers Web. Standard gained compression in 2008 R2.
+    match = re.match(r"^(\d+)\.(\d+)(?:\.|$)", version)
+    if not match:
+        return False
+    release = tuple(map(int, match.groups()))
+    return (engine == "3" and release >= (10, 0) or
+            engine == "2" and edition.startswith(("Standard", "Business Intelligence")) and release >= (10, 50))
+
+
+def sql_backup_plan(output, requested, folder):
+    version = engine = edition = ""
+    default = False
+    history = []
+    for line in output.splitlines():
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) == 5 and parts[0] == "D1C_INFO":
+            _, version, engine, edition, setting = parts
+            default = setting == "1"
+        elif len(parts) == 3 and parts[0] == "D1C_HISTORY" and all(re.fullmatch("[0-9]{1,18}", p) for p in parts[1:]):
+            raw, packed = map(int, parts[1:])
+            if raw and packed:
+                history.append((raw, packed))
+    supported = supports_compression(version, engine, edition)
+    force = requested and supported
+    mode = "запрошено сжатие" if force else "настройка SQL Server"
+    if requested and not supported:
+        mode += " (поддержка сжатия не подтверждена)"
+    job_reports.log(folder, f"SQL Server {edition or 'неизвестной редакции'} {version} · {mode}")
+    job_reports.event(folder, "facts", sql_edition=edition, sql_version=version, sql_compression_requested=force)
+    if not (supported and (force or default) and len(history) >= 2):
+        job_reports.log(folder, "Расчёт места по полному размеру файлов базы с запасом 10 % и 64 МиБ.")
+        return force, None
+    # Round up the worst observed compressed fraction in thousandths. Allow
+    # for file preallocation, database growth and a change in data mix.
+    fraction = max((packed * 1000 + raw - 1) // raw for raw, packed in history)
+    peak = max(packed for _, packed in history)
+    job_reports.log(folder, f"Расчёт места по истории сжатых BAK за 30 дней ({len(history)} шт.). "
+                    "Запас 30 % и 64 МиБ, минимум треть размера файлов базы.")
+    return force, (min(fraction, 1000), peak)
+
+
+def sql_space_guard(budget, estimate, force):
+    # Evaluate current allocation and the server default in the BACKUP batch.
+    guard = "DECLARE @needed bigint=@bytes+@bytes/10; "
+    if estimate:
+        fraction, peak = estimate
+        condition = "1=1" if force else ("EXISTS (SELECT 1 FROM sys.configurations "
+                                         "WHERE name='backup compression default' AND CONVERT(int,value_in_use)=1)")
+        guard += f"""
+        IF {condition}
+        BEGIN
+            DECLARE @packed bigint=CEILING(@bytes*{fraction}.0/1000);
+            IF @packed<{peak} SET @packed={peak};
+            SET @packed=@packed+@packed*3/10;
+            IF @packed<@bytes/3 SET @packed=@bytes/3;
+            IF @packed<@needed SET @needed=@packed;
+        END;
+        """
+    return guard + (
+        f"IF @needed IS NULL OR @needed+67108864>{budget} "
+        f"BEGIN RAISERROR(N'Недостаточно места для SQL-копии с учётом резерва. "
+        f"Доступно для копии: {budget // 1024**2} МиБ.',16,1); RETURN; END; "
+    )
+
+
+def sql_backup_metrics(output, size, folder):
+    # RESTORE HEADERONLY columns vary by server version. Read by name, never
+    # use allocated database files as the uncompressed size of the backup.
+    facts = dict(sql_bak_bytes=size, sql_verification="RESTORE VERIFYONLY с CHECKSUM выполнена")
+    columns = []
+    for line in output.splitlines():
+        row = [part.strip() for part in line.split("|")]
+        if "BackupSize" in row and "CompressedBackupSize" in row and "Compressed" in row:
+            columns = row
+        elif columns and len(row) == len(columns):
+            values = dict(zip(columns, row))
+            numbers = [values["BackupSize"], values["CompressedBackupSize"]]
+            if values["Compressed"] not in ("0", "1") or not all(re.fullmatch("[0-9]{1,20}", n) for n in numbers):
+                continue
+            raw, packed = map(int, numbers)
+            if raw and packed:
+                facts.update(sql_compressed=values["Compressed"] == "1", sql_backup_bytes=raw,
+                             sql_stored_bytes=packed, sql_compression_ratio=round(raw/packed, 3),
+                             sql_saved_bytes=raw-packed, sql_saved_percent=round(100*(raw-packed)/raw, 2))
+                break
+    job_reports.event(folder, "facts", **facts)
+    job_reports.log(folder, " · ".join(f"{key} — {value}" for key, value in job_reports.sql_backup_fields(facts)))
+
+
 def sql_backup(base, folder, root, final, options, env, password):
     share = sql_share_directory(base["sql_share"])
     shared = share / ("dispatcher-" + folder.name + ".bak")
@@ -188,31 +305,39 @@ def sql_backup(base, folder, root, final, options, env, password):
             budget //= 2
     escaped_path = str(shared).replace("'", "''")
     identifier = base["sql_database"].replace("]", "]]")
-    compression = ",COMPRESSION" if base.get("sql_compression") else ""
-    # Use allocated data and log pages plus headroom. Keep the guard and
-    # BACKUP in one sqlcmd batch so RETURN also prevents VERIFYONLY.
+    cmd = [utility("sqlcmd"),"-b","-x","-r","1","-W","-w","65535","-s","|",*options]
+    try:
+        info = run([*cmd, "-h", "-1", "-l", "8", "-t", "15", "-Q", f"USE [{identifier}]; "+SQL_BACKUP_INFO],
+                   env, password=password, timeout=25, capture=True)
+    except ValueError:
+        job_reports.log(folder, "Не удалось получить параметры SQL Server. Используется полный расчёт места.",
+                        level="ВНИМАНИЕ")
+        info = ""
+    force, estimate = sql_backup_plan(info or "", base.get("sql_compression", True), folder)
+    compression = ",COMPRESSION" if force else ""
+    # Keep the guard and BACKUP in one batch so RETURN also prevents VERIFYONLY.
     query = (
         f"DECLARE @bytes bigint=(SELECT SUM(CONVERT(bigint,size))*8192 FROM [{identifier}].sys.database_files); "
-        f"IF @bytes IS NULL OR @bytes+@bytes/10+67108864>{budget} "
-        f"BEGIN RAISERROR(N'Недостаточно места для SQL-копии с учётом резерва. "
-        f"Доступно для копии: {budget // 1024**2} МиБ.',16,1); RETURN; END; "
+        f"{sql_space_guard(budget, estimate, force)}"
         f"BACKUP DATABASE [{identifier}] TO DISK=N'{escaped_path}' WITH COPY_ONLY,CHECKSUM{compression}; "
-        f"RESTORE VERIFYONLY FROM DISK=N'{escaped_path}' WITH CHECKSUM;"
+        f"RESTORE VERIFYONLY FROM DISK=N'{escaped_path}' WITH CHECKSUM; "
+        f"BEGIN TRY RESTORE HEADERONLY FROM DISK=N'{escaped_path}'; END TRY "
+        "BEGIN CATCH SELECT 'D1C_NO_HEADER'; END CATCH;"
     )
-    cmd = [utility("sqlcmd"),"-b","-x","-r","1",*options]
     job_reports.event(folder,"facts",sql_backup_host=base["sql_host"],sql_backup_database=base["sql_database"],sql_staging_file=str(shared))
     try:
-        run([*cmd, "-Q", query], env, password=password)
+        output = run([*cmd, "-Q", query], env, password=password, capture=True)
         size = shared.stat().st_size
         if not size:
             raise ValueError("SQL Server вернул пустой архив.")
+        sql_backup_metrics(output or "", size, folder)
         if in_place:
             (root / shared.name).rename(final)
             job_reports.event(folder,"facts",sql_staging_cleanup="BAK перемещён в каталог копий")
             return final
         backup_capacity(final.parent, size)
-        with tempfile.TemporaryDirectory(dir=final.parent) as temp:
-            copy = Path(temp) / "database.bak"
+        with work_cleanup.staging(final.parent) as temp:
+            copy = temp / "database.bak"
             with shared.open("rb") as source,copy.open("wb") as target:
                 job_control.copy_stream(source,target)
             if copy.stat().st_size != size or sha(shared) != sha(copy):

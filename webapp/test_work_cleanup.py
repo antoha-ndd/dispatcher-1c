@@ -1,10 +1,15 @@
 from datetime import datetime
+import io
 import json
 import os
+import stat
 from pathlib import Path
+import subprocess
+import sys
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -181,6 +186,154 @@ class WorkCleanupTests(unittest.TestCase):
                 with work_cleanup.platform_temp("com"):
                     self.fail("unexpected launch")
             self.assertEqual(list((self.desk.root / "platform-temp").iterdir()), [])
+
+    def test_external_staging_survives_only_while_active_or_replaced(self):
+        destination = self.root / "external"
+        destination.mkdir()
+        future = time.time() + 2 * work_cleanup.DAY
+        with patch.object(work_cleanup, "_platform_root", self.desk.root / "platform-temp"):
+            with work_cleanup.staging(destination) as active:
+                self.file(active / "writing.zip")
+                self.desk.cleanup_work_files(future)
+                self.assertTrue(active.is_dir())
+            self.assertFalse(active.exists())
+            with work_cleanup.staging(destination) as published:
+                self.file(published / "1Cv8.1CD")
+                published.rename(destination / "result")
+        # Exit before any context manager or atexit hook has a chance to run.
+        script = """
+import os, sys, work_cleanup
+from pathlib import Path
+work_cleanup.configure_platform_temp(Path(sys.argv[1]))
+with work_cleanup.staging(Path(sys.argv[2])) as first, work_cleanup.staging(Path(sys.argv[2])) as second:
+    (first / "writing.zip").write_bytes(b"partial")
+    (second / "writing.zip").write_bytes(b"partial")
+    os._exit(17)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script, self.desk.root, destination],
+                                cwd=Path(__file__).parent, timeout=15)
+        self.assertEqual(result.returncode, 17)
+        stale, replaced = destination.glob(".dispatcher-*")
+        replaced.rename(destination / "elsewhere")
+        other = self.file(replaced / "user.dt")
+        unrelated = self.file(destination / (".dispatcher-" + app.uid()) / "user.dt")
+        self.desk.cleanup_work_files(time.time())
+        self.assertTrue(stale.exists())
+        self.desk.cleanup_work_files(future)
+        self.assertFalse(stale.exists())
+        self.assertTrue(all(path.is_file() for path in (other, unrelated, destination / "result" / "1Cv8.1CD")))
+
+    def test_periodic_sweep_protects_manual_files_active_transfers_and_reserved_bases(self):
+        root = self.desk.root
+        workspace = root / "mcp-designer" / app.uid()
+        manual = self.file(workspace / "0" / "backups" / "before-change.dt")
+        old = self.file(workspace / "0" / (".selection-" + app.uid() + ".txt"))
+        pem = self.file(workspace / "host-12345.pem")
+        thin = root / "platform" / "thin-client" / "8.3.27.2074" / "x64"
+        client = self.file(thin / "client.zip")
+        scratch = [workspace / "export-abcdefgh", root / "repository-check-abcdefgh",
+                   thin / ".download-abcdefgh", workspace / "0" / (".metadata-" + app.uid())]
+        for folder in scratch:
+            self.file(folder / "data")
+            os.utime(folder, (self.old, self.old))
+        manager = self.desk.os_management
+        staging = manager.files.staging()
+        upload = self.file(staging / "mcp-12345678")
+        script = self.file(staging / "mcp-abcdefgh.ps1")
+        unknown = self.file(staging / "mcp-user-notes.txt")
+        abandoned = self.file(staging / "mcp-1234abcd")
+        manager.files.transfers["busy"] = SimpleNamespace(temporary=upload)
+        manager.processes["busy"] = SimpleNamespace(temporary=script, finished=None)
+        with self.desk.db() as db:
+            db.execute("INSERT INTO designer_reservations VALUES (?)", (workspace.name,))
+        self.desk.cleanup_work_files(self.current)
+        self.assertTrue(all(p.exists() for p in (manual, old, pem, upload, script, unknown, client, scratch[0], scratch[3])))
+        self.assertFalse(any(p.exists() for p in (abandoned, scratch[1], scratch[2])))
+        manager.files.transfers.clear()
+        manager.processes.clear()
+        self.desk.designer.release(workspace.name)
+        self.desk.cleanup_work_files(self.current)
+        self.assertFalse(any(p.exists() for p in (old, pem, upload, script, *scratch)))
+        self.assertTrue(all(p.exists() for p in (manual, client, unknown)))
+
+    def test_working_dump_removed_only_after_registered_zip_and_content_check(self):
+        folder = self.job(action="backup")
+        job = dict(id=folder.name, base_id=app.uid(), base_name="Demo")
+        source = self.file(folder / "backup.dt", text="1CIBDmp" + "0" * 1000)
+        data = source.read_bytes()
+        original_unlink = Path.unlink
+        def held(path, *args, **kwargs):
+            if path == source:
+                raise PermissionError("locked")
+            return original_unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", held):
+            archive = self.desk.record_dt_zip(job, source, "backup")
+        self.assertTrue(source.is_file())
+        saved = archive.read_bytes()
+        archive.write_bytes(bytes(len(saved)))
+        self.desk.cleanup_work_files(self.current)
+        self.assertTrue(source.is_file())
+        archive.write_bytes(saved)
+        self.file(source, text="x" * len(data))
+        self.desk.cleanup_work_files(self.current)
+        self.assertTrue(source.is_file())
+        self.file(source, text=data.decode())
+        self.desk.cleanup_work_files(self.current)
+        self.assertFalse(source.exists())
+        self.assertEqual(archive.read_bytes(), saved)
+
+    def test_partial_reports_and_probe_are_released_on_errors(self):
+        folder = self.job()
+        with patch.object(Path, "replace", side_effect=PermissionError("locked")):
+            with self.assertRaises(PermissionError):
+                self.desk.write_report(folder.name)
+            app.job_reports.write_bsp_monitor(folder, {})
+        self.assertFalse(list(folder.glob("*.partial")))
+        transport = object.__new__(app.archive_storage.Transport)
+        transport.root = "archive:"
+        with patch.object(transport, "run", side_effect=[ValueError("timeout"), b""]) as run:
+            with self.assertRaisesRegex(ValueError, "timeout"):
+                transport.check()
+        upload, delete = run.call_args_list
+        self.assertEqual(delete.args, ("deletefile", upload.args[-1]))
+        self.assertFalse(Path(upload.args[-2]).exists())
+
+    def test_panel_audit_rotates_complete_json_records(self):
+        with patch.object(work_cleanup, "SERVER_LOG_LIMIT", 190):
+            for n in range(10):
+                self.desk.server_panel.audit("write", {"path": str(n) * 55})
+        files = sorted(self.desk.root.glob("server-panel.jsonl*"))
+        self.assertEqual(len(files), 3)
+        self.assertEqual([json.loads(p.read_bytes())["path"] for p in files], [str(n)*55 for n in (9,8,7)])
+
+    def test_readonly_copy_and_incomplete_package_are_disposable(self):
+        destination = self.root / "downloads"
+        destination.mkdir()
+        with work_cleanup.staging(destination) as stage:
+            path = self.file(stage / "unverified.cfu")
+            path.chmod(stat.S_IREAD)
+            self.assertEqual(engine.discover(destination), [])
+        self.assertFalse(stage.exists())
+        response = io.BytesIO(b"partial")
+        response.headers = {"Content-Length": "999"}
+        with patch("urllib.request.OpenerDirector.open", return_value=response):
+            with self.assertRaisesRegex(ValueError, "не полностью"):
+                engine.download("https://example.org/update.cfu", destination / app.uid())
+        self.assertEqual(list(destination.iterdir()), [])
+
+    def test_partial_comparison_and_update_report_failure(self):
+        folder = self.job()
+        folder.mkdir(parents=True)
+        def fail(base, platform, args, folder, step):
+            args[args.index("-ReportFile") + 1].write_bytes(b"partial")
+            raise ValueError("cancelled")
+        with patch("engine.designer", side_effect=fail), self.assertRaisesRegex(ValueError, "cancelled"):
+            self.desk.compare_configuration({}, {}, "", folder)
+        self.assertEqual(list(folder.iterdir()), [])
+        report = self.root / "application-update.json"
+        with patch.object(Path, "replace", side_effect=PermissionError("locked")), self.assertRaises(PermissionError):
+            release_update.write_update_json(report, {})
+        self.assertFalse(report.with_suffix(".partial").exists())
 
     def test_compare_reserves_cache_growth_without_removing_shared_cache(self):
         cache = self.file(self.root / "1C" / "1cv8" / ("a"*36) / "Config" / "ConfigCacheStorage", text="D"*500)

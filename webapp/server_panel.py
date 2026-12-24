@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, quote, unquote
 from file_operations import CHUNK, Operations
 import server_files as files
 import server_windows as windows
+import work_cleanup
 from server_terminal import dimensions
 
 SESSION_TTL = 15 * 60
@@ -82,8 +83,16 @@ class Panel:
         for key in ("path", "destination", "pid", "name", "action", "shell"):
             if key in data:
                 record[key] = str(data[key])[:1100]
-        with self.lock, (self.directory / "server-panel.jsonl").open("a", encoding="utf-8") as log:
-            log.write(json.dumps(record, ensure_ascii=False) + "\n")
+        path = self.directory / "server-panel.jsonl"
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        with self.lock:
+            if path.exists() and path.stat().st_size + len(line) > work_cleanup.SERVER_LOG_LIMIT:
+                previous = path.with_suffix(".jsonl.1")
+                if previous.exists():
+                    previous.replace(path.with_suffix(".jsonl.2"))
+                path.replace(previous)
+            with path.open("ab") as log:
+                log.write(line)
 
     def terminal(self, token, scope, action, data):
         with self.lock:

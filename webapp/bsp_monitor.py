@@ -64,6 +64,12 @@ class Monitor:
         job_reports.write_bsp_monitor(self.folder, self.snapshot)
 
     def start(self, process):
+        if self.thread is not None:
+            # A rejected COM login can be retried with another platform process.
+            self.stop.set()
+            self.thread.join()
+            self.stop.clear()
+            self.previous = self.observed_since = self.last_change = None
         self.process = process
         self.publish(pid=process.pid, started_at=job_reports.timestamp())
         job_reports.log(self.folder, f"Мониторинг БСП · PID {process.pid}", source=self.source)

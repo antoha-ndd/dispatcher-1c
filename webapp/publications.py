@@ -11,6 +11,7 @@ import socket
 import subprocess
 import threading
 import tempfile
+import work_cleanup
 from urllib.parse import quote, unquote, urlsplit
 import uuid
 from xml.etree import ElementTree as ET
@@ -652,8 +653,8 @@ def stage_client_zip(source, directory, version, architecture):
         current = target.stat()
         if current.st_size == info.st_size and engine.sha(target)==engine.sha(source):
             return target.name
-    with tempfile.TemporaryDirectory(prefix=".client-", dir=directory) as temp:
-        staged = Path(temp) / target.name
+    with work_cleanup.staging(directory) as temp:
+        staged = temp / "client.zip"
         with source.open("rb") as incoming, staged.open("xb") as outgoing:
             job_control.copy_stream(incoming, outgoing)
             if outgoing.tell() != info.st_size:

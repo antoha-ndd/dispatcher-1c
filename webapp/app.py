@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from functools import partial
 import hashlib
 import hmac
 import json
@@ -263,9 +264,12 @@ class Desk:
             if "steps" not in {row[1] for row in db.execute("PRAGMA table_info(its_registry_releases)")}:
                 db.execute("ALTER TABLE its_registry_releases ADD COLUMN steps INTEGER")
                 db.execute("UPDATE its_registry_releases SET steps=0 WHERE version='' OR version=config_version")
+            # Keep existing DT consumers on their original format during upgrades.
+            db.execute("""INSERT OR IGNORE INTO settings(key,value)
+                          SELECT 'dt_zip',CASE WHEN EXISTS(SELECT 1 FROM settings) THEN '0' ELSE '1' END""")
             db.execute("INSERT OR IGNORE INTO settings VALUES ('delivery','')")
             db.execute("INSERT OR IGNORE INTO settings VALUES ('backup_root','')")
-            db.execute("INSERT OR IGNORE INTO settings VALUES ('mssql_compression','0')")
+            db.execute("INSERT OR IGNORE INTO settings VALUES ('mssql_compression','1')")
             archive_storage.prepare(db)
             publications.prepare(db)
             mcp_access.prepare(db)
@@ -358,9 +362,13 @@ class Desk:
     def cleanup_work_files(self, current, *, startup=False):
         work_cleanup.sweep_platform_temp(self.root, current)
         self.finish_expiry()
-        if startup:
-            for path in work_cleanup.directories(self.root, work_cleanup.STARTUP_TEMP):
-                work_cleanup.remove_old(path, current - work_cleanup.TEMP_AGE, directory=True)
+        with self.db() as db:
+            busy = {row[0] for row in db.execute("SELECT base_id FROM designer_reservations")}
+        try:
+            work_cleanup.sweep_profile(self.root, current, busy, startup=startup)
+            self.os_management.cleanup_staging(current)
+        except (OSError, ValueError) as exc:
+            print(f"Не удалось проверить временные файлы профиля: {exc}", file=sys.stderr, flush=True)
         if self.staging_lock.acquire(blocking=False):
             try:
                 self.cleanup_installers(current)
@@ -371,7 +379,7 @@ class Desk:
             protected = work_cleanup.protect_under(jobs_root, (row[0] for row in db.execute("""
                 SELECT path FROM artifacts UNION ALL SELECT path FROM packages
                 UNION ALL SELECT path FROM deliveries UNION ALL SELECT path FROM archive_transfers
-                UNION ALL SELECT json_extract(args,'$.path') FROM jobs WHERE status IN ('queued','running')
+                UNION ALL SELECT json_extract(args,'$.path') FROM jobs WHERE status IN ('queued','running','interrupted')
             """)))
             rows = {row["id"]: row for row in db.execute("""
                 SELECT j.id,j.finished FROM jobs j WHERE j.finished IS NOT NULL
@@ -392,8 +400,48 @@ class Desk:
                 print(f"Не удалось очистить рабочие файлы задания {folder.name}: {exc}",file=sys.stderr,flush=True)
         if not self.stopping.is_set():
             self.techlog.expire_captures(current)
+            work_cleanup.sweep_staging(self.root, current)
+
+    def verified_duplicates(self, folder, current, protected):
+        # A sharing violation can leave the working dump beside a registered archive.
+        # Never infer redundancy from a filename or a successful job status alone.
+        names = {"backup.dt":("backup",), "before-change.dt":("before-change",),
+                 "imported.dt":("imported",), "database.pgdump":("backup","before-change"),
+                 "snapshot.zip":("vss",), "legacy.zip":("legacy",)}
+        sources = [p for p in folder.iterdir() if p.name in names and p not in protected]
+        if not sources or any((folder / name).exists() for name in RECOVERY_FILES):
+            return
+        with self.db() as db:
+            copies = list(db.execute("""SELECT a.id,a.path,a.kind,i.sha256,i.size FROM artifacts a
+                JOIN artifact_integrity i ON i.artifact_id=a.id WHERE a.job_id=?""", (folder.name,)))
+        for source in sources:
+            original = work_cleanup.signature(source)
+            if not original or not original[2] or original[3] / 1e9 > current - work_cleanup.TEMP_AGE:
+                continue
+            for copy in copies:
+                target = Path(copy["path"])
+                packed = copy["kind"] == "dt_zip" and source.suffix == ".dt"
+                if (not engine.backup_relative_path(target, folder.name)
+                        or not any(target.stem.endswith(f"_{purpose}_{folder.name[:12]}") for purpose in names[source.name])
+                        or (not packed and copy["kind"] != source.suffix[1:])):
+                    continue
+                saved = work_cleanup.signature(target)
+                if not saved or saved[2] != copy["size"] or engine.sha(target) != copy["sha256"]:
+                    continue
+                if packed:
+                    if not work_cleanup.matches_dump(source, target):
+                        continue
+                elif engine.sha(source) != copy["sha256"]:
+                    continue
+                yield source, original, target, saved, copy["id"]
+                break
 
     def cleanup_job_files(self, folder, current, finished, protected):
+        # Read large archives without holding SQLite or blocking report writers.
+        try:
+            duplicates = list(self.verified_duplicates(folder, current, protected))
+        except (OSError, ValueError, engine.zipfile.BadZipFile):
+            duplicates = []
         # Report writers acquire this lock before opening SQLite.
         with self.report_lock, self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -410,6 +458,15 @@ class Desk:
             plan = folder / "update-plan.json"
             keep_plan = plan.exists() and db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued','running')
                 AND json_extract(args,'$.preview_id')=? LIMIT 1""",(job_id,)).fetchone() is not None
+            for source, original, target, saved, artifact_id in duplicates:
+                if (db.execute("SELECT 1 FROM artifacts WHERE id=? AND job_id=? AND path=?",
+                               (artifact_id,job_id,str(target))).fetchone()
+                        and not db.execute("""SELECT 1 FROM artifacts WHERE path=? COLLATE NOCASE
+                            UNION ALL SELECT 1 FROM packages WHERE path=?
+                            UNION ALL SELECT 1 FROM jobs WHERE status IN ('queued','running','interrupted')
+                              AND json_extract(args,'$.path')=? COLLATE NOCASE""", (str(source),)*3).fetchone()
+                        and work_cleanup.signature(target) == saved and work_cleanup.signature(source) == original):
+                    work_cleanup.remove_old(source, current - work_cleanup.TEMP_AGE)
             work_cleanup.job_files(folder, current, finished, protected, keep_plan=keep_plan)
 
     def cleanup_installers(self, current):
@@ -452,7 +509,7 @@ class Desk:
             try:
                 self.cleanup_work_files(time.time(), startup=startup)
                 startup = False
-            except (OSError, sqlite3.Error) as exc:
+            except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
                 print(f"Не удалось очистить рабочий каталог: {exc}", file=sys.stderr, flush=True)
             self.stopping.wait(work_cleanup.CHECK_INTERVAL)
 
@@ -562,7 +619,9 @@ class Desk:
             status["application_schedule"]=application_schedule.snapshot(db,self.root)
             if live:
                 return status
-            settings = dict(db.execute("SELECT key,value FROM settings WHERE key IN ('backup_root','delivery','release_source','job_workers')"))
+            settings = dict(db.execute("SELECT key,value FROM settings WHERE key IN ('backup_root','delivery','release_source','job_workers','mssql_compression','dt_zip')"))
+            settings["dt_zip"]=settings["dt_zip"]=="1"
+            settings["mssql_compression"]=settings["mssql_compression"]=="1"
             settings["job_workers"]=int(settings["job_workers"])
             settings.update({key:int(value) for key,value in db.execute("SELECT key,value FROM settings WHERE key LIKE 'retain_%'") if key in RETENTION})
             packages = [dict(id=r["id"], **json.loads(r["metadata"])) for r in
@@ -592,7 +651,7 @@ class Desk:
             FROM artifacts a JOIN jobs j ON j.id=a.job_id
             LEFT JOIN artifact_integrity i ON i.artifact_id=a.id
             LEFT JOIN target_generations g ON g.base_id=a.base_id
-            WHERE a.kind IN ('dt','pgdump','bak') AND j.action<>'download_archive'
+            WHERE a.kind IN ('dt','dt_zip','pgdump','bak') AND j.action<>'download_archive'
                   AND (?='' OR a.base_id=?) AND (? IS NULL OR a.rowid<?)
             ORDER BY a.rowid DESC LIMIT 101""",(base_id,base_id,before,before)))
         items=rows[:100]
@@ -672,6 +731,45 @@ class Desk:
                 progress=self.archive_progress.get(job["id"])
                 if progress is not None:
                     job["transfer_progress"]=progress.snapshot()
+
+    def base_platform(self,base,folder=None):
+        if base["kind"]=="server":
+            base["_switch_platform"]=partial(self.switch_platform,folder=folder)
+        return base["platform"] or self.default
+
+    def switch_platform(self,base,required,*,folder):
+        def find(paths):
+            return next((p for p in paths if Path(p).parent.parent.name==required
+                         and Path(p).is_file() and Path(p).with_name("comcntr.dll").is_file()),None)
+
+        selected=find(self.platforms)
+        if not selected:
+            # A matching build may have been installed after the service started.
+            installed=engine.platforms()
+            selected=find(installed)
+            if not selected:
+                raise com_bridge.Unavailable(f"Серверу нужна платформа 1С {required}. "
+                                             "Эта версия с компонентом COM не найдена.")
+            self.platforms=installed
+        previous=base["platform"] or self.default
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current=self.require_active_base(db,base["id"])
+            if (current["kind"]!="server" or current["connection"]!=base["connection"]
+                    or current["platform"] not in (base["platform"],selected)):
+                raise com_bridge.OperationError("Настройки подключения изменились. Повторите операцию.")
+            if current["platform"]!=selected:
+                db.execute("UPDATE bases SET platform=? WHERE id=?",(selected,base["id"]))
+                code_rag.forget(db,base["id"])
+                db.execute("UPDATE base_configurations SET checked_at=0 WHERE base_id=?",(base["id"],))
+                # Preserve the active background attempt and its retry interval.
+                db.execute("DELETE FROM configuration_attempts WHERE base_id=? AND error<>''",(base["id"],))
+        base["platform"]=selected
+        if folder is not None:
+            self.log(folder,f"COM · В карточке базы выбрана платформа {required} вместо "
+                            f"{Path(previous).parent.parent.name}. Повторяем подключение.")
+            job_reports.event(folder,"platform",platform=selected)
+        return selected
 
     def save_base(self, db, data, editing=False):
         name, kind, conn = [clean(data.get(key,"")) for key in ("name","kind","connection")]
@@ -1089,7 +1187,7 @@ class Desk:
             args = dict(package_id=package["id"], path=str(path), fingerprint=fingerprint(path))
         elif action=="restore":
             entry = require(db,"artifacts",data.get("artifact_id",""))
-            if entry["kind"]!="dt" or entry["base_id"]!=base["id"]:
+            if entry["kind"] not in ("dt","dt_zip") or entry["base_id"]!=base["id"]:
                 raise ValueError("Выберите выгрузку DT этой базы.")
             args = dict(artifact_id=entry["id"],path=entry["path"],
                         fingerprint=self.backup_fingerprint(db,entry,fingerprint,same_target=not new_target))
@@ -1097,7 +1195,7 @@ class Desk:
             args=dict(path=str(self.external_dt(data.get("path",""))))
         if action in ("update","commit_config") and data.get("prebackup_id"):
             entry=require(db,"artifacts",data["prebackup_id"])
-            if entry["kind"]!="dt" or entry["base_id"]!=base["id"]:
+            if entry["kind"] not in ("dt","dt_zip") or entry["base_id"]!=base["id"]:
                 raise ValueError("Выберите резервную копию DT той же базы.")
             args["prebackup_id"]=entry["id"]
             args["prebackup_fingerprint"]=self.backup_fingerprint(db,entry,fingerprint)
@@ -1672,6 +1770,10 @@ class Desk:
                 item=require(db,"schedules",data.get("id",""))
                 db.execute("DELETE FROM schedules WHERE id=?",(item["id"],))
             elif url=="/api/settings":
+                if "dt_zip" in data:
+                    if type(data["dt_zip"]) is not bool:
+                        raise ValueError("Укажите признак сжатия DT в ZIP.")
+                    db.execute("UPDATE settings SET value=? WHERE key='dt_zip'",(str(int(data["dt_zip"])),))
                 if "mssql_compression" in data:
                     compress=data["mssql_compression"]
                     if type(compress) is not bool:
@@ -1812,7 +1914,7 @@ class Desk:
                 if context.get("location")!=base["connection"]:
                     raise ValueError("Подключение для возобновления публикации не совпадает с заданием.")
             db.execute("INSERT INTO designer_reservations VALUES (?)",(base_id,))
-        platform=base["platform"] or self.default
+        platform=self.base_platform(base,folder)
         restore={
             "session-recovery.json":lambda path: maintenance.restore_sessions(base,platform,backend,path),
             "maxdop-recovery.json":lambda path: maintenance.restore_maxdop(base,path),
@@ -1836,7 +1938,7 @@ class Desk:
             return None
         if session:
             base.update(session)
-        platform=base["platform"] or self.default
+        platform=self.base_platform(base,folder)
         try:
             if not platform or not Path(platform).is_file():
                 raise ValueError("Платформа 1С не найдена.")
@@ -1879,11 +1981,12 @@ class Desk:
                 return False
             db.execute("INSERT INTO designer_reservations VALUES (?)",(base["id"],))
             db.execute("""INSERT INTO configuration_attempts (base_id,attempted) VALUES (?,?)
-                          ON CONFLICT(base_id) DO UPDATE SET attempted=excluded.attempted""",(base["id"],checked_at))
+                          ON CONFLICT(base_id) DO UPDATE SET attempted=excluded.attempted,error=''""",(base["id"],checked_at))
         try:
             if base["kind"]=="file" and not (Path(base["connection"])/"1Cv8.1CD").is_file():
                 raise ValueError("Файл 1Cv8.1CD недоступен.")
-            metadata=engine.background_configuration(dict(base),base["platform"] or self.default)
+            base=dict(base)
+            metadata=engine.background_configuration(base,self.base_platform(base))
             self.remember_configuration(base["id"],metadata)
         except (OSError,ValueError,TimeoutExpired) as exc:
             with self.db() as db:
@@ -1894,7 +1997,7 @@ class Desk:
         return True
 
     def record(self,job,path,kind,*,name=None,integrity=None):
-        if integrity is None and kind in ("dt","zip","bak","pgdump"):
+        if integrity is None and kind in ("dt","dt_zip","zip","bak","pgdump"):
             integrity=self.file_integrity(path)
         artifact_id=uid()
         with self.db() as db:
@@ -1903,7 +2006,7 @@ class Desk:
             if integrity:
                 db.execute("INSERT INTO artifact_integrity VALUES (?,?,?,?)",
                            (artifact_id,self.target_generation(db,job["base_id"]),*integrity))
-                if (kind in ("dt","bak","pgdump") and "_before-change_" in path.name
+                if (kind in ("dt","dt_zip","bak","pgdump") and "_before-change_" in path.name
                         and db.execute("""SELECT 1 FROM jobs WHERE id=? AND action IN
                             ('update','update_latest','update_chain') AND status='running'
                             AND json_extract(args,'$.prebackup_id') IS NULL""",(job["id"],)).fetchone()):
@@ -1913,7 +2016,8 @@ class Desk:
             size=f" · {path.stat().st_size:,} байт".replace(","," ")
         except OSError:
             size=""
-        self.log(self.root/"jobs"/job["id"],f"Сохранён файл {path.name} · {kind.upper()}{size}")
+        label="DT в ZIP" if kind=="dt_zip" else kind.upper()
+        self.log(self.root/"jobs"/job["id"],f"Сохранён файл {path.name} · {label}{size}")
 
     def backup_directory(self,db=None):
         with (self.db() if db is None else nullcontext(db)) as connection:
@@ -1929,13 +2033,53 @@ class Desk:
             return path.rename(target)
         # Publish on the destination volume before releasing the working file.
         saved=Path(engine.deliver(path,str(directory),job["id"],relative=relative))
-        path.unlink()
+        try:
+            path.unlink()
+        except OSError as exc:
+            job_reports.log(path.parent,f"Не удалось удалить рабочий файл {path}. {exc}",level="ВНИМАНИЕ")
         return saved
 
     def record_backup(self,job,path,purpose):
+        if purpose in ("backup","before-change") and path.suffix==".dt":
+            with self.db() as db:
+                compress=db.execute("SELECT value FROM settings WHERE key='dt_zip'").fetchone()[0]=="1"
+            if compress:
+                return self.record_dt_zip(job,path,purpose)
         saved=self.publish_backup(job,path,purpose)
         self.record(job,saved,saved.suffix[1:])
         return saved
+
+    def record_dt_zip(self,job,path,purpose):
+        folder=self.root/"jobs"/job["id"]
+        directory=self.backup_directory()
+        if directory!=self.root/"backups" and not directory.is_dir():
+            raise ValueError("Основной каталог копий недоступен.")
+        target=directory/engine.backup_location(job["base_name"],job["base_id"],job["id"],purpose,"zip")
+        with job_reports.step(folder,"Сжатие DT и проверка архива",method="ZIP"):
+            raw=path.stat().st_size
+            if not raw:
+                raise ValueError("Выгрузка DT пуста.")
+            try:
+                engine.compress_dump(path,target=target)
+                integrity=self.file_integrity(target)
+                self.record(job,target,"dt_zip",integrity=integrity)
+            except Exception:
+                self.log(folder,f"Не удалось сохранить ZIP. Исходная выгрузка оставлена в {path}.")
+                raise
+            packed=integrity[1]
+            percent=round((raw-packed)*100/raw,2)
+            change="Размер не изменился"
+            if packed!=raw:
+                delta=f"{abs(raw-packed):,}".replace(","," ")
+                rate=f"{abs(percent):.2f}".replace(".",",")
+                change=("Экономия" if packed<raw else "Увеличение") + f" на {delta} байт ({rate} %)"
+            job_reports.event(folder,"facts",dt_bytes=raw,dt_zip_bytes=packed,dt_saved_percent=percent,dt_change=change)
+            self.log(folder,f"DT {raw:,} байт → ZIP {packed:,} байт · ".replace(","," ")+change)
+            try:
+                path.unlink()
+            except OSError as exc:
+                job_reports.log(folder,f"ZIP сохранён. Не удалось удалить рабочий DT {path}. {exc}",level="ВНИМАНИЕ")
+        return target
 
     def log(self,folder,text):
         job_reports.log(folder,text)
@@ -2289,7 +2433,7 @@ class Desk:
                 base=update_operation.base.copy()
                 policy=update_operation.policy
                 backup_method,sql_profile="dt",None
-            platform=(base["platform"] or self.default) if base["kind"] in ("file","server") else ""
+            platform=self.base_platform(base,folder) if base["kind"] in ("file","server") else ""
             if "remote_archive" not in args:
                 self.report_start(folder,base,platform,args)
             settings=dict(db.execute("SELECT key,value FROM settings"))
@@ -2326,6 +2470,7 @@ class Desk:
                     db.execute("DELETE FROM pending_config WHERE base_id=?",(base["id"],))
                 pending=None
                 self.log(folder,"Платформа подтвердила, что подготовленные изменения уже применены к БД.")
+            platform=base["platform"] or platform
         if pending and action in ("update_rib","maintain_patches","refresh_extensions","apply_patch"):
             raise ValueError("Сначала примените подготовленную конфигурацию БД или восстановите резервную копию.")
         if action=="legacy_zip":
@@ -2354,6 +2499,7 @@ class Desk:
             return self.download_releases(action,base,platform,folder,policy)
         if action=="update_latest" and args.get("preview_id"):
             meta=engine.applied_configuration(base,platform,folder,"current-configuration")
+            platform=base["platform"] or platform
             return self.apply_prepared(job,base,folder,platform,meta,policy,override,maximum,args["preview_id"])
         if action in ("find","auto_update","update_chain","plan_update","update_latest"):
             roots=maintenance.roots(settings["release_source"],policy,scoped)
@@ -2368,6 +2514,7 @@ class Desk:
                 test_root=Path(policy["test_source_dir"]).resolve()
                 rows=[row for row in rows if not Path(row["path"]).is_relative_to(test_root)]
             meta=engine.applied_configuration(base,platform,folder,"current-configuration")
+            platform=base["platform"] or platform
             self.remember_configuration(base["id"],meta,folder)
             if pending:
                 self.log(folder,"Маршрут рассчитан от последней применённой конфигурации БД.")
@@ -2418,6 +2565,7 @@ class Desk:
             return "success",message
         if action=="inspect":
             meta=engine.try_com(base,platform,folder,"inspect-applied","metadata",include_pending=True)
+            platform=base["platform"] or platform
             if meta is None:
                 main=engine.configuration_from_files(base,platform,folder,"inspect")
                 meta=json.loads(pending["applied"]) if pending else engine.applied_configuration(base,platform,folder,"inspect-applied")
@@ -2476,7 +2624,6 @@ class Desk:
                               target_version=package["version"],max_version=maximum)
             if maximum and not engine.within_limit(package["version"],maximum):
                 raise ValueError("Версия пакета неизвестна или выше установленного предела.")
-            can_bsp=maintenance.check_platform(package,policy,platform,lambda message:self.log(folder,message))
         if action=="restore" and args.get("new_target") and Path(base["connection"]).exists():
             raise ValueError("Папка для новой базы уже существует. Выберите другой путь.")
         if action=="restore" and base["kind"]=="file" and not Path(base["connection"]).exists():
@@ -2493,6 +2640,7 @@ class Desk:
         applied=None
         if args.get("approved_context"):
             applied=engine.applied_configuration(base,platform,folder,"before-version")
+            platform=base["platform"] or platform
             if args["approved_context"]!=self.plan_context(base,platform,applied,policy,maximum):
                 raise ValueError("Версия базы или настройки изменились. Подготовьте новый план обновления.")
         if action=="update" and Path(args["path"]).suffix.lower()==".cfu":
@@ -2513,6 +2661,9 @@ class Desk:
                     self.log(folder,f"Не удалось прочитать исходную версию для реестра. {exc}")
                 else:
                     self.remember_update_transition(job["id"],applied["Version"],package["version"])
+        if action in ("update","load_cf"):
+            platform=base["platform"] or platform
+            can_bsp=maintenance.check_platform(package,policy,platform,lambda message:self.log(folder,message))
         if action in ("update","load_cf","update_repository","update_rib","commit_config"):
             return self.apply_release(job,base,platform,folder,policy,action,args,settings["delivery"],can_bsp,
                                       update_operation=update_operation)
@@ -2520,7 +2671,7 @@ class Desk:
         dump=engine.make_dump(base,platform,folder,tag, "cf" if action=="export_cf" else "dt")
         dump=self.record_backup(job,dump,"config" if action=="export_cf" else tag)
         deliverable=dump
-        if action=="backup_zip":
+        if action=="backup_zip" and dump.suffix==".dt":
             with job_reports.step(folder,"Сжатие выгрузки и проверка архива",method="ZIP"):
                 deliverable=engine.compress_dump(dump)
             self.record(job,deliverable,"zip")
@@ -2573,6 +2724,7 @@ class Desk:
             if not policy["search_online"]:
                 raise ValueError("Поиск на сайте 1С отключён.")
             data=engine.applied_configuration(base,platform,folder,"download-version")
+            platform=base.get("platform") or platform
             self.remember_configuration(base["id"],data,folder)
             profile=dict(**releases.configuration_profile(data,platform,policy),login=policy["its_login"],password=policy["its_password"])
             with job_reports.step(folder,"Поиск и загрузка поставок",method="Каталог 1С:ИТС"):
@@ -2589,6 +2741,7 @@ class Desk:
         if not (policy["patch_revoke"] or policy["patch_apply"] or policy["patch_online"]):
             raise ValueError("Включите обслуживание EF и укажите источник в настройках обновления.")
         data=engine.applied_configuration(base,platform,folder,"patch-version")
+        platform=base.get("platform") or platform
         self.remember_configuration(base["id"],data,folder)
         if policy["patch_revoke"] or policy["patch_apply"]:
             if not policy["patch_dir"]:
@@ -2851,7 +3004,10 @@ class Desk:
         if policy["repo_password"]:
             params.extend(["/ConfigurationRepositoryP",policy["repo_password"]])
         history=folder/"repository-history.txt"
-        engine.designer(base,platform,[*params,"/ConfigurationRepositoryReport",history,"-ReportFormat","txt"],folder,"repository-report")
+        try:
+            engine.designer(base,platform,[*params,"/ConfigurationRepositoryReport",history,"-ReportFormat","txt"],folder,"repository-report")
+        finally:
+            work_cleanup.unlink_temporary(history)
         for index,rev in enumerate(numbers,1):
             if policy["max_steps"] and index>policy["max_steps"]:
                 break
@@ -2896,13 +3052,8 @@ class Desk:
                 raise ValueError("Ранее созданная копия применяется только для динамического режима.")
             with self.db() as db:
                 source=Path(require(db,"artifacts",args["prebackup_id"])["path"])
-            if engine.sha(source)!=args["prebackup_fingerprint"]:
-                raise ValueError("Выбранная копия DT изменилась.")
-            dump=backup_folder/"before-change.dt"
-            with source.open("rb") as src,dump.open("wb") as dst:
-                job_control.copy_stream(src,dst)
-            if engine.sha(dump)!=args["prebackup_fingerprint"]:
-                raise ValueError("Не совпала контрольная сумма копии перед обновлением.")
+            with self.restore_input(dict(path=str(source),fingerprint=args["prebackup_fingerprint"]),backup_folder) as staged:
+                dump=staged.rename(backup_folder/"before-change.dt")
             log("Использована ранее выбранная DT. Откат вернёт данные на момент создания этой копии.")
             dump=self.record_backup(operation.job,dump,"before-change")
         else:
@@ -2986,8 +3137,12 @@ class Desk:
 
     def rollback_update(self,operation,base,platform,folder,error,*,label="обновления"):
         try:
-            self.verify_delivery_source(operation.job["id"],operation.dump)
-            engine.designer(base,platform,["/RestoreIB",operation.dump],folder,"auto-rollback")
+            digest=self.verify_delivery_source(operation.job["id"],operation.dump)
+            source=operation.dump
+            prepared=(self.restore_input(dict(path=str(source),fingerprint=digest),folder)
+                      if source.suffix==".zip" else nullcontext(source))
+            with prepared as dt:
+                engine.designer(base,platform,["/RestoreIB",dt],folder,"auto-rollback")
             with self.db() as db:
                 if operation.previous_pending is None:
                     db.execute("DELETE FROM pending_config WHERE base_id=?",(base["id"],))
@@ -3002,11 +3157,14 @@ class Desk:
 
     def compare_configuration(self,job,base,platform,folder):
         report=folder/"configuration-differences.txt"
-        engine.designer(base,platform,["/CompareCfg","-FirstConfigurationType","MainConfiguration",
-            "-SecondConfigurationType","DBConfiguration","-ReportFormat","txt",
-            "-ReportFile",report],folder,"review-config")
-        if not report.is_file() or not report.stat().st_size:
-            raise ValueError("Платформа не вернула отчёт сравнения конфигураций.")
+        with tempfile.TemporaryDirectory(prefix="metadata-",dir=folder,ignore_cleanup_errors=True) as temp:
+            staged=Path(temp)/report.name
+            engine.designer(base,platform,["/CompareCfg","-FirstConfigurationType","MainConfiguration",
+                "-SecondConfigurationType","DBConfiguration","-ReportFormat","txt",
+                "-ReportFile",staged],folder,"review-config")
+            if not staged.is_file() or not staged.stat().st_size:
+                raise ValueError("Платформа не вернула отчёт сравнения конфигураций.")
+            staged.rename(report)
         self.record(job,report,"txt")
 
     def apply_release(self,job,base,platform,folder,policy,action,args,delivery,can_bsp,*,update_operation=None):
@@ -3035,6 +3193,7 @@ class Desk:
                 return "warning","Платформа не обнаружила изменений для применения к базе данных."
             reset_main=(action in CONFIG_RESET_ACTIONS
                         and engine.pending_changes(active,platform,folder,"check-config-state"))
+            platform=active.get("platform") or platform
             if not operation.started:
                 forced_sessions=active["kind"]=="server" and (force or policy["session_mode"]=="terminate")
                 self.backup_before_update(operation,active,platform,folder,args,delivery,reset_main,forced_sessions)
@@ -3185,7 +3344,7 @@ class Desk:
     def owned_snapshot(path,job_id,backup_root):
         relative=engine.backup_relative_path(path,job_id)
         return (work_cleanup.IDENTIFIER.fullmatch(job_id) and relative is not None
-                and re.search(r"_before-change_[a-f0-9]{12}\.(dt|pgdump|bak)$",path.name)
+                and re.search(r"_before-change_[a-f0-9]{12}\.(dt|zip|pgdump|bak)$",path.name)
                 and path==backup_root/relative and path.resolve()==path)
 
     def prune_backups(self,trigger):
@@ -3247,11 +3406,11 @@ class Desk:
                     FROM artifacts a LEFT JOIN artifact_integrity i ON i.artifact_id=a.id WHERE a.job_id=?""",(job["id"],)))
                 if not files or any(f["generation"]!=generation for f in files) or not all(self.owned_backup_path(Path(f["path"]),job["id"],backup_root) for f in files):
                     continue
-                if not any(f["kind"] in ("dt","bak","pgdump") and Path(f["path"]).is_file()
+                if not any(f["kind"] in ("dt","dt_zip","bak","pgdump") and Path(f["path"]).is_file()
                            and Path(f["path"]).stat().st_size>0 for f in files):
                     continue
                 retained+=1
-                complete=next((f for f in files if f["kind"] in ("dt","bak","pgdump") and f["sha256"]
+                complete=next((f for f in files if f["kind"] in ("dt","dt_zip","bak","pgdump") and f["sha256"]
                         and f["size"] and Path(f["path"]).is_file() and Path(f["path"]).stat().st_size==f["size"]
                         ),None)
                 if retained<=count and complete:
@@ -3443,11 +3602,28 @@ class Desk:
             f"{profile['name']} · отправлено и проверено: {sent}, ранее обработано: {skipped}, ошибок: {failed}.")
 
     @staticmethod
+    @contextmanager
     def restore_input(args,folder):
         source=Path(args["path"])
         if "remote_archive" in args:
-            return nullcontext(source)
-        return engine.staged_input(source,args["fingerprint"],folder)
+            yield source
+            return
+        if source.suffix.lower()!=".zip":
+            with engine.staged_input(source,args["fingerprint"],folder) as staged:
+                yield staged
+            return
+        # Verify and unpack the same open file. Only the DT needs working space.
+        with tempfile.TemporaryDirectory(prefix="input-",dir=folder) as temp:
+            with job_reports.step(folder,"Распаковка и проверка DT",method="ZIP"), source.open("rb") as stream:
+                if job_control.digest(stream,"sha256").hexdigest()!=args["fingerprint"]:
+                    raise ValueError("Содержимое выбранного ZIP изменилось. Создайте новое задание.")
+                stream.seek(0)
+                try:
+                    staged=archive_storage.unpack_backup(stream,Path(temp),new_target=False)
+                except engine.zipfile.BadZipFile as exc:
+                    raise ValueError(f"ZIP повреждён. {exc}") from exc
+                archive_storage.check_backup_header(staged)
+            yield staged
 
     def fetch_remote_archive(self,job,folder,item,target):
         with self.db() as db:
@@ -3594,7 +3770,7 @@ class Desk:
             yield session
             return
         folder.mkdir(parents=True,exist_ok=True)
-        platform=base["platform"] or self.default
+        platform=self.base_platform(base,folder)
         if base["kind"]=="server" and not platform:
             raise ValueError("Для блокировки начала сеансов нужна установленная платформа 1С.")
         log=lambda message:self.log(folder,message)
@@ -3965,8 +4141,11 @@ class Desk:
             folder.mkdir(parents=True,exist_ok=True)
             report=self.detail(job_id)
             temp=folder/"report.partial"
-            temp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
-            temp.replace(folder/"report.json")
+            try:
+                temp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+                temp.replace(folder/"report.json")
+            finally:
+                work_cleanup.unlink_temporary(temp)
 
 
 class LocalServer(ThreadingHTTPServer):

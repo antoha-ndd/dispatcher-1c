@@ -59,6 +59,10 @@ GROUPS = [
           "turn_off_cluster_working_process"),
     group("common", "agent", "Службы агента 1С", "manage_1c_agent_service", "manage_1c_agent_service"),
     group("windows", "diagnostics", "Профиль и диагностика", "os_capabilities os_status os_events"),
+    group("windows", "v8unpack", "v8unpack · Файлы 1С без платформы", "v8unpack_info v8unpack_list",
+          "v8unpack_unpack v8unpack_pack v8unpack_parse v8unpack_build v8unpack_inflate v8unpack_deflate "
+          "v8unpack_extract v8unpack_compile v8unpack_index v8unpack_batch v8unpack_listfile v8unpack_products "
+          "v8unpack_status v8unpack_stop"),
     group("windows", "files", "Файлы и передача", "os_file_list os_file_find os_file_stat os_file_read "
           "os_download_begin os_download_chunk os_transfer_status", "os_file_mkdir os_file_copy os_file_move "
           "os_file_delete os_upload_begin os_upload_chunk os_upload_commit os_transfer_cancel"),

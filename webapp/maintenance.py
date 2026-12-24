@@ -10,7 +10,6 @@ import re
 import secrets
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from uuid import UUID
@@ -256,8 +255,11 @@ def publication(base,folder,policy):
         return
     marker=folder/"publication-recovery.json"
     staged=marker.with_suffix(".tmp")
-    staged.write_text(json.dumps({"script":str(resume),"sha256":engine.sha(Path(resume))}),encoding="utf-8")
-    staged.replace(marker)
+    try:
+        staged.write_text(json.dumps({"script":str(resume),"sha256":engine.sha(Path(resume))}),encoding="utf-8")
+        staged.replace(marker)
+    finally:
+        work_cleanup.unlink_temporary(staged)
     try:
         script(pause,folder,"suspend-publication",base)
         yield
@@ -431,7 +433,7 @@ def check_cluster_connection(platform, access):
 
 def registered_database(base, platform, access):
     try:
-        name = com_bridge.call(platform,"cluster_database",**_cluster_parameters(base,access))
+        name = com_bridge.call_for_base(base, platform,"cluster_database",**_cluster_parameters(base,access))
     except com_bridge.Unavailable:
         name = ""
     if not name and access["ras"]:
@@ -470,7 +472,7 @@ def restore_sessions(base, platform, access, recovery):
     previous = saved["previous"]
     encrypted = previous.pop("PermissionCodeProtected", "")
     previous["PermissionCode"] = engine.protect(base64.b64decode(encrypted), decrypt=True).decode() if encrypted else ""
-    com_bridge.call(platform, "cluster_restore", **params, previous=previous,
+    com_bridge.call_for_base(base, platform, "cluster_restore", **params, previous=previous,
                     message=saved["message"], identity=saved["identity"])
     recovery.unlink()
 
@@ -498,9 +500,8 @@ def file_session_lock(base, folder, log, message):
     text=message.replace('"','""')
     payload=f'{{1,{start},00010101000000,"{text}","{token}",""}}'.encode("utf-8-sig")
     saved=dict(transport="file",path=str(path),sha256=hashlib.sha256(payload).hexdigest())
-    with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".dispatcher-session-",delete=False) as stream:
-        staged=Path(stream.name)
-    try:
+    with work_cleanup.staging(path.parent) as directory:
+        staged=directory/"session.partial"
         staged.write_bytes(payload)
         recovery.write_text(json.dumps(saved,ensure_ascii=False),encoding="utf-8")
         try:
@@ -520,13 +521,11 @@ def file_session_lock(base, folder, log, message):
         except (OSError,ValueError,job_control.Interrupted):
             recovery.unlink()
             raise
-        try:
-            log("Начало сеансов файловой базы заблокировано.")
-            yield dict(base,permission_code=token)
-        finally:
-            cleanup_sessions(base,"",None,recovery,log)
+    try:
+        log("Начало сеансов файловой базы заблокировано.")
+        yield dict(base,permission_code=token)
     finally:
-        staged.unlink(missing_ok=True)
+        cleanup_sessions(base,"",None,recovery,log)
 
 
 def _wait_sessions(active, deadline, *, skip=False, current=None):
@@ -647,10 +646,10 @@ def _com_session_lock(base, platform, policy, folder, log, params, probe, *, blo
     job_control.check()
     recovery.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
     def active():
-        return com_bridge.call(platform, "cluster_sessions", **params)
+        return com_bridge.call_for_base(base, platform, "cluster_sessions", **params)
 
     def terminate(session,message):
-        com_bridge.call(platform,"cluster_terminate",**params,**session,message=message)
+        com_bridge.call_for_base(base, platform,"cluster_terminate",**params,**session,message=message)
 
     def drain(current_policy,logger):
         _prepare_cluster_sessions(active,terminate,current_policy,logger)
@@ -660,7 +659,7 @@ def _com_session_lock(base, platform, policy, folder, log, params, probe, *, blo
             # Wait for the lock write to settle before attempting to restore it.
             with job_control.cleanup(), job_reports.step(folder,"Установка блокировки сеансов",method="COM",
                                                          code="cluster_lock"):
-                com_bridge.call(platform,"cluster_lock",**params,message=message,permission_code=token,
+                com_bridge.call_for_base(base, platform,"cluster_lock",**params,message=message,permission_code=token,
                                 previous=previous,identity=probe["identity"])
         except com_bridge.Unavailable as exc:
             recovery.unlink()
@@ -727,10 +726,10 @@ def session_guard(base,platform,policy,folder,log,*,block_only=False):
     try:
         params = _cluster_parameters(base, access)
         with job_reports.step(folder,"Проверка состояния сеансов",method="COM",code="session_probe"):
-            initial = com_bridge.call(platform, "cluster_sessions" if mode_read_only else "cluster_probe", **params)
+            initial = com_bridge.call_for_base(base, platform, "cluster_sessions" if mode_read_only else "cluster_probe", **params)
         if mode_read_only:
             deadline=time.monotonic()+policy["session_wait"]*60
-            current = _wait_sessions(lambda: com_bridge.call(platform, "cluster_sessions", **params),
+            current = _wait_sessions(lambda: com_bridge.call_for_base(base, platform, "cluster_sessions", **params),
                                      deadline, skip=mode == "skip", current=initial)
     except com_bridge.Unavailable as exc:
         log(f"Администрирование кластера через COM недоступно. {exc}")

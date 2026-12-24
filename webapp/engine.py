@@ -202,7 +202,8 @@ def discover(root):
         return []
     result = []
     for folder, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if not Path(folder, d).is_junction() and not Path(folder,d).is_symlink()]
+        dirs[:] = [d for d in dirs if not re.fullmatch(r"\.dispatcher-[0-9a-f]{32}", d)
+                   and not Path(folder, d).is_junction() and not Path(folder,d).is_symlink()]
         for name in names:
             if name.lower().endswith((".cfu", ".cf", ".cfe")):
                 try:
@@ -363,19 +364,17 @@ def restore_new(base,platform,source,folder):
         raise ValueError("Создайте родительский каталог для новой базы.")
     if target.exists():
         raise ValueError("Папка новой базы уже существует.")
-    staging=Path(tempfile.mkdtemp(prefix=".dispatcher-restore-",dir=target.parent))
-    try:
+    with work_cleanup.staging(target.parent) as staging:
         create_empty(platform,staging,folder/"create-base.log")
         designer(dict(base,connection=str(staging),user="",secret=b""),platform,
                  ["/RestoreIB",source],folder,"restore-new")
         # Windows rename fails when another process has created the destination.
         staging.rename(target)
-    finally:
-        if staging.is_dir():
-            shutil.rmtree(staging)
 
 
 def platform_login(base,platform,mode):
+    if base.get("_switch_platform"):
+        platform = base["platform"] or platform
     cmd = [platform, mode, "/F" if base["kind"] == "file" else "/S", base["connection"]]
     password = ""
     if base["user"]:
@@ -550,7 +549,7 @@ def infobase_com_timeout(base, timeout):
 def bsp_application_status(base, platform, folder):
     try:
         credentials = com_credentials(base)
-        result = com_bridge.call(platform, "bsp_status", timeout=infobase_com_timeout(base, 30),
+        result = com_bridge.call_for_base(base, platform, "bsp_status", timeout=infobase_com_timeout(base, 30),
                                  **credentials) if credentials else None
     except (OSError, ValueError):
         result = None
@@ -584,7 +583,7 @@ def try_com(base, platform, folder, step, operation, *, timeout=60, **options):
         result = None
         interrupted = False
         try:
-            result = com_bridge.call(platform, operation, timeout=infobase_com_timeout(base, timeout),
+            result = com_bridge.call_for_base(base, platform, operation, timeout=infobase_com_timeout(base, timeout),
                                      **credentials, **options)
             if bsp_update and not (isinstance(result, dict) and result.get("version")
                     and result.get("update_result") in ("Успешно", "НеТребуется")
@@ -743,7 +742,7 @@ def background_configuration(base, platform):
     credentials = com_credentials(base)
     if credentials is None:
         raise ValueError("Нет подключения для фонового чтения версии через COM.")
-    metadata = com_bridge.call(platform, "metadata", timeout=infobase_com_timeout(base, 15), **credentials)
+    metadata = com_bridge.call_for_base(base, platform, "metadata", timeout=infobase_com_timeout(base, 15), **credentials)
     if not isinstance(metadata, dict) or not all(isinstance(metadata.get(k), str) for k in ("Name", "Version")):
         raise ValueError("COM не вернул сведения о конфигурации.")
     return metadata
@@ -753,6 +752,7 @@ def applied_configuration(base,platform,folder,step,*,timeout=None):
     meta = try_com(base, platform, folder, step, "metadata", timeout=60 if timeout is None else timeout)
     if meta is not None:
         return meta
+    platform = base.get("platform") or platform
     if not configuration_difference(base,platform,folder,step+"-compare",timeout=timeout):
         return configuration_from_files(base,platform,folder,step,timeout=timeout)
     with tempfile.TemporaryDirectory(prefix="applied-config-",dir=folder) as temp:
@@ -767,18 +767,26 @@ def applied_configuration(base,platform,folder,step,*,timeout=None):
         return configuration_from_files(fixture,platform,folder,step,timeout=timeout)
 
 
-def compress_dump(path):
-    target = path.with_suffix(".zip")
-    partial=target.with_suffix(".zip.partial")
-    try:
-        with zipfile.ZipFile(partial, "x", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-            job_control.zip_write(archive,path,path.name)
-        with zipfile.ZipFile(partial) as archive:
-            if job_control.zip_test(archive) is not None:
-                raise ValueError("Контрольная проверка ZIP не прошла.")
-        partial.replace(target)
-    finally:
-        partial.unlink(missing_ok=True)
+def compress_dump(path, *, target=None):
+    target = target or path.with_suffix(".zip")
+    member = target.with_suffix(".dt").name
+    with backup_writer():
+        target.parent.mkdir(parents=True,exist_ok=True)
+        if target.exists():
+            raise ValueError("Файл ZIP этой копии уже существует.")
+        size = path.stat().st_size
+        # A DT can already be compressed. Allow for DEFLATE expansion and ZIP headers.
+        backup_capacity(target.parent, size + size // 1000 + 65536)
+        with work_cleanup.staging(target.parent) as temp:
+            partial = temp/"writing.zip"
+            with zipfile.ZipFile(partial, "x", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+                job_control.zip_write(archive,path,member)
+            with zipfile.ZipFile(partial) as archive:
+                if (archive.namelist()!=[member] or archive.getinfo(member).file_size!=size
+                        or job_control.zip_test(archive) is not None):
+                    raise ValueError("Контрольная проверка ZIP не прошла.")
+            job_control.check()
+            partial.rename(target)
     return target
 
 
@@ -859,16 +867,13 @@ def deliver_local(path, target, relative):
             return str(final)
         raise ValueError("Файл назначения уже существует с другой контрольной суммой.")
     backup_capacity(final.parent, path.stat().st_size)
-    with tempfile.NamedTemporaryFile(dir=final.parent, delete=False) as tmp:
-        partial = Path(tmp.name)
-    try:
-        with path.open("rb") as source,partial.open("wb") as target_stream:
+    with work_cleanup.staging(final.parent) as temp:
+        partial = temp/"writing.partial"
+        with path.open("rb") as source,partial.open("xb") as target_stream:
             job_control.copy_stream(source,target_stream)
         if sha(path) != sha(partial):
             raise ValueError("Контрольные суммы исходной и доставленной копий различаются.")
         partial.rename(final)
-    finally:
-        partial.unlink(missing_ok=True)
     return str(final)
 
 
@@ -890,10 +895,10 @@ def download(url, folder):
     name = Path(urllib.parse.unquote(u.path)).name
     if not re.fullmatch(r"[\w .()-]+\.(?:cfu|cf)", name, re.I):
         raise ValueError("Ссылка должна вести непосредственно на файл CFU или CF.")
-    folder.mkdir(parents=True, exist_ok=False)
-    path = folder / name
+    folder.parent.mkdir(parents=True, exist_ok=True)
     opener = urllib.request.build_opener(HTTPSRedirect)
-    try:
+    with work_cleanup.staging(folder.parent) as stage:
+        path = stage / name
         with opener.open(url, timeout=60) as response, path.open("xb") as out:
             if "html" in response.headers.get("Content-Type","").lower():
                 raise ValueError("Сервер вернул HTML вместо пакета.")
@@ -901,11 +906,6 @@ def download(url, folder):
             expected = response.headers.get("Content-Length")
             if not out.tell() or (expected and out.tell() != int(expected)):
                 raise ValueError("Файл загружен не полностью.")
-        return package_info(path)
-    except Exception:
-        path.unlink(missing_ok=True)
-        try:
-            folder.rmdir()
-        except OSError:
-            pass
-        raise
+        package = package_info(path)
+        stage.rename(folder)
+        return dict(package, path=str((folder / name).resolve()))

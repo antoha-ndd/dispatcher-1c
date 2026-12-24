@@ -174,7 +174,7 @@ class MCPAccessTests(unittest.TestCase):
         observer = self.dispatcher_token(["get_dispatcher_settings", "list_archive_storages"])
         password = "test-password-for-mcp"
         self.call_dispatcher(admin, "set_dispatcher_settings", delivery=str(self.root / "archives"), confirm=True)
-        self.call_dispatcher(admin, "set_dispatcher_settings", job_workers=3, mssql_compression=True, confirm=True)
+        self.call_dispatcher(admin, "set_dispatcher_settings", job_workers=3, mssql_compression=True, dt_zip=False, confirm=True)
         self.call_dispatcher(admin, "set_dispatcher_backup_policy", backup_method="sql", confirm=True)
         self.call_dispatcher(admin, "set_dispatcher_update_policy", scope="global", confirm=True,
                              values=dict(its_login="its-user", its_password=password))
@@ -183,6 +183,7 @@ class MCPAccessTests(unittest.TestCase):
         result = self.call_dispatcher(observer, "get_dispatcher_settings")
         self.assertEqual(result["settings"]["job_workers"], 3)
         self.assertIs(result["settings"]["mssql_compression"], True)
+        self.assertIs(result["settings"]["dt_zip"], False)
         self.assertEqual(result["settings"]["delivery"], str(self.root / "archives"))
         self.assertEqual(result["backup_defaults"]["backup_method"], "sql")
         self.assertEqual(result["update_policy"]["its_login"], "its-user")

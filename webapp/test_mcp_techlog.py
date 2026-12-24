@@ -62,6 +62,12 @@ class TechLogTests(unittest.TestCase):
         options = dict(base_id=self.base_id, profile="slow_sql", minutes=5, confirm=True, min_duration_ms=3000)
         return self.call("start", **(options | args))
 
+    def test_failed_rollback_record_does_not_leave_an_empty_capture(self):
+        with patch.object(self.manager, "save", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.manager.start(self.base_id, "slow_sql", 5, True)
+        self.assertEqual(list(self.logs.iterdir()), [])
+        self.assertEqual(self.config.read_bytes(), ORIGINAL)
+
     def test_scoped_capture_reads_multiline_and_restores_exact_config(self):
         session_id = self.start()["id"]
         xml = self.config.read_bytes()

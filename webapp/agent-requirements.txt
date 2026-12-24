@@ -1,2 +1,5 @@
 paramiko==4.0.0
 websockets==16.0
+v8unpack==1.2.13
+tqdm==4.70.0
+colorama==0.4.6

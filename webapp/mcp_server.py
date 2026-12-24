@@ -185,7 +185,7 @@ def _catalog(*, include_super_only):
 
 
 def explicit_tool(name):
-    return (name in mcp_users.SPECS or name in mcp_designer.GROUPS
+    return (name in mcp_os.v8.SPECS or name in mcp_users.SPECS or name in mcp_designer.GROUPS
             or name in mcp_data.SPECS or name in mcp_dispatcher.TOOLS or name in mcp_scripts.SPECS or name in mcp_jobs.SPECS
             or name in mcp_techlog.SPECS or name in mcp_cluster.SPECS or name == mcp_os.PROGRAM_START)
 
@@ -383,7 +383,7 @@ def call_tool(desk, access, name, arguments):
             raise ValueError("Укажите либо префикс, либо имя в формате ВидОбъекта.Имя.")
         operation, options = "mcp_describe", dict(source=source, prefix=prefix)
     with desk.db() as db:
-        row = db.execute("""SELECT b.kind,b.connection,b.platform,b.user,b.secret FROM bases b
+        row = db.execute("""SELECT b.id,b.kind,b.connection,b.platform,b.user,b.secret FROM bases b
             JOIN mcp_tokens t ON t.digest=? AND t.revoked IS NULL
             WHERE b.id=? AND b.kind IN ('file','server') AND (t.super_access=1 OR EXISTS (
                 SELECT 1 FROM json_each(t.grants) g, json_each(g.value) r
@@ -401,7 +401,7 @@ def call_tool(desk, access, name, arguments):
             if credentials is None:
                 raise ValueError("Файл информационной базы 1С не найден.")
             try:
-                return com_bridge.call(base["platform"] or desk.default, operation,
+                return com_bridge.call_for_base(base, desk.base_platform(base), operation,
                                        timeout=engine.infobase_com_timeout(base, 45), **credentials, **options)
             except com_bridge.OutcomeUnknown as exc:
                 if name not in mcp_data.SPECS:
@@ -662,7 +662,7 @@ def dispatch(desk, headers, request, access):
                         entry["annotations"].update(
                             readOnlyHint=name in mcp_os.READ_ONLY,
                             destructiveHint=name in mcp_scripts.DESTRUCTIVE
-                            or name in ("os_file_delete","os_upload_commit","os_service","os_process_stop",mcp_os.PROGRAM_START),
+                            or name in ("os_file_delete","os_upload_commit","os_service","os_process_stop","v8unpack_stop",mcp_os.PROGRAM_START),
                             openWorldHint=name in ("os_script_run",mcp_os.PROGRAM_START))
                         available.append(mcp_groups.service_schema(entry, access, policy))
         result = dict(tools=available)

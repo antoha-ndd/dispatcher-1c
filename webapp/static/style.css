@@ -1302,13 +1302,18 @@ dialog:has([data-form="mcp-issue"]) { width:min(900px, calc(100vw - 20px)); max-
 .mcp-matrix tbody th { background:var(--paper); color:var(--ink); font-size:.9rem; font-weight:400; }
 .mcp-matrix tbody tr:last-child > * { border-bottom:none; }
 .mcp-matrix td { padding:0; text-align:center; color:var(--muted); }
+.mcp-matrix tr:has(details[open]) td { vertical-align:top; }
+.mcp-matrix tr:has(details[open]) label { position:sticky; top:40px; }
 .form .mcp-matrix label { display:grid; place-items:center; min-height:39px; cursor:pointer; }
 .mcp-matrix label:has(:checked), .mcp-matrix label:hover { background:var(--accent-soft); }
 .form .mcp-matrix input { width:17px; height:17px; min-height:0; padding:0; margin:0; accent-color:var(--accent); }
 .mcp-matrix summary, .mcp-review summary, #effective-rights summary { cursor:pointer; padding-block:3px; }
-.mcp-matrix summary { color:var(--ink); }
+.mcp-matrix summary { color:var(--ink); font-size:inherit; }
 .mcp-matrix summary::marker { color:var(--muted); }
 .mcp-matrix details div, .mcp-permissions { margin-top:7px; font-size:.86rem; }
+.mcp-tools { list-style:none; margin:6px 0 12px; padding:0; overflow-wrap:anywhere; line-height:1.4; }
+.mcp-tools li + li { margin-top:9px; }
+.mcp-tools code { font-size:.82rem; }
 .mcp-matrix code, .mcp-review code, #effective-rights code { display:block; white-space:normal; overflow-wrap:anywhere; color:var(--muted); }
 .mcp-review { font-size:.9rem; }
 .mcp-review summary { font-weight:600; }
@@ -1326,7 +1331,10 @@ dialog:has([data-form="mcp-issue"]) { width:min(900px, calc(100vw - 20px)); max-
   .mcp-matrix th { padding:6px; }
   .mcp-matrix th:not(:first-child) { width:58px; font-size:.75rem; padding-inline:0; }
   .mcp-matrix tbody th { font-size:.83rem; }
-  .mcp-matrix { max-height:38dvh; }
+  .mcp-matrix { max-height:38dvh; container-type:inline-size; }
+  .mcp-matrix details > div { position:relative; width:calc(100cqi - 12px); }
+  .mcp-matrix tr:has(details[open]) label { position:static; }
+  .mcp-matrix tr:has(details[open]):hover td { background:var(--paper); }
   .form .mcp-matrix label { min-height:44px; }
 }
 .filter {

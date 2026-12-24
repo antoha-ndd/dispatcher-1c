@@ -9,12 +9,14 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import unquote
 from urllib.request import urlopen
 
 from app import Desk, Handler, now, uid
 import engine
+import archive_storage
 import releases
 
 
@@ -189,7 +191,7 @@ class Storage(unittest.TestCase):
     def test_backup_zip_keeps_named_files_through_download_delivery_and_retention(self):
         destination=self.root/"delivery"
         destination.mkdir()
-        self.desk.post("/api/settings",dict(delivery=str(destination),retain_count=1))
+        self.desk.post("/api/settings",dict(delivery=str(destination),retain_count=1,dt_zip=False))
         data=b"1CIBDmp"+bytes(20)
 
         def dump(base,platform,folder,tag,kind):
@@ -234,6 +236,116 @@ class Storage(unittest.TestCase):
         self.assertFalse(dt.exists())
         self.assertFalse(archive.exists())
         self.assertEqual(self.desk.detail(first["job"]["id"])["artifacts"],[])
+
+    def test_dt_zip_upgrade_preserves_existing_format_and_preference(self):
+        self.assertIs(self.desk.state()["dt_zip"],True)
+        with self.desk.db() as db:
+            db.execute("DELETE FROM settings WHERE key='dt_zip'")
+        upgraded=Desk(self.desk.root)
+        self.assertIs(upgraded.state()["dt_zip"],False)
+        with self.assertRaises(ValueError):
+            upgraded.post("/api/settings",dict(dt_zip="false"))
+        upgraded.post("/api/settings",dict(dt_zip=True))
+        self.assertIs(Desk(self.desk.root).state()["dt_zip"],True)
+
+    def test_dt_zip_only_delivery_restore_and_retention(self):
+        target=self.root/"storage"
+        delivery=self.root/"delivery"
+        target.mkdir()
+        delivery.mkdir()
+        self.desk.post("/api/settings",dict(backup_root=str(target),delivery=str(delivery),retain_count=1))
+        payload=b"1CIBDmp"+bytes(50000)
+
+        def dump(base,platform,folder,tag,kind):
+            result=folder/(tag+"."+kind)
+            result.write_bytes(payload)
+            return result
+
+        def backup(action):
+            job=self.desk.post("/api/jobs",dict(base_id=self.base,action=action))["id"]
+            with patch("engine.make_dump",side_effect=dump), patch.object(self.desk,"read_job_configuration"):
+                self.assertTrue(self.desk.tick())
+            result=self.desk.detail(job)
+            self.assertEqual(result["job"]["status"],"success",result["log"])
+            self.assertEqual([a["kind"] for a in result["artifacts"]],["dt_zip"])
+            self.assertEqual(result["facts"]["dt_bytes"],len(payload))
+            self.assertGreater(result["facts"]["dt_saved_percent"],0)
+            self.assertFalse((self.desk.root/"jobs"/job/"backup.dt").exists())
+            with self.desk.db() as db:
+                row,=archive_storage.archives(db,[self.base],job)
+            path=Path(row["path"])
+            with zipfile.ZipFile(path) as archive:
+                member,=archive.infolist()
+                self.assertEqual(member.compress_type,zipfile.ZIP_DEFLATED)
+                self.assertEqual(member.filename,path.with_suffix(".dt").name)
+                self.assertEqual(archive.read(member),payload)
+            self.assertTrue(self.desk.deliver_one())
+            self.assertEqual((delivery/path.relative_to(target)).read_bytes(),path.read_bytes())
+            return path,row["id"]
+
+        first,identity=backup("backup")
+        self.assertEqual(self.desk.state()["backups"][0]["id"],identity)
+        with self.desk.db() as db:
+            _,_,args=self.desk.selection(db,dict(base_id=self.base,action="restore",artifact_id=identity,confirm=True))
+        with self.desk.restore_input(args,self.root) as dt:
+            self.assertEqual(dt.read_bytes(),payload)
+            self.assertEqual(dt.suffix,".dt")
+        self.assertFalse(dt.exists())
+        second,second_id=backup("backup_zip")
+        self.assertFalse(first.exists())
+        self.assertEqual(list(target.rglob("*.zip")),[second])
+        self.assertFalse(list(target.rglob("*.dt")))
+        second.write_bytes(b"damaged")
+        with self.desk.db() as db, self.assertRaisesRegex(ValueError,"контрольной суммой"):
+            self.desk.selection(db,dict(base_id=self.base,action="restore",artifact_id=second_id,confirm=True))
+
+    def test_zip_verification_failure_never_publishes_or_removes_dt(self):
+        job=dict(id=uid(),base_name="Test",base_id=self.base)
+        folder=self.desk.root/"jobs"/job["id"]
+        folder.mkdir(parents=True)
+        source=folder/"backup.dt"
+        source.write_bytes(b"1CIBDmp"+bytes(100))
+        with patch("job_control.zip_test",return_value="bad"), self.assertRaisesRegex(ValueError,"ZIP"):
+            self.desk.record_backup(job,source,"backup")
+        self.assertTrue(source.is_file())
+        self.assertFalse(list(self.desk.backup_directory().rglob("*.zip")))
+        self.assertEqual(self.desk.state()["backups"],[])
+
+    def test_dt_zip_dynamic_prebackup_and_remote_listing(self):
+        created=now()
+        original,update=uid(),uid()
+        for job,action in ((original,"backup"),(update,"update")):
+            (self.desk.root/"jobs"/job).mkdir(parents=True)
+            with self.desk.db() as db:
+                db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)",
+                           (job,self.base,"Test",action,"success",created,created,"","{}"))
+        raw=self.desk.root/"jobs"/original/"backup.dt"
+        data=b"1CIBDmp"+bytes(31)
+        raw.write_bytes(data)
+        job=dict(id=original,base_id=self.base,base_name="Test")
+        source=self.desk.record_backup(job,raw,"backup")
+        self.assertIn("Увеличение",self.desk.detail(original)["facts"]["dt_change"])
+        operation=SimpleNamespace(job=dict(job,id=update),policy=dict(dynamic=True,backup_before=True,rollback=True))
+        args=dict(prebackup_id=self.desk.state()["backups"][0]["id"],prebackup_fingerprint=engine.sha(source))
+        self.desk.backup_before_update(operation,dict(id=self.base),None,self.desk.root/"jobs"/update,args,"",False,False)
+        with self.desk.db() as db:
+            entry,=archive_storage.archives(db,[self.base],update)
+        self.assertEqual(entry["kind"],"dt_zip")
+        self.assertEqual(operation.dump,Path(entry["path"]))
+        with zipfile.ZipFile(operation.dump) as archive:
+            self.assertEqual(archive.read(archive.namelist()[0]),data)
+        self.assertTrue(source.exists())
+
+    def test_restore_rejects_non_dt_zip_and_cleans_up(self):
+        source=self.root/"invalid.zip"
+        for name in ("bad.dt","../escape.dt","1Cv8.1CD"):
+            with zipfile.ZipFile(source,"w") as archive:
+                archive.writestr(name,b"invalid"*10)
+            with self.subTest(name=name),self.assertRaises(ValueError):
+                with self.desk.restore_input(dict(path=str(source),fingerprint=engine.sha(source)),self.root):
+                    self.fail("Invalid ZIP accepted")
+            self.assertFalse(list(self.root.glob("input-*")))
+            self.assertFalse((self.root/"escape.dt").exists())
 
     def test_calendar_retains_last_backup_of_each_week(self):
         self.desk.post("/api/settings",{"retain_count":1,"retain_weeks":2,"release_source":str(self.root)})

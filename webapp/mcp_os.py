@@ -25,6 +25,8 @@ import mcp_access
 import mcp_groups
 import mcp_files as files
 import mcp_scripts as scripts
+import mcp_v8unpack as v8
+import work_cleanup
 
 
 OS_RIGHTS = ("read","write","replace","delete")
@@ -194,7 +196,8 @@ def configure_token(directory, name, owner=None, revoke=False):
         tools=None
         if policy["allow_any_program"]:
             # Only a newly issued CLI profile can opt in. Keep separate script grants explicit.
-            tools=[tool for tool,(right,_,_) in SPECS.items() if tool not in scripts.SPECS and permits(policy,right)]
+            tools=[tool for tool,(right,_,_) in SPECS.items()
+                   if tool not in scripts.SPECS and tool not in v8.SPECS and permits(policy,right)]
         issued=mcp_access.issue(db,owner,{},os_profile=name+":"+policy["fingerprint"],tools=tools)
         return dict(**issued,profile=name)
 
@@ -356,7 +359,7 @@ class Process:
                 try:
                     self.temporary.unlink(missing_ok=True)
                 except OSError:
-                    pass  # The staging directory is cleaned on service startup.
+                    pass  # Startup and periodic cleanup retry after handles close.
             self.finished=time.monotonic()
             self.done.set()
 
@@ -438,6 +441,11 @@ class OSManager:
                                   if (subset := [a for a in values if a in actions])}
         return policy
 
+    def cleanup_staging(self, current):
+        with self.lock:
+            scripts={item.temporary for item in self.processes.values() if not item.finished}
+        self.files.cleanup_staging(current-work_cleanup.DAY, scripts)
+
     def reap(self):
         with self.desk.db() as db:
             tokens=list(db.execute("""SELECT id,os_profile,super_access FROM mcp_tokens
@@ -513,6 +521,11 @@ class OSManager:
     def start_process(self, process, cwd):
         with self.lock:
             active=[item for item in self.processes.values() if not item.done.is_set()]
+            if len(self.processes)>=32:
+                expired = next((key for key, item in self.processes.items()
+                                if isinstance(item, v8.Conversion) and item.done.is_set()), None)
+                if expired:
+                    del self.processes[expired]
             if len(self.processes)>=32 or len(active)>=6 or sum(item.owner==process.owner for item in active)>=2:
                 raise ValueError("Достигнут лимит процессов MCP.")
             identifier=uuid.uuid4().hex
@@ -608,6 +621,8 @@ class OSManager:
             return dict(roots={alias:entry["rights"] for alias,entry in policy["roots"].items()},
                         commands=policy["commands"],services=policy["services"],allow_any_program=policy["allow_any_program"],
                         script_roots=[alias for alias,entry in policy["roots"].items() if entry["run_scripts"]])
+        if name in v8.SPECS:
+            return v8.call(self,access,policy,name,args,python_executable())
         if name in scripts.SPECS:
             return self.script_call(access,policy,name,args)
         if name=="os_status":
@@ -770,6 +785,7 @@ TRANSFER_ID=dict(id=STRING)
 BASE64_READ=dict(offset=optional(INTEGER,0),size=optional(INTEGER,files.CHUNK))
 SPECS={
     **scripts.SPECS,
+    **v8.SPECS,
     "os_capabilities": ("any","Показать разрешённые каталоги, команды и службы.",{}),
     "os_status": ("diagnostics","Прочитать загрузку ЦП, память и место на дисках.",{}),
     "os_events": ("diagnostics","Прочитать события Windows из Application или System.",dict(
@@ -822,10 +838,12 @@ FILE_METHODS={
 TRANSFER_METHODS={"os_transfer_status":"status","os_transfer_cancel":"cancel","os_upload_commit":"commit"}
 READ_ONLY={"os_capabilities","os_status","os_events","os_process_list","os_process_status","os_process_wait",
            "os_process_output","os_file_list","os_file_find","os_file_stat","os_file_read","os_download_begin",
-           "os_download_chunk","os_transfer_status",*scripts.READ_ONLY}
+           "os_download_chunk","os_transfer_status",*scripts.READ_ONLY,*v8.READ_ONLY}
 
 
 def permits(policy, right):
+    if right=="v8write":
+        return any({"read","write"}.issubset(root["rights"]) for root in policy["roots"].values())
     if right=="process_control":
         return bool(policy["commands"] or policy["allow_any_program"])
     if right=="any":
@@ -842,6 +860,6 @@ def permits(policy, right):
 def audit_target(arguments):
     if not isinstance(arguments,dict):
         return ""
-    target=" / ".join(value for key in ("root","path","relative","command","program","name","id")
+    target=" / ".join(value for key in ("root","path","destination","relative","command","program","name","id")
                       if isinstance((value:=arguments.get(key)),str))[:300]
     return re.sub(r"[\x00-\x1f\x7f]"," ",target)

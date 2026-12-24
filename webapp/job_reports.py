@@ -10,6 +10,7 @@ import time
 from time import perf_counter
 from uuid import uuid4
 import job_control
+import work_cleanup
 
 
 _lock = threading.Lock()
@@ -132,8 +133,11 @@ def write_bsp_monitor(folder, monitor):
     temporary = folder / "bsp-monitor.partial"
     try:
         with _lock:
-            temporary.write_text(json.dumps(monitor, ensure_ascii=False), encoding="utf-8")
-            temporary.replace(folder / "bsp-monitor.json")
+            try:
+                temporary.write_text(json.dumps(monitor, ensure_ascii=False), encoding="utf-8")
+                temporary.replace(folder / "bsp-monitor.json")
+            finally:
+                work_cleanup.unlink_temporary(temporary)
     except OSError as exc:
         print(f"Не удалось сохранить состояние монитора БСП: {exc}", file=sys.stderr)
 
@@ -171,6 +175,8 @@ def progress(folder, job, delivery_attempt=None):
         kind, at = record.pop("kind"), record.pop("at")
         if kind == "start":
             started, context = at, record
+        elif kind == "platform":
+            context["platform"] = record["platform"]
         elif kind == "finish":
             finished = at
         elif kind == "facts":
@@ -209,6 +215,8 @@ TRIGGERS = {"manual": "Ручной запуск", "batch": "Групповой 
             "group_schedule": "Групповое расписание", "retry": "Повтор операции",
             "chain": "Шаг цепочки обновлений", "import": "Подключение внешней копии"}
 FACTS = {
+    "dt_bytes": "Размер выгрузки DT, байт", "dt_zip_bytes": "Размер ZIP, байт",
+    "dt_change": "Изменение размера после сжатия DT",
     "configuration": "Конфигурация", "applied_version": "Версия конфигурации БД",
     "configuration_error": "Чтение метаданных конфигурации",
     "main_version": "Версия основной конфигурации",
@@ -256,6 +264,29 @@ def duration(seconds):
         return f"{round(seconds*1000)} мс"
     minutes, seconds = divmod(int(seconds), 60)
     return f"{minutes} мин {seconds:02} с" if minutes else f"{seconds} с"
+
+
+def sql_backup_fields(facts):
+    def size(value):
+        for power, unit in ((3,"ГиБ"), (2,"МиБ"), (1,"КиБ")):
+            if abs(value) >= 1024**power:
+                return f"{value / 1024**power:.2f} {unit}".replace(".", ",")
+        return f"{value} байт"
+
+    if "sql_bak_bytes" not in facts:
+        return
+    if "sql_compressed" in facts:
+        yield "Сжатие SQL Server", "включено" if facts["sql_compressed"] else "выключено"
+        yield "Объём копии до сжатия", size(facts["sql_backup_bytes"])
+        if facts["sql_stored_bytes"] != facts["sql_bak_bytes"]:
+            yield "Объём данных в BAK", size(facts["sql_stored_bytes"])
+        yield "Коэффициент сжатия", f'{facts["sql_compression_ratio"]:.2f}×'.replace(".", ",")
+        percent = f'{facts["sql_saved_percent"]:.2f}'.replace(".", ",")
+        yield "Экономия", f'{size(facts["sql_saved_bytes"])} ({percent} %)'
+    else:
+        yield "Сжатие SQL Server", "нет данных из заголовка BAK"
+    yield "Размер файла BAK", size(facts["sql_bak_bytes"])
+    yield "Проверка копии", facts["sql_verification"]
 
 
 def fields(items):
@@ -337,7 +368,8 @@ def content(report, *, journal=False):
         ("Время выполнения", duration(timing["duration_seconds"])),
         ("Идентификатор задания", job["id"]),
     ))
-    facts = fields((label, report["facts"].get(key)) for key, label in FACTS.items())
+    facts = fields([(label, report["facts"].get(key)) for key, label in FACTS.items()]
+                   + list(sql_backup_fields(report["facts"])))
 
     def job_link(job_id, label):
         job_id = escape(job_id, quote=True)
@@ -378,7 +410,8 @@ def content(report, *, journal=False):
     files = []
     for file in report["artifacts"]:
         size = file.get("size_bytes")
-        metadata = " · ".join(filter(None, (file.get("kind", "").upper(), f'{size:,} байт'.replace(",", " ") if size is not None else "")))
+        kind = "DT в ZIP" if file.get("kind")=="dt_zip" else file.get("kind", "").upper()
+        metadata = " · ".join(filter(None, (kind, f'{size:,} байт'.replace(",", " ") if size is not None else "")))
         label = escape(file["name"])
         if file.get("available", True):
             label = f'<a href="{escape(file["url"])}" download>{label}</a>'

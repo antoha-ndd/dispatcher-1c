@@ -255,6 +255,7 @@ def run(root, platform):
     # Redirect the initial catalog scan, keeping the real user template tree out of this run.
     with patch("engine.template_root", return_value=str(catalog)):
         desk = Desk(root / "dispatcher")
+        desk.post("/api/settings",dict(dt_zip=False))
     check_support_restore(desk,root,platform,baseline,root/(SECOND+".cf"))
     base_id = desk.post("/api/bases", dict(customer, run_bsp=True, after_update_backup=True))["id"]
 
@@ -285,11 +286,13 @@ def run(root, platform):
         return artifact["id"], path
 
     current(FIRST, "before")
+    desk.post("/api/settings",dict(dt_zip=True))
     backup = job("backup")
+    desk.post("/api/settings",dict(dt_zip=False))
     listed(FIRST)
     check(any(stage["method"] == "Конфигуратор" and stage["platform_result"] == "0" for stage in backup["steps"]),
           "The backup report is missing the confirmed Configurator result")
-    initial_dt, _ = artifact_file(backup, "dt", "backup")
+    initial_dt, _ = artifact_file(backup, "dt_zip", "backup")
     check(SECOND in job("find")["job"]["message"], "Fixture CFU was not offered")
     # Bound client startup for unattended test runs. All 1C processes remain real.
     actual_run = subprocess.run

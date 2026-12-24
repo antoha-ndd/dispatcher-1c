@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -22,6 +23,46 @@ MUTATIONS = {"write_extension", "delete_extension", "set_extensions_active", "ap
 
 class Unavailable(ValueError):
     """The COM operation can be handed to the native fallback."""
+
+
+class VersionMismatch(Unavailable):
+    """The connector rejected the login before starting the operation."""
+
+    def __init__(self, message, required):
+        super().__init__(message)
+        self.required = required
+
+
+_BUILD = r"8(?:\.[0-9]{1,5}){3}"
+_VERSION_PAIR = re.compile(
+    r"(?:различаются версии клиента и сервера|версии клиента и сервера (?:различаются|не совпадают)"
+    r"|(?:несоответствие|несовпадение) версий клиента и сервера(?: 1[СC]:Предприяти[ея])?"
+    r"|client and server versions (?:differ|do not match)|client/server version mismatch)"
+    rf"\s*:?\s*\(\s*({_BUILD})\s*[-–—−]\s*({_BUILD})\s*\)", re.IGNORECASE)
+_LABELED_VERSIONS = re.compile(
+    rf"версия клиента\s*[:=]?\s*({_BUILD})[\s,;.]+версия сервера\s*[:=]?\s*({_BUILD})(?!\d|\.\d)", re.IGNORECASE)
+
+
+def required_version(message, current):
+    pair = _VERSION_PAIR.search(message) or _LABELED_VERSIONS.search(message)
+    if pair and pair[1] == current and pair[2] != current:
+        return pair[2]
+    return None
+
+
+def call_for_base(base, platform, operation, **options):
+    switch = base.get("_switch_platform")
+    if switch:
+        platform = base["platform"] or platform
+    try:
+        return call(platform, operation, **options)
+    except VersionMismatch as exc:
+        if not switch:
+            raise
+        job_control.check()
+        platform = switch(base, exc.required)
+    # Never replay the job or retry a second failure, including an uncertain write.
+    return call(platform, operation, **options)
 
 
 class OperationError(ValueError):
@@ -87,12 +128,15 @@ def call(platform, operation, *, timeout=60, on_start=None, **fields):
     if status == "ok":
         return result["value"]
     details = str(result.get("error") or "Платформа не вернула описание.")
+    required = required_version(details, dll.parent.parent.name) if status == "connect" else None
     secrets = [fields.get(key) for key in ("connection", "password", "agent_password", "permission_code", "new_password")]
     secrets.append(fields.get("previous", {}).get("PermissionCode"))
     for secret in filter(None, secrets):
         details = details.replace(secret.replace('"', '""'), "••••").replace(secret, "••••")
     details = details[:750]
-    if status == "unavailable":
+    if required:
+        raise VersionMismatch(details, required)
+    if status in ("unavailable", "connect"):
         raise Unavailable(details)
     if status == "uncertain":
         raise OutcomeUnknown(details)

@@ -424,13 +424,20 @@ UPDATE_POINTER=".dispatcher-update-stage"
 UPDATE_JOURNAL="installation.json"
 
 
-def write_update_json(path,data):
+def write_atomic(path, text):
     temporary=path.with_suffix(".partial")
-    with temporary.open("w",encoding="utf-8") as stream:
-        json.dump(data,stream,ensure_ascii=False)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    try:
+        with temporary.open("w",encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_update_json(path,data):
+    write_atomic(path,json.dumps(data,ensure_ascii=False))
 
 
 @contextmanager
@@ -543,12 +550,7 @@ def apply_release(app,root,port,pid,expected,service=False):
                     source.backup(saved_db)
                 state["snapshot"]=True
             write_update_json(journal,state)
-            temporary=pointer.with_suffix(".partial")
-            with temporary.open("w",encoding="utf-8") as stream:
-                stream.write(str(stage))
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(pointer)
+            write_atomic(pointer,str(stage))
             for source in sorted(payload.rglob("*")):
                 if not source.is_file():
                     continue

@@ -698,6 +698,7 @@ class DispatcherTests(unittest.TestCase):
         return self.desk.detail(job)["job"],route
 
     def test_batch_update_creates_one_backup_in_the_format_required_for_the_chain(self):
+        self.desk.post("/api/settings",dict(dt_zip=False))
         import archive_storage
         initial, first, final="1.0.0.0","1.0.1.0","1.0.2.0"
         self.release(first,initial)
@@ -776,15 +777,17 @@ class DispatcherTests(unittest.TestCase):
         database=self.root/"demo"/"1Cv8.1CD"
         database.parent.mkdir()
         database.touch()
-        for archive,rollback,fail in ((True,False,False),(False,False,False),(False,True,True)):
-            with self.subTest(archive=archive,rollback=rollback,fail=fail):
+        for archive,rollback,fail,packed in ((True,False,False,True),(False,False,False,False),
+                                             (False,True,True,False),(False,True,True,True)):
+            with self.subTest(archive=archive,rollback=rollback,fail=fail,packed=packed):
+                self.desk.post("/api/settings",dict(dt_zip=packed))
                 installed=initial
                 actions=[]
 
                 def dump(base,platform,folder,tag,kind="dt"):
                     actions.append(("archive",installed))
                     target=folder/(tag+"."+kind)
-                    target.write_text(installed)
+                    target.write_bytes(b"1CIBDmp"+bytes(9)+installed.encode())
                     return target
 
                 def designer(base,platform,options,folder,step):
@@ -799,7 +802,8 @@ class DispatcherTests(unittest.TestCase):
                             self.desk.post("/api/bases/edit",dict(id=self.base,name="Учебная база",kind="file",
                                            connection=str(database.parent),max_version=first,run_bsp=False))
                     elif step=="auto-rollback":
-                        installed=Path(options[1]).read_text()
+                        self.assertEqual(Path(options[1]).suffix,".dt")
+                        installed=Path(options[1]).read_bytes()[16:].decode()
                         actions.append(("rollback",installed))
                     else:
                         self.fail(step)
@@ -829,7 +833,8 @@ class DispatcherTests(unittest.TestCase):
                 self.assertEqual(detail["job"]["status"],"error" if fail else "success")
                 self.assertEqual(len(detail["artifacts"]),int(archive or rollback))
                 if detail["artifacts"]:
-                    self.assertRegex(detail["artifacts"][0]["name"],rf"^Учебная база_.*_before-change_{job[:12]}\.dt$")
+                    extension="zip" if packed else "dt"
+                    self.assertRegex(detail["artifacts"][0]["name"],rf"^Учебная база_.*_before-change_{job[:12]}\.{extension}$")
                 if archive:
                     with self.desk.db() as db:
                         row=db.execute("SELECT max_version,run_bsp FROM bases WHERE id=?",(self.base,)).fetchone()

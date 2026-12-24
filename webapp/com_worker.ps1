@@ -981,7 +981,9 @@ function Update-Bsp($connection) {
 }
 
 function Run-Infobase($connector) {
+    $script:failure = 'connect'
     $connection = Method $connector 'Connect' @([string]$request.connection)
+    $script:failure = 'unavailable'
     if (!$connection) { throw 'Платформа не открыла COM-соединение.' }
     switch ($request.operation) {
         'ping' { return $true }
@@ -1101,7 +1103,9 @@ function Cluster-State($info) {
 
 function Run-Cluster($connector) {
     $script:clusterStage = 'Подключение к агенту (ConnectAgent)'
+    $script:failure = 'connect'
     $agent = Method $connector 'ConnectAgent' @([string]$request.endpoint)
+    $script:failure = 'unavailable'
     $script:clusterStage = 'Чтение списка кластеров (GetClusters)'
     $clusters = @((Method $agent 'GetClusters') | Where-Object { [int](Property $_ 'MainPort') -eq $request.cluster_port })
     if ($clusters.Count -ne 1) { throw 'Агент COM должен найти ровно один кластер на указанном порту.' }
@@ -1138,7 +1142,9 @@ function Run-Cluster($connector) {
     $hostName = [string](Property $processes[0] 'HostName')
     if ($hostName.Contains(':') -and !$hostName.StartsWith('[')) { $hostName = '[' + $hostName + ']' }
     $processAddress = 'tcp://' + $hostName + ':' + (Property $processes[0] 'MainPort')
+    $script:failure = 'connect'
     $working = Method $connector 'ConnectWorkingProcess' @($processAddress)
+    $script:failure = 'unavailable'
     if ($request.user) { [void](Method $working 'AddAuthentication' @([string]$request.user, [string]$request.password)) }
     $matches = @((Method $working 'GetInfoBases') | Where-Object { (Property $_ 'Name') -eq $request.database })
     if ($matches.Count -ne 1) { throw 'Рабочий процесс COM должен найти ровно одну базу по её имени.' }

@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import tempfile
+import work_cleanup
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -300,10 +300,12 @@ def archives(db,base_ids,job_id=None,*,latest=False,profile=None):
     return db.execute("""SELECT a.id,a.job_id,a.base_id,a.path,a.kind,a.name,j.base_name,j.created,j.finished,t.status transfer_status FROM artifacts a
         JOIN jobs j ON j.id=a.job_id JOIN bases b ON b.id=a.base_id
         LEFT JOIN archive_transfers t ON t.artifact_id=a.id AND t.storage_id=? AND t.revision=?
-        WHERE ((j.status='success' AND (j.action IN ('backup','sql_backup','import_backup') AND a.kind IN ('dt','bak','pgdump')
+        WHERE ((j.status='success' AND (j.action IN ('backup','sql_backup','import_backup','backup_zip') AND a.kind='dt_zip'
+          OR j.action IN ('backup','sql_backup','import_backup') AND a.kind IN ('dt','bak','pgdump')
           OR j.action IN ('backup_zip','vss_backup','legacy_zip') AND a.kind='zip'))
-          OR (j.finished IS NOT NULL AND a.kind IN ('dt','bak','pgdump')
-              AND (a.name='before-change.'||a.kind OR a.name GLOB '*_before-change_*.'||a.kind)))
+          OR (j.finished IS NOT NULL AND a.kind IN ('dt','dt_zip','bak','pgdump')
+              AND (a.name='before-change.'||a.kind OR a.name GLOB '*_before-change_*.'||
+                   CASE WHEN a.kind='dt_zip' THEN 'zip' ELSE a.kind END)))
         AND (? IS NULL OR j.id=?) AND (NOT ? OR a.base_id IN (SELECT value FROM json_each(?)))
         ORDER BY julianday(COALESCE(j.finished,j.created)) DESC,j.rowid DESC,
           (a.kind IN ('bak','pgdump')) DESC,a.rowid DESC LIMIT ?""",
@@ -672,7 +674,7 @@ class Transport:
     def run(self,command,*args,data=None,timeout=14400,missing_ok=False,on_bytes=None):
         try:
             needs_files=self.known_host or self.public_key or on_bytes is not None
-            with (tempfile.TemporaryDirectory(prefix="dispatcher-sftp-") if needs_files else nullcontext()) as directory:
+            with (work_cleanup.scratch("transfer") if needs_files else nullcontext()) as directory:
                 env=self.env.copy()
                 if self.known_host:
                     file=Path(directory)/"known_hosts"
@@ -709,16 +711,21 @@ class Transport:
     def check(self):
         key="dispatcher1c/.access-"+uuid.uuid4().hex
         destination=self.root+key
-        with tempfile.TemporaryDirectory(prefix="dispatcher-archive-check-") as directory:
+        with work_cleanup.scratch("probe") as directory:
             source=Path(directory)/"probe"
             contents=os.urandom(32)
             source.write_bytes(contents)
-            self.run("copyto","--immutable",str(source),destination,timeout=24)
             try:
+                self.run("copyto","--immutable",str(source),destination,timeout=24)
                 if self.run("cat",destination,timeout=15)!=contents:
                     raise ValueError("Пробный файл прочитан с ошибкой.")
-            finally:
-                self.run("deletefile",destination,timeout=15,missing_ok=True)
+            except Exception as error:
+                try:
+                    self.run("deletefile",destination,timeout=15,missing_ok=True)
+                except (OSError,ValueError) as cleanup:
+                    raise ValueError(f"{error} Не удалось убрать пробный файл {key}: {cleanup}") from error
+                raise
+            self.run("deletefile",destination,timeout=15,missing_ok=True)
 
     def upload(self,source,key,*,expected=None,on_progress=None):
         size=source.stat().st_size
@@ -789,27 +796,38 @@ def require_free_space(directory,size):
         raise ValueError(f"Недостаточно места для архива ({size:,} байт) в {directory}.")
 
 
-def restore_file(path,digest,folder,*,new_target):
-    if path.suffix==".zip":
-        with zipfile.ZipFile(path) as archive:
-            files=[entry for entry in archive.infolist() if not entry.is_dir()]
-            if len(files)!=1 or not re.fullmatch(r"[^/\\:]+\.(?:dt|1cd)",files[0].filename,re.I):
-                raise ValueError("Для восстановления ZIP должен содержать один файл DT или снимок 1Cv8.1CD.")
-            entry=files[0]
-            snapshot=entry.filename.casefold()=="1cv8.1cd"
-            if not snapshot and not entry.filename.casefold().endswith(".dt"):
-                raise ValueError("В ZIP отсутствует DT или снимок 1Cv8.1CD.")
-            if snapshot and not new_target:
-                raise ValueError("Снимок 1Cv8.1CD можно восстановить в новую файловую базу.")
-            require_free_space(folder,entry.file_size)
-            path=folder/("1Cv8.1CD" if snapshot else "source.dt")
-            with archive.open(entry) as source,path.open("xb") as target:
-                job_control.copy_stream(source,target)
-            digest=engine.sha(path)
+def unpack_backup(stream,folder,*,new_target):
+    with zipfile.ZipFile(stream) as archive:
+        files=[entry for entry in archive.infolist() if not entry.is_dir()]
+        if len(files)!=1 or not re.fullmatch(r"[^/\\:]+\.(?:dt|1cd)",files[0].filename,re.I):
+            raise ValueError("Для восстановления ZIP должен содержать один файл DT или снимок 1Cv8.1CD.")
+        entry=files[0]
+        snapshot=entry.filename.casefold()=="1cv8.1cd"
+        if not snapshot and not entry.filename.casefold().endswith(".dt"):
+            raise ValueError("В ZIP отсутствует DT или снимок 1Cv8.1CD.")
+        if snapshot and not new_target:
+            raise ValueError("Снимок 1Cv8.1CD можно восстановить в новую файловую базу.")
+        require_free_space(folder,entry.file_size)
+        path=folder/("1Cv8.1CD" if snapshot else "source.dt")
+        with archive.open(entry) as source,path.open("xb") as target:
+            job_control.copy_stream(source,target)
+        if path.stat().st_size!=entry.file_size:
+            raise ValueError("Размер распакованного файла не совпадает с данными ZIP.")
+    return path
+
+
+def check_backup_header(path):
     with path.open("rb") as stream:
         header=stream.read(16)
     if len(header)<16 or not header.startswith(b"1CDBMSV8" if path.suffix==".1CD" else b"1CIBDmp"):
-        raise ValueError("Заголовок скачанного файла не соответствует формату базы 1С.")
+        raise ValueError("Заголовок файла не соответствует формату базы 1С.")
+
+
+def restore_file(path,digest,folder,*,new_target):
+    if path.suffix==".zip":
+        path=unpack_backup(path,folder,new_target=new_target)
+        digest=engine.sha(path)
+    check_backup_header(path)
     return path,digest
 
 
@@ -818,8 +836,7 @@ def install_snapshot(source,digest,connection):
     if target.exists() or not target.parent.is_dir():
         raise ValueError("Для снимка выберите новую папку внутри существующего каталога.")
     require_free_space(target.parent,source.stat().st_size)
-    staging=Path(tempfile.mkdtemp(prefix=".dispatcher-restore-",dir=target.parent))
-    try:
+    with work_cleanup.staging(target.parent) as staging:
         copy=staging/"1Cv8.1CD"
         with source.open("rb") as stream,copy.open("xb") as output:
             job_control.copy_stream(stream,output)
@@ -827,6 +844,3 @@ def install_snapshot(source,digest,connection):
             raise ValueError("Контрольная сумма файла базы изменилась во время копирования.")
         job_control.check()
         staging.rename(target)
-    finally:
-        if staging.is_dir():
-            shutil.rmtree(staging)

@@ -11,6 +11,7 @@ import urllib.request
 import uuid
 import zipfile
 import job_control
+import work_cleanup
 
 from engine import checked_url, package_info, within_limit
 
@@ -140,12 +141,18 @@ def official_request(url,login,password):
 
 
 def fetch_package(item, login, password, folder):
+    with work_cleanup.staging(folder.parent) as stage:
+        package = _fetch_package(item, login, password, stage)
+        stage.rename(folder)
+        return dict(package, path=str((folder / package["name"]).resolve()))
+
+
+def _fetch_package(item, login, password, folder):
     url = item.get("updateFileUrl","")
     req=official_request(url,login,password)
     name = str(item.get("updateFileName","")).lower()
     if not re.fullmatch(r"[\w .()-]+\.(?:cfu|cf)",name) or str(item.get("updateFileFormat","")).upper()!="ZIP":
         raise ValueError("Сервис предложил неподдерживаемый тип дистрибутива.")
-    folder.mkdir()
     with tempfile.TemporaryFile(dir=folder) as temp:
         try:
             with urllib.request.build_opener(NoRedirect).open(req,timeout=90) as response:
@@ -251,7 +258,6 @@ def resolve_release(update, login, password, root, *, local=(), maximum="", on_e
             except CATALOG_ERRORS as exc:
                 if on_error is None:
                     raise
-                shutil.rmtree(folder,ignore_errors=True)
                 on_error(str(exc))
                 route.append(None)
             else:
