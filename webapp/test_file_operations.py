@@ -11,9 +11,8 @@ import time
 import unittest
 from urllib.parse import urlencode
 
-from app import tunnel_listener
+from test_server_panel import panel_listener
 from file_operations import Operations
-from mcp_tunnel import PanelAccess
 import server_files as files
 import server_panel
 
@@ -121,7 +120,7 @@ class FileOperationsTests(unittest.TestCase):
         path.write_bytes(os.urandom(12*1024**2))
         form=urlencode(dict(path=str(path),revision=files.revision(path.stat()),csrf="test"))
         self.control.desk=SimpleNamespace(server_panel=panel,token="test",stopping=threading.Event())
-        with tunnel_listener(self.control,None,PanelAccess("localhost",None)) as address:
+        with panel_listener(self.control) as address:
             for command in ("resume","cancel"):
                 conn=HTTPConnection(*address,timeout=10)
                 self.addCleanup(conn.close)

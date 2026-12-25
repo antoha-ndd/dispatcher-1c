@@ -100,6 +100,7 @@ class Transfer:
     offset: int = 0
     original: tuple | None = None
     replace: bool = False
+    peer: str | None = None
 
 
 class Workspaces:
@@ -313,12 +314,20 @@ class Workspaces:
         if item.temporary is not None:
             item.temporary.unlink(missing_ok=True)
 
+    def cancel_peer(self, peer):
+        with self.lock:
+            for identifier, item in list(self.transfers.items()):
+                if item.peer == peer:
+                    self.drop(identifier)
+
     def close(self):
         self.reap(set())
 
     def begin(self, access, policy, direction, root, relative, size=None, sha256=None, replace=False, confirm=False):
         with self.lock:
             self.reap()
+            if access.get("peer_id") and not access["node_active"]():
+                raise Denied("Связь прервана.")
             if len(self.transfers)>=12 or sum(t.owner==access["id"] for t in self.transfers.values())>=4:
                 raise ValueError("Достигнут лимит одновременных передач.")
             if direction=="upload":
@@ -350,6 +359,7 @@ class Workspaces:
                 item=Transfer(access["id"],direction,root,relative,target,st.st_size,digest,time.monotonic(),
                               handle,original=signature(st))
             identifier=uuid.uuid4().hex
+            item.peer=access.get("peer_id")
             self.transfers[identifier]=item
             return dict(id=identifier,direction=direction,size=item.size,sha256=item.sha256,offset=0,
                         http_path="/mcp/files/"+identifier)
@@ -357,7 +367,7 @@ class Workspaces:
     def transfer(self, access, policy, identifier, direction=None):
         self.reap()
         item=self.transfers.get(identifier) if isinstance(identifier,str) else None
-        if not item or item.owner!=access["id"]:
+        if not item or item.owner!=access["id"] or item.peer!=access.get("peer_id"):
             raise Denied("Передача недоступна этому токену или истёк её срок.")
         if direction and direction!=item.direction:
             raise ValueError("Недопустимое направление передачи.")

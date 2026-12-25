@@ -45,6 +45,8 @@ def prepare(db):
         ("super_access", "INTEGER NOT NULL DEFAULT 0"),
         ("tools", "TEXT"),
         ("permissions", "TEXT"),
+        ("node_peer", "TEXT NOT NULL DEFAULT ''"),
+        ("node_grant", "TEXT NOT NULL DEFAULT ''"),
     ):
         if column not in columns:
             db.execute(f"ALTER TABLE mcp_tokens ADD COLUMN {column} {definition}")
@@ -69,7 +71,7 @@ def legacy_grants(base_ids, designer):
 
 
 def lookup(db, digest):
-    row = db.execute("""SELECT id,digest,owner,grants,legacy,os_profile,super_access,tools,permissions FROM mcp_tokens
+    row = db.execute("""SELECT id,digest,owner,grants,legacy,os_profile,super_access,tools,permissions,node_peer,node_grant FROM mcp_tokens
         WHERE digest=? AND revoked IS NULL""", (digest,)).fetchone()
     if row:
         access = privileges(row)

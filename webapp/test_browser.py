@@ -1,6 +1,7 @@
 """Explicit Chromium acceptance run. Requires Python Playwright and its Chromium installation."""
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -54,8 +55,23 @@ def verify(root):
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
     url=f"http://127.0.0.1:{port}"
-    proc=subprocess.Popen([sys.executable,"-B",Path(__file__).with_name("app.py"),"--port",str(port),"--data",str(data)],
-                          stdout=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+    platform_root=root/"program-files"
+    platform=platform_root/"1cv8"/"8.3.27.2074"/"bin"/"1cv8.exe"
+    platform.parent.mkdir(parents=True)
+    platform.write_bytes(b"MZ")
+    desk.platforms=[str(platform)]
+    desk.default=str(platform)
+    server_env=dict(os.environ)
+    server_env.update({
+        "ProgramW6432":str(platform_root),
+        "ProgramFiles":str(root/"empty-program-files"),
+        "ProgramFiles(x86)":str(root/"empty-program-files-x86"),
+    })
+    # On Windows the venv launcher spawns another process that survives terminate().
+    # Start the interpreter directly with this environment's packages.
+    server_env["PYTHONPATH"]=os.pathsep.join(sys.path)
+    proc=subprocess.Popen([sys._base_executable,"-B",Path(__file__).with_name("app.py"),"--port",str(port),"--data",str(data)],
+                          stdout=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW,env=server_env)
     try:
         for _ in range(100):
             try:
@@ -197,7 +213,7 @@ def verify(root):
             dialog=page.get_by_role("dialog")
             expect(page.locator(f'tr[data-report-id="{job_id}"]')).to_contain_text("13.12.2026, 03:00")
             expect(page.get_by_text("Время сервера · "+server_zone,exact=True)).to_be_visible()
-            page.locator("tr[data-report-id]").first.get_by_role("cell",name="Учебная А",exact=True).click()
+            page.locator("tr[data-report-id]").first.locator(".job-base").click()
             dialog.get_by_role("heading",name="Этапы выполнения").wait_for()
             expect(dialog.get_by_text("13.12.2026 03:00:25 UTC"+created.isoformat()[-6:],exact=True)).to_be_visible()
             text_log=dialog.locator("#report-log-output")
@@ -311,7 +327,8 @@ def verify(root):
             lookup.fill("Несуществующее название")
             page.get_by_role("button",name="Сбросить фильтры").click()
             expect(lookup).to_be_focused()
-            assert page.locator("#nav a").count()==7
+            assert page.locator("#nav a").count()==8
+            assert page.locator('#nav a[href="#nodes"]').inner_text()=="Связи"
             assert page.locator('#nav a[href="#cluster"]').inner_text()=="Кластеры 1С"
             assert page.locator('#nav a[href="#server"]').inner_text()=="Сервер"
             assert page.get_by_role("button",name="Создать копии",exact=True).count()==0
@@ -324,6 +341,22 @@ def verify(root):
             for width in (320,390,768,930,931,1024,1440):
                 fits(width)
             page.locator("#toggle-theme").click()
+            page.goto(url+"/#schedules")
+            page.get_by_role("button",name="Добавить расписание").click()
+            selected_day=page.get_by_role("dialog").locator(".schedule-day:has(:checked)").first
+            contrast=selected_day.evaluate("""element => {
+                const parse=value => getComputedStyle(element)[value].match(/[\\d.]+/g).slice(0,3).map(Number);
+                const luminance=rgb => rgb.map(channel => {
+                    const value=channel/255;
+                    return value<=0.04045 ? value/12.92 : ((value+0.055)/1.055)**2.4;
+                }).reduce((sum,value,index) => sum+value*[0.2126,0.7152,0.0722][index],0);
+                const text=luminance(parse('color'));
+                const background=luminance(parse('backgroundColor'));
+                return (Math.max(text,background)+0.05)/(Math.min(text,background)+0.05);
+            }""")
+            assert contrast>=4.5,contrast
+            page.get_by_role("dialog").get_by_role("button",name="Закрыть").click()
+            page.goto(url+"/#bases")
             page.locator("#collapse-sidebar").click()
             page.locator("#toggle-registry-tools-menu").click()
             page.locator("[data-cmd=registry-view]").click()
@@ -535,7 +568,7 @@ def verify(root):
             page.get_by_role("button",name="Раньше").click()
             page.get_by_role("button",name="Новее").wait_for()
             assert page.locator("#content tbody tr").count()==6
-            assert page.get_by_role("cell",name="Учебная Б",exact=True).count()==0
+            assert page.locator(".job-base").filter(has_text="Учебная Б").count()==0
             page.get_by_role("link",name="Все операции").click()
             page.get_by_role("heading",name="История запусков",exact=True).wait_for()
             page.goto(url+"/#bases")
@@ -1349,72 +1382,10 @@ def verify(root):
             assert any(row["name"]=="Веб-публикация" for row in rows)
             page.get_by_role("link",name="Токены доступа",exact=True).click()
             expect(page.get_by_text("Супер-токен · полный доступ",exact=True)).to_be_visible()
-            page.get_by_role("link",name="Туннель MCP",exact=True).click()
-            tunnel=page.locator("#mcp-tunnel-settings")
-            expect(tunnel.get_by_role("heading",name="Подключение")).to_be_visible()
-            expect(tunnel.get_by_label("Пароль SSH")).to_be_hidden()
-            tunnel.get_by_label("Способ входа").select_option("password")
-            expect(tunnel.get_by_label("Открытый ключ для копирования")).to_be_hidden()
-            tunnel.get_by_label("Адрес сервера",exact=True).fill("ssh.example.test")
-            tunnel.get_by_label("Пользователь",exact=True).fill("dispatcher")
-            tunnel.get_by_label("Пароль SSH").fill("browser-only-password")
-            fingerprint="SHA256:"+"A"*43
-            fingerprint_route="**/api/mcp/tunnel/fingerprint"
-            page.route(fingerprint_route,lambda route:route.fulfill(json={"fingerprint":fingerprint}))
-            tunnel.get_by_role("button",name="Получить отпечаток").click()
-            expect(tunnel.get_by_label("Отпечаток ключа SSH-сервера")).to_have_value(fingerprint)
-            tunnel.get_by_label("Порт на SSH-сервере").fill("18765")
-            expect(tunnel.get_by_label("Порт веб-интерфейса на SSH-сервере")).to_be_hidden()
-            tunnel.get_by_label("Пробрасывать веб-интерфейс").check()
-            require_panel_password=tunnel.get_by_label("Требовать пароль для входа в панель")
-            expect(require_panel_password).to_be_checked()
-            tunnel.get_by_label("Порт веб-интерфейса на SSH-сервере").fill("18766")
-            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
-            expect(tunnel.get_by_text("Настройки сохранены.")).to_be_visible()
-            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_have_value(re.compile(r"^[A-Za-z0-9_-]+$"))
-            expect(tunnel.get_by_text("На SSH-сервере · http://127.0.0.1:18766/")).to_be_visible()
-            expect(tunnel.get_by_label("Пароль SSH")).to_have_value("")
-            expect(tunnel.get_by_label("Адрес MCP на SSH-сервере")).to_have_count(0)
-            expect(tunnel.get_by_label("Внешний HTTPS-адрес")).to_have_count(0)
-            page.reload()
-            expect(tunnel.get_by_label("Пользователь",exact=True)).to_have_value("dispatcher")
-            assert tunnel.get_by_label("Пароль SSH").get_attribute("placeholder")=="Пароль сохранён"
-            require_panel_password.uncheck()
-            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_be_hidden()
-            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
-            expect(tunnel.get_by_text("Настройки сохранены.")).to_be_visible()
-            page.reload()
-            expect(tunnel.get_by_text("На SSH-сервере · http://127.0.0.1:18766/")).to_be_visible()
-            expect(require_panel_password).not_to_be_checked()
-            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_be_hidden()
-            require_panel_password.check()
-            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
-            expect(tunnel.get_by_label("Пароль для входа под именем panel")).to_have_value(re.compile(r"^[A-Za-z0-9_-]+$"))
-            from cryptography.hazmat.primitives import serialization
-            from cryptography.hazmat.primitives.asymmetric import ed25519
-            key=ed25519.Ed25519PrivateKey.generate()
-            private=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.OpenSSH,
-                                      serialization.NoEncryption()).decode("ascii")
-            tunnel.get_by_label("Способ входа").select_option("agent")
-            pasted="\n".join("\\"+line+"\\" for line in private.splitlines())
-            tunnel.get_by_label("Открытый SSH-ключ пользователя").fill(pasted)
-            expect(tunnel.get_by_label("Способ входа")).to_have_value("key")
-            private_field=tunnel.get_by_label("Закрытый SSH-ключ",exact=True)
-            expect(private_field).to_be_editable()
-            expect(private_field).to_have_value(pasted)
-            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
-            expect(tunnel.get_by_label("Открытый ключ для копирования")).to_have_value(re.compile("^ssh-ed25519 "))
-            expect(private_field).to_have_value("")
-            tunnel.get_by_label("Способ входа").select_option("agent")
-            agent_key=tunnel.get_by_label("Открытый SSH-ключ пользователя")
-            expect(agent_key).to_be_editable()
-            public=key.public_key().public_bytes(serialization.Encoding.OpenSSH,serialization.PublicFormat.OpenSSH).decode()
-            agent_key.fill(public)
-            tunnel.get_by_role("button",name="Сохранить",exact=True).click()
-            expect(tunnel.get_by_text("Настройки сохранены.")).to_be_visible()
-            page.reload()
-            expect(agent_key).to_have_value(public)
-            page.unroute(fingerprint_route)
+            page.get_by_role("link",name="Связи диспетчеров",exact=True).click()
+            expect(page.locator("#node-save")).to_be_visible()
+            expect(page.locator("#node-save [name=enabled]")).not_to_be_checked()
+            expect(page.get_by_label("Текущий диспетчер")).to_be_enabled()
             fits(320)
             direct="https://1cfresh.com/downloads/platform/setuptc_8.3.27.2074_x86-64.exe"
             page.route("**/api/platform/thin-client/catalog",lambda route:route.fulfill(json={

@@ -282,11 +282,7 @@ def authorize(handler):
         handler.answer({"error": "Недопустимый заголовок Host."}, 403)
         return None
     host = handler.headers["Host"]
-    origins = getattr(handler.server, "mcp_origins", None)
-    if origins is not None and host.lower() not in origins:
-        handler.answer({"error": "Недопустимый заголовок Host."}, 403)
-        return None
-    expected = "http://" + host if origins is None else origins[host.lower()]
+    expected = "http://" + host
     origin = handler.headers.get_all("Origin", [])
     if origin and origin != [expected]:
         handler.answer({"error": "Origin не разрешён."}, 403)
@@ -295,8 +291,10 @@ def authorize(handler):
     if len(headers) == 1 and (match := re.fullmatch(r"Bearer ([a-zA-Z0-9_-]{43})", headers[0], re.IGNORECASE)):
         with handler.server.desk.db() as db:
             access = mcp_access.lookup(db, mcp_access.token_digest(match[1]))
-        if access:
-            return dict(access,via_tunnel=getattr(handler.server,"mcp_origins",None) is not None)
+        peer = getattr(handler, "node_id", None)
+        if access and (not peer or handler.node_active()) and (
+                not access["node_peer"] or peer == access["node_peer"] and handler.node_grant == access["node_grant"]):
+            return dict(access, via_node=bool(peer), peer_id=peer, node_active=getattr(handler, "node_active", None))
     handler.headers_for(401, "application/json", 0)
     handler.send_header("WWW-Authenticate", 'Bearer realm="Dispatcher1C MCP"')
     handler.end_headers()
@@ -561,8 +559,11 @@ def invoke_tool(desk, access, params, version, modern):
                 if db.execute("SELECT 1 FROM archived_bases WHERE id=?",(base_id,)).fetchone():
                     raise mcp_access.Denied("Информационная база недоступна этому клиенту.")
         if os_tool:
-            active["via_tunnel"]=access.get("via_tunnel",False)
+            active.update(via_node=access.get("via_node",False), peer_id=access.get("peer_id"),
+                          node_active=access.get("node_active"))
             value=desk.os_management.call(active,name,args)
+            if active["via_node"] and "http_path" in value:
+                value["http_path"] = "/nodes/" + desk.nodes.id + value["http_path"]
         else:
             value = (call_tool(desk, active, name, args) if name in TOOLS
                      else desk.designer.call(active, name, args))
@@ -750,7 +751,8 @@ def handle_file(handler,control,access,identifier,query):
         name = "os_upload_chunk" if method == "POST" else "os_download_chunk"
         if not mcp_access.tool_enabled(active, name) or mcp_groups.scoped(active, name) is None:
             raise mcp_access.Denied("Токену не предоставлен доступ к передаче порций файла.")
-        active["via_tunnel"]=access.get("via_tunnel",False)
+        active.update(via_node=access.get("via_node",False), peer_id=access.get("peer_id"),
+                          node_active=access.get("node_active"))
         policy=desk.os_management.policy(active)
         params=parse_qs(query,strict_parsing=True,max_num_fields=2)
         if not params.keys()<={"offset","size"} or any(len(values)!=1 or not re.fullmatch(r"[0-9]{1,14}",values[0])

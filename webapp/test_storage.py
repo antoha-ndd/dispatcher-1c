@@ -42,6 +42,20 @@ class Storage(unittest.TestCase):
                 db.execute("INSERT INTO deliveries VALUES(?,?,?,?,0,0,0,'')",(job,str(path),"unused",delivery))
         return job,artifact,path
 
+    def test_partial_settings_keep_release_catalog_and_delivery(self):
+        source=str(self.root/"templates")
+        delivery=str(self.root/"delivery")
+        self.desk.post("/api/settings",dict(release_source=source,delivery=delivery))
+        self.desk.post("/api/settings",dict(dt_zip=False))
+        state=self.desk.state()
+        self.assertEqual((state["release_source"],state["delivery"]),(source,delivery))
+        self.desk.post("/api/settings",dict(delivery=""))
+        state=self.desk.state()
+        self.assertEqual((state["release_source"],state["delivery"]),(source,""))
+        with patch("engine.template_root",return_value=str(self.root)):
+            self.desk.post("/api/settings",dict(release_source=""))
+        self.assertEqual(self.desk.state()["release_source"],str(self.root))
+
     def test_registry_groups_preserve_membership_order_and_update_policy(self):
         terminal=self.desk.post("/api/registry/groups",{"name":"Ярославль"})["id"]
         first=self.desk.post("/api/registry/groups",{"name":"Екатеринбург"})["id"]

@@ -27,7 +27,7 @@ class MCPOS(unittest.TestCase):
             "operator":dict(roots={"exchange":{"rights":["read","write","replace","delete"]}},
                             commands=["sort_text"],diagnostics=True,process_list=True,
                             services={"EventLog":["status"]}),
-            "remote":dict(roots={"exchange":{"rights":["read"]}},tunnel=True),
+            "remote":dict(roots={"exchange":{"rights":["read"]}},nodes=True),
         }}
         self.save_profiles()
         self.owner=mcp_os.configure_token(self.desk.root,"operator","Operator")
@@ -53,12 +53,12 @@ class MCPOS(unittest.TestCase):
         return value.get("structuredContent",value)
 
     def test_scopes_and_files(self):
-        other=self.access(self.other,via_tunnel=True)
+        other=self.access(self.other,via_node=True)
         names={tool["name"] for tool in self.rpc("tools/list",other)["tools"]}
         self.assertIn("os_file_list",names)
         self.assertNotIn("os_upload_begin",names)
         self.assertNotIn("os_process_start",names)
-        local=self.access(self.owner,via_tunnel=True)
+        local=self.access(self.owner,via_node=True)
         self.call("os_capabilities",local,denied=True)
         for path in (r"..\other","a:secret","C:/other","NUL","folder."):
             self.call("os_file_mkdir",root="exchange",path=path,denied=True)
@@ -124,7 +124,7 @@ class MCPOS(unittest.TestCase):
             owner="No program",os_profile="runner",tools=["os_capabilities"])))
         self.assertFalse(self.call("os_capabilities",limited)["allow_any_program"])
         self.call(run,limited,program="python",confirm=True,denied=True)
-        self.call(run,dict(runner,via_tunnel=True),program="python",confirm=True,denied=True)
+        self.call(run,dict(runner,via_node=True),program="python",confirm=True,denied=True)
         tools={t["name"]:t for t in self.rpc("tools/list",runner)["tools"]}
         self.assertNotIn("os_process_start",tools)
         self.assertEqual(tools[run]["annotations"],dict(readOnlyHint=False,destructiveHint=True,openWorldHint=True))
@@ -141,8 +141,8 @@ class MCPOS(unittest.TestCase):
         self.call(run,runner,program="python",confirm=True,denied=True)
 
     def test_program_workspace_arguments_input_and_owner(self):
-        runner=self.program_token(roots={"jobs":{"rights":["read"]}},tunnel=True)
-        runner["via_tunnel"]=True
+        runner=self.program_token(roots={"jobs":{"rights":["read"]}},nodes=True)
+        runner["via_node"]=True
         folder=self.desk.root/"mcp-os"/"workspaces"/"jobs"/"папка с пробелами"
         folder.mkdir(parents=True)
         path=folder/"check file.py"

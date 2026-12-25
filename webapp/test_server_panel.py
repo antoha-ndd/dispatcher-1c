@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import base64
 from http.client import HTTPConnection
 from io import BytesIO
@@ -19,6 +20,22 @@ import server_panel
 import server_windows as windows
 
 
+@contextmanager
+def panel_listener(control):
+    from app import Handler, LocalServer
+    with LocalServer(("127.0.0.1", 0), Handler) as server:
+        server.control = control
+        server.desk = control.desk
+        server.hosts = {"localhost", "127.0.0.1:" + str(server.server_port)}
+        thread = threading.Thread(target=server.serve_forever, args=(.05,))
+        thread.start()
+        try:
+            yield server.server_address
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 @unittest.skipUnless(os.name == "nt", "Windows")
 class ServerPanelTests(unittest.TestCase):
     def setUp(self):
@@ -31,7 +48,7 @@ class ServerPanelTests(unittest.TestCase):
     def test_session_scope_and_expiry(self):
         token = self.panel.login(b"local")["session"]
         with self.assertRaises(server_panel.Locked):
-            self.panel.call(token, b"tunnel", "services", {})
+            self.panel.call(token, b"another-node", "services", {})
         session = self.panel.authorize(token, b"local")
         session.touched -= server_panel.SESSION_TTL + 1
         with self.assertRaises(server_panel.Locked):
@@ -105,13 +122,10 @@ class ServerPanelTests(unittest.TestCase):
         finally:
             _winapi.CloseHandle(handle)
 
-    def test_panel_listener_uses_only_panel_password(self):
-        from app import tunnel_listener
-        import mcp_tunnel
+    def test_panel_listener_checks_host_csrf_and_session(self):
         desk = SimpleNamespace(server_panel=self.panel, token="test-csrf", stopping=threading.Event())
         control = SimpleNamespace(desk=desk, startup_gate=None, request_lock=threading.Lock(), active_posts=0)
-        access = mcp_tunnel.PanelAccess("localhost", None)
-        with tunnel_listener(control, None, access) as address:
+        with panel_listener(control) as address:
             def post(action="login", *, password="", token="", csrf=desk.token, host="localhost", data=None):
                 headers = {"Content-Type": "application/json", "X-CSRF": csrf,
                            "Host": host, "X-Server-Session": token}
@@ -131,8 +145,7 @@ class ServerPanelTests(unittest.TestCase):
             status, state = post()
             self.assertEqual(status, 200)
             token = state["session"]
-            with self.assertRaises(server_panel.Locked):
-                self.panel.authorize(token, b"local")
+            self.panel.authorize(token, b"local")
             with patch.object(windows, "processes", return_value=[]), patch.object(windows, "services", return_value=[]):
                 for action in ("processes", "services"):
                     self.assertEqual(post(action)[0], 403)
@@ -143,20 +156,12 @@ class ServerPanelTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 terminal.assert_called_once()
                 self.assertEqual(post("terminal-stop", token=token, data={"id":result["id"]})[0], 200)
-            access.authorization = b"Basic ZGVtbzpkZW1v"
-            password = access.authorization.decode()
-            self.assertEqual(post()[0], 401)
-            self.assertEqual(post("processes", password=password, token=token)[0], 403)
-            self.assertEqual(post(password=password)[0], 200)
         self.assertEqual(control.active_posts, 0)
 
     def test_commander_uses_panel_access_only(self):
-        from app import tunnel_listener
-        import mcp_tunnel
         desk = SimpleNamespace(server_panel=self.panel, token="test-csrf", stopping=threading.Event())
         control = SimpleNamespace(desk=desk, startup_gate=None, request_lock=threading.Lock(), active_posts=0)
-        access = mcp_tunnel.PanelAccess("localhost", None)
-        with tunnel_listener(control, None, access) as address:
+        with panel_listener(control) as address:
             def post(action, *, password="", csrf=desk.token, host="localhost"):
                 headers = {"Host":host, "Content-Type":"application/json", "X-CSRF":csrf}
                 if password:
@@ -173,10 +178,6 @@ class ServerPanelTests(unittest.TestCase):
             self.assertEqual(post("list", csrf=""), 403)
             self.assertEqual(post("list", host="unknown.example"), 403)
             self.assertEqual(post("terminal-start"), 403)
-            access.authorization = b"Basic ZGVtbzpkZW1v"
-            self.assertEqual(post("list"), 401)
-            self.assertEqual(post("list", password=access.authorization.decode()), 200)
-            self.assertEqual(post("processes", password=access.authorization.decode()), 403)
         self.assertEqual(control.active_posts, 0)
         self.assertFalse(self.panel.sessions)
 

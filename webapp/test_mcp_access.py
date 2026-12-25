@@ -306,7 +306,7 @@ class MCPAccessTests(unittest.TestCase):
                 base_id=later, catalog="Probe", item_id=str(uuid4()), fields={"Description":"test"}, confirm=True))
             self.assertFalse(result.get("isError"), result)
             com.assert_called_once()
-        os_access = dict(access, via_tunnel=True)
+        os_access = dict(access, via_node=True)
         result = self.rpc(os_access, "tools/call", name="os_file_mkdir", arguments=dict(root="super", path="test"))
         self.assertFalse(result.get("isError"), result)
         self.desk.post("/api/mcp/tokens/revoke", dict(id=issued["id"]))

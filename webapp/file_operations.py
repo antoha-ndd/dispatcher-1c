@@ -97,7 +97,7 @@ class Operation:
             self.condition.notify_all()
 
     # One buffered chunk at most. Each HTTP request is bound to an exact byte
-    # offset. While paused, the sender waits without filling a tunnel socket.
+    # offset. While paused, the sender waits without filling the network buffer.
     def feed(self, offset, block):
         with self.condition:
             if self.action != "upload" or self.interrupt or not 0 < len(block) <= CHUNK:
@@ -139,12 +139,13 @@ class Operations:
         self.lock = threading.Lock()
         self.jobs = {}
 
-    def add(self, action, source, destination=""):
+    def add(self, action, source, destination="", *, peer=None):
         with self.lock:
             self._prune()
             if sum(job.finished is None for job in self.jobs.values()) >= 8:
                 raise ValueError("Уже выполняются 8 файловых операций. Дождитесь завершения одной из них.")
             job = Operation(action, source, destination)
+            job.peer = peer
             self.jobs[job.id] = job
             return job
 
@@ -155,16 +156,22 @@ class Operations:
             if i >= 20 or time.monotonic() - job.finished > 900:
                 del self.jobs[job.id]
 
-    def get(self, identifier):
+    def get(self, identifier, peer=None):
         with self.lock:
-            if identifier not in self.jobs:
+            if identifier not in self.jobs or self.jobs[identifier].peer != peer:
                 raise ValueError("Операция не найдена. Обновите список.")
             return self.jobs[identifier]
 
-    def snapshots(self):
+    def snapshots(self, peer=None):
         with self.lock:
             self._prune()
-            return [j.snapshot() for j in reversed(self.jobs.values())]
+            return [j.snapshot() for j in reversed(self.jobs.values()) if j.peer == peer]
+
+    def cancel_peer(self, peer):
+        with self.lock:
+            for job in self.jobs.values():
+                if job.peer == peer and job.finished is None:
+                    job.control("cancel")
 
     def shutdown(self):
         with self.lock:

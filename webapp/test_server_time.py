@@ -1,5 +1,6 @@
 """The browser must receive server wall times even for records stored in UTC."""
 from datetime import datetime, timezone
+from http.client import HTTPMessage
 import json
 from pathlib import Path
 import tempfile
@@ -21,10 +22,15 @@ class ServerTimeTests(unittest.TestCase):
         self.utc = self.local.astimezone(timezone.utc).isoformat()
 
     def get(self, path):
-        request = SimpleNamespace(path=path, server=SimpleNamespace(desk=self.desk),
-                                  check_host=lambda: True, headers={"X-CSRF": self.desk.token},
-                                  answer=lambda data: data)
-        return Handler.do_GET(request)
+        request = Handler.__new__(Handler)
+        request.path = path
+        request.command = "GET"
+        request.server = SimpleNamespace(desk=self.desk, hosts={"127.0.0.1:8791"})
+        request.headers = HTTPMessage()
+        request.headers["Host"] = "127.0.0.1:8791"
+        request.headers["X-CSRF"] = self.desk.token
+        request.answer = lambda data: data
+        return request.do_GET()
 
     def test_journal_history_and_retry_keep_server_time(self):
         base = self.desk.post("/api/bases", dict(name="Test", kind="file",

@@ -3,11 +3,11 @@
 // Only display preferences persist across sessions. Searches may contain paths.
 function preference(key, fallback, session=false) {
   try {
-    return JSON.parse((session ? sessionStorage : localStorage).getItem("dispatcher.ui."+key)) ?? fallback
+    return JSON.parse((session ? sessionStorage : localStorage).getItem("dispatcher.ui."+nodePrefix+key)) ?? fallback
   } catch { return fallback }
 }
 function rememberView(key,value,session=false) {
-  try { (session ? sessionStorage : localStorage).setItem("dispatcher.ui."+key,JSON.stringify(value)) }
+  try { (session ? sessionStorage : localStorage).setItem("dispatcher.ui."+nodePrefix+key,JSON.stringify(value)) }
   catch { /* private windows can disable storage */ }
 }
 function setupAppearance() {
@@ -151,17 +151,36 @@ const journalKeys=["action","search","since","until"]
 let journalQuery=""
 const foldedRuns=new Set()
 const expandedReasons=new Set()
+function journalQuickPeriods() {
+  const current=new URLSearchParams(journalQuery)
+  const today=state.server_now.slice(0,10)
+  const end=Date.parse(today+"T00:00:00Z")
+  const periods=[[0,"Весь период"],[1,"Сегодня"],[7,"7 дней"],[30,"30 дней"]]
+  return '<div class="journal-quick" role="group" aria-label="Быстрый период"><span class="journal-quick-label">Период</span>'+
+    periods.map(([days,label])=>{
+      const query=new URLSearchParams(current)
+      query.delete("since")
+      query.delete("until")
+      if (days) {
+        query.set("since",new Date(end-(days-1)*86400000).toISOString().slice(0,10))
+        query.set("until",today)
+      }
+      const active=days ? current.get("since")===query.get("since") && current.get("until")===today : !current.has("since") && !current.has("until")
+      return '<a class="filter-chip'+(active ? " active" : "")+'" href="'+journalRoute(jobsBaseId,jobsFilter,query)+'"'+(active ? ' aria-current="true"' : "")+'>'+label+'</a>'
+    }).join("")+'</div>'
+}
 function extraJournalFilters() {
   const criteria=new URLSearchParams(journalQuery)
   const field=(key,label,type)=>'<label>'+label+'<input class="filter" type="'+type+'" name="'+key+
     '" maxlength="200" value="'+esc(criteria.get(key))+'"></label>'
   const actions=new Set([...state.actions.map(a=>a.id),...state.jobs.map(j=>j.action),"import_backup","download_archive"])
   if (criteria.has("action")) actions.add(criteria.get("action"))
-  return '<form id="journal-query"><label>Операция<select class="filter" name="action"><option value="">Все операции</option>'+
+  const expanded=criteria.has("action") || criteria.has("since") || criteria.has("until")
+  return '<form id="journal-query"><label class="journal-search-field">Поиск по журналу<input class="filter" type="search" name="search" maxlength="200" placeholder="Операция, база или сообщение…" value="'+esc(criteria.get("search"))+'"></label>'+
+    '<button class="btn" type="submit">Найти</button><details class="journal-advanced"'+(expanded ? " open" : "")+'><summary>Дополнительные фильтры</summary><div class="journal-advanced-grid"><label>Операция<select class="filter" name="action"><option value="">Все операции</option>'+
     selectOptions([...actions].sort((a,b)=>actionName(a).localeCompare(actionName(b),"ru")).map(id=>({id})),
       criteria.get("action"),a=>actionName(a.id))+'</select></label>'+
-    field("since","С даты","date")+field("until","По дату","date")+field("search","Поиск по журналу","search")+
-    '<button class="btn" type="submit">Найти</button></form>'
+    field("since","С даты","date")+field("until","По дату","date")+'</div></details></form>'
 }
 function journalCriteria() {
   const query=new URLSearchParams()

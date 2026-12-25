@@ -44,12 +44,12 @@ import mcp_os
 import server_panel
 import mcp_techlog
 import mcp_server
+import nodes
 import mcp_groups
 import build_identity
 
 BUILD = build_identity.describe(mcp_server.tool_catalog())
 
-import mcp_tunnel
 import releases
 import release_update
 import application_schedule
@@ -273,7 +273,7 @@ class Desk:
             archive_storage.prepare(db)
             publications.prepare(db)
             mcp_access.prepare(db)
-            mcp_tunnel.prepare(db)
+            nodes.prepare(db)
             db.execute("""UPDATE mcp_tokens SET tools=(SELECT json_group_array(name) FROM (
                 SELECT DISTINCT CASE value WHEN 'unregister_infobase' THEN 'preview_infobase_unregistration'
                     ELSE value END name FROM json_each(mcp_tokens.tools)))
@@ -349,8 +349,8 @@ class Desk:
         self.rag_cleanup_at=0
         self.os_management=mcp_os.OSManager(self)
         self.server_panel=server_panel.Panel(self.root)
+        self.nodes=nodes.Nodes(self)
         self.techlog=mcp_techlog.TechLog(self)
-        self.mcp_tunnel=mcp_tunnel.Tunnel(self)
         self.finish_expiry()
         jobs_root = self.root / "jobs"
         for job_id in interrupted+cancelled:
@@ -552,7 +552,7 @@ class Desk:
                                   activity.status active_job_status,
                                   json_extract(transition.args,'$.source_version') update_from_version,
                                   json_extract(transition.args,'$.target_version') update_to_version,
-                                  recent.id last_job,recent.status last_status,recent.action last_action,copy.finished last_backup,
+                                  recent.id last_job,recent.status last_status,recent.action last_action,recent.message last_message,copy.finished last_backup,
                                   transfer.status last_backup_delivery
                                   FROM bases b LEFT JOIN pending_config p ON p.base_id=b.id
                                   JOIN registry_bases r ON r.base_id=b.id
@@ -1368,7 +1368,7 @@ class Desk:
         self.wake.set()
         return {"ids":jobs,"message":f"Заданий поставлено в очередь: {len(jobs)}."}
 
-    def post(self, url, data, *, guard=None):
+    def post(self, url, data, *, guard=None, node=None):
         if guard is None and url in ("/api/repositories/check","/api/repositories/locks"):
             return config_repositories.inspect(self,data,check=url.endswith("/check"))
         if guard is None and url=="/api/cluster":
@@ -1379,18 +1379,6 @@ class Desk:
             return mcp_server.token_details(self, clean(data.get("id",""),32))
         if url=="/api/remote-archives/catalog":
             return self.remote_archive_catalog(data,guard=guard)
-        tunnel_actions={
-            "/api/mcp/tunnel": self.mcp_tunnel.save,
-            "/api/mcp/tunnel/key": lambda _: self.mcp_tunnel.make_key(),
-            "/api/mcp/tunnel/fingerprint": self.mcp_tunnel.inspect_host,
-            "/api/mcp/tunnel/check": self.mcp_tunnel.check,
-            "/api/mcp/tunnel/disable": lambda _: self.mcp_tunnel.disable(),
-        }
-        if url in tunnel_actions:
-            try:
-                return tunnel_actions[url](data)
-            except mcp_tunnel.AgentError as exc:
-                raise ValueError(str(exc)) from exc
         if url in ("/api/mcp/tokens","/api/mcp/tokens/revoke"):
             with self.db() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -1398,7 +1386,13 @@ class Desk:
                     mcp_access.revoke(db,clean(data.get("id",""),32))
                     self.wake.set()
                     return {"ok":True}
-                return mcp_server.issue_token(self,db,data)
+                if node and not node.node_active():
+                    raise ValueError("Разрешение на управление отозвано.")
+                issued = mcp_server.issue_token(self,db,data)
+                if node:
+                    db.execute("UPDATE mcp_tokens SET node_peer=?,node_grant=? WHERE id=?",
+                               (node.node_id, node.node_grant, issued["id"]))
+                return issued
         if url=="/api/jobs/stop":
             return self.stop_job(data,guard=guard)
         if url=="/api/jobs/batch":
@@ -1792,14 +1786,19 @@ class Desk:
                     if type(count) is not int or not 0<=count<=999:
                         raise ValueError("Количество копий должно быть целым числом от 0 до 999.")
                     db.execute("UPDATE settings SET value=? WHERE key=?",(str(count),key))
-                src=clean(data.get("release_source","")) or engine.template_root()
-                delivery=clean(data.get("delivery",""))
-                if not Path(src).is_absolute() or (delivery and not delivery.startswith("rclone:") and not Path(delivery).is_absolute()):
-                    raise ValueError("Используйте абсолютный путь к каталогу или назначение rclone.")
-                previous=db.execute("SELECT value FROM settings WHERE key='release_source'").fetchone()[0]
-                if Path(previous)!=Path(src):
-                    db.execute("UPDATE packages SET available=0 WHERE origin='scan'")
-                db.executemany("UPDATE settings SET value=? WHERE key=?",[(src,"release_source"),(delivery,"delivery")])
+                if "release_source" in data:
+                    src=clean(data["release_source"]) or engine.template_root()
+                    if not Path(src).is_absolute():
+                        raise ValueError("Укажите абсолютный путь к каталогу шаблонов 1С.")
+                    previous=db.execute("SELECT value FROM settings WHERE key='release_source'").fetchone()[0]
+                    if Path(previous)!=Path(src):
+                        db.execute("UPDATE packages SET available=0 WHERE origin='scan'")
+                    db.execute("UPDATE settings SET value=? WHERE key='release_source'",(src,))
+                if "delivery" in data:
+                    delivery=clean(data["delivery"])
+                    if delivery and not delivery.startswith("rclone:") and not Path(delivery).is_absolute():
+                        raise ValueError("Используйте абсолютный путь к каталогу или назначение rclone.")
+                    db.execute("UPDATE settings SET value=? WHERE key='delivery'",(delivery,))
                 if "backup_root" in data:
                     value=clean(data["backup_root"],32767)
                     if value:
@@ -4149,6 +4148,7 @@ class Desk:
 
 
 class LocalServer(ThreadingHTTPServer):
+    request_queue_size=64
     allow_reuse_address=False
     daemon_threads=False
     startup_gate=None
@@ -4163,15 +4163,25 @@ class Handler(BaseHTTPRequestHandler):
     timeout=60
 
     def log_request(self,code="-",size="-"):
-        quiet=urlsplit(self.path).path in ("/api/state","/api/health","/api/mcp","/api/server/operations",
+        path=re.sub(r"^/nodes/[a-f0-9]{64}/", "/", urlsplit(self.path).path)
+        quiet=path in ("/api/state","/api/health","/api/nodes","/api/mcp","/api/server/operations",
             "/api/server/terminal-read","/api/server/terminal-send","/api/server/terminal-resize") or self.path.endswith("/log")
         if not quiet or code!=200:
             super().log_request(code,size)
 
-    def check_host(self):
-        if self.headers.get("Host") not in self.server.hosts:
+    def local_route(self):
+        if len(self.headers.get_all("Host", [])) != 1 or self.headers.get("Host") not in self.server.hosts:
             self.send_error(403)
             return False
+        if self.path.startswith("/nodes/"):
+            if getattr(self, "node_id", None):
+                self.answer({"error":"Транзит запрещён."},403)
+                return False
+            if self.command=="GET" and re.fullmatch(r"/nodes/[a-f0-9]{64}/",self.path):
+                self.path="/"
+            else:
+                self.server.desk.nodes.forward(self)
+                return False
         return True
 
     def headers_for(self,status,mime,size=None):
@@ -4215,7 +4225,7 @@ class Handler(BaseHTTPRequestHandler):
                 job_reports.wait_for_log(.2)
 
     def do_GET(self):
-        if not self.check_host():
+        if not self.local_route():
             return
         if urlsplit(self.path).path.startswith("/client/"):
             return web_client.forward(self)
@@ -4225,6 +4235,8 @@ class Handler(BaseHTTPRequestHandler):
             return mcp_server.handle(self)
         desk=self.server.desk
         try:
+            if url=="/api/nodes" and not getattr(self,"node_id",None):
+                return self.answer(desk.nodes.snapshot())
             if url=="/api/health":
                 health={"application":"dispatcher-1c","version":VERSION,"build":BUILD}
                 stage=parse_qs(address.query).get("update",[""])[0]
@@ -4257,11 +4269,9 @@ class Handler(BaseHTTPRequestHandler):
                 clients=platform_ops.thin_clients(root)
                 job_reports.server_times(clients,"saved")
                 return self.answer(dict(directory=str(root),clients=clients))
-            if url in ("/api/mcp","/api/mcp/tunnel"):
+            if url=="/api/mcp":
                 if not hmac.compare_digest(self.headers.get("X-CSRF","").encode("utf-8"),desk.token.encode("ascii")):
                     return self.answer({"error":"Обновите страницу для подтверждения запроса."},403)
-                if url=="/api/mcp/tunnel":
-                    return self.answer(desk.mcp_tunnel.snapshot())
                 before=parse_qs(address.query,keep_blank_values=True).get("before",[None])[0]
                 with desk.db() as db:
                     snapshot=mcp_access.snapshot(db,before)
@@ -4339,7 +4349,7 @@ class Handler(BaseHTTPRequestHandler):
             files.update({"/app.js":files["/static/app.js"],"/style.css":files["/static/style.css"]})
             files.update({"/update-settings.js":("update-settings.js","text/javascript"),
                           "/update-settings.css":("update-settings.css","text/css")})
-            files["/mcp-tunnel.js"]=("mcp-tunnel.js","text/javascript")
+            files["/nodes.js"]=("nodes.js","text/javascript")
             if url not in files:
                 return self.answer({"error":"Не найдено."},404)
             name,mime=files[url]
@@ -4353,7 +4363,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        if not self.check_host():
+        if not self.local_route():
             return
         if urlsplit(self.path).path.startswith("/client/"):
             return web_client.forward(self)
@@ -4412,6 +4422,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer({"ok":True})
                 control.active_posts+=1
             try:
+                if path.startswith("/api/nodes/") and not getattr(self,"node_id",None):
+                    return self.answer(desk.nodes.action(path.removeprefix("/api/nodes/"),data))
+                if path == "/api/mcp/tokens" and getattr(self,"node_id",None):
+                    return self.answer(desk.post(path,data,node=self))
                 self.answer(desk.post(path,data))
             finally:
                 with control.request_lock:
@@ -4420,80 +4434,11 @@ class Handler(BaseHTTPRequestHandler):
             self.answer({"error":str(exc)},400)
 
     def do_DELETE(self):
-        if not self.check_host():
+        if not self.local_route():
             return
         if mcp_server.is_path(urlsplit(self.path).path):
             return mcp_server.handle(self)
         self.send_error(501)
-
-
-class TunnelHandler(BaseHTTPRequestHandler):
-    server_version=Handler.server_version
-    timeout=Handler.timeout
-    headers_for=Handler.headers_for
-    answer=Handler.answer
-
-    def request_mcp(self):
-        if not mcp_server.is_path(urlsplit(self.path).path):
-            return self.answer({"error":"Не найдено."},404)
-        return mcp_server.handle(self)
-
-    do_GET=request_mcp
-    do_POST=request_mcp
-    do_DELETE=request_mcp
-
-    def log_request(self,code="-",size="-"):
-        # The MCP journal records authorized operations and their results.
-        pass
-
-
-class TunnelServer(LocalServer):
-    daemon_threads=True
-
-
-class PanelTunnelHandler(Handler):
-    def check_host(self):
-        hosts=self.headers.get_all("Host",[])
-        if len(hosts)!=1 or not hosts[0].strip():
-            self.send_error(403)
-            return False
-        if mcp_server.is_path(urlsplit(self.path).path):
-            self.send_error(404)
-            return False
-        access=self.server.panel_access
-        expected=access.authorization
-        self.checked_panel_auth=expected
-        if expected is None:
-            if mcp_tunnel.panel_host_allowed(hosts[0].strip(),access.host):
-                return True
-            self.send_error(403)
-            return False
-        authorization=self.headers.get_all("Authorization",[])
-        if len(authorization)==1 and hmac.compare_digest(authorization[0].encode("utf-8"),expected):
-            return True
-        self.headers_for(401,"text/plain",0)
-        self.send_header("WWW-Authenticate",'Basic realm="Dispatcher1C SSH"')
-        self.end_headers()
-        return False
-
-
-@contextmanager
-def tunnel_listener(control,origins,panel_access=None):
-    handler=TunnelHandler if origins is not None else PanelTunnelHandler
-    with TunnelServer((mcp_tunnel.LOOPBACK,0),handler) as server:
-        server.control=control
-        server.desk=control.desk
-        if origins is not None:
-            server.mcp_origins=origins
-        else:
-            server.panel_access=panel_access
-        worker=threading.Thread(target=server.serve_forever,args=(.15,),daemon=True)
-        worker.start()
-        try:
-            yield server.server_address
-        finally:
-            server.shutdown()
-            worker.join()
 
 
 def main():
@@ -4554,11 +4499,6 @@ def main():
                             server.desk.wake.set()
                         server.shutdown()
                         return
-            def tunnel_worker():
-                server.desk.mcp_tunnel.run(
-                    lambda origins: tunnel_listener(server,origins),
-                    lambda access: tunnel_listener(server,None,access))
-
             def os_worker():
                 while not server.desk.stopping.wait(10):
                     try:
@@ -4568,7 +4508,7 @@ def main():
                         print("Не удалось очистить ресурсы MCP ОС.",file=sys.stderr,flush=True)
 
             workers=[threading.Thread(target=start_worker,args=(fn,),daemon=True)
-                     for fn in (server.desk.worker,server.desk.delivery_worker,tunnel_worker,os_worker,
+                     for fn in (server.desk.worker,server.desk.delivery_worker,partial(server.desk.nodes.start,server),os_worker,
                                 server.desk.cleanup_worker,lambda: application_schedule.worker(server,APP_DIR))]
             for worker in workers:
                 worker.start()
@@ -4597,7 +4537,7 @@ def main():
                 server.serve_forever()
             finally:
                 server.desk.stopping.set()
-                server.desk.mcp_tunnel.close()
+                server.desk.nodes.close()
                 server.desk.delivery_stop.requested.set()
                 server.desk.wake.set()
                 server.desk.designer.reap(shutdown=True)

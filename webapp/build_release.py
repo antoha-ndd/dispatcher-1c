@@ -24,10 +24,10 @@ WEBSOCKETS_WHEEL = "websockets-16.0-py3-none-any.whl"
 FILES=("designer_metadata.py","designer_repository.py","designer_roles.py","code_rag.py","mcp_users.py",
        "designer_metadata.md","designer_repository.md","mcp_users.md","mcp_development.md",
        "cluster_admin.py","cluster_commands.py","file_operations.py","server_panel.py","server_windows.py","server_files.py","web_client.py","README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","work_cleanup.py","bsp_monitor.py","com_bridge.py","com_worker.ps1","mcp_server.py","mcp_data.py",
-       "mcp_access.py","mcp_groups.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_tunnel.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
+       "nodes.py","node_rpc.py","mcp_access.py","mcp_groups.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
        "update_policy.py","config_repositories.py","repository_locks.py","maintenance.py","platform_ops.py","thin_archives.py","publications.py","web_server_config.py","server_profiles.py","sql_profiles.py","registry.py",
        "releases.py","startup.py","launch.py","shadow.ps1","start.cmd","cloud-config.cmd","dispatcher.cmd","cli.py",
-       "archive_storage.py","application_schedule.py","release_update.py","windows_service.py","ssh_http_relay.py",
+       "archive_storage.py","application_schedule.py","release_update.py","windows_service.py",
        "server_terminal.py","mcp_v8unpack.py","v8container.py","v8prefix.py","v8worker.py")
 AGENT_WHEELS = {
     "v8unpack-1.2.13-py3-none-any.whl": "4977575013c9a68d7a37c5d1efccf14b1fe7c43ed3acd793d30d7f0365a941f4",
@@ -168,7 +168,6 @@ def build(runtime, rclone, dest, supplied_wheels=None, *, allow_dirty=False, wix
     print(f"{target}\nSHA-256 {digest}")
     if wix_dir is not None:
         build_installer(target, wix_dir.resolve())
-    build_relay(dest, supplied_wheels, allow_dirty)
 
 
 def write_checksum(target):
@@ -183,33 +182,6 @@ def write_checksum(target):
     finally:
         pending.unlink(missing_ok=True)
     return digest
-
-
-def build_relay(dest, supplied_wheels, allow_dirty):
-    suffix = "-dev" if allow_dirty else ""
-    target = dest / f"Dispatcher1C-SSH-HTTP-Relay-{VERSION}{suffix}.pyz"
-    temp = target.with_suffix(".partial")
-    try:
-        wheel = WEBSOCKETS_WHEEL
-        with (
-            agent_wheel(wheel, AGENT_WHEELS[wheel], supplied_wheels) as source,
-            zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as archive,
-        ):
-            main = zipfile.ZipInfo("__main__.py", date_time=(2026,12,8,0,0,0))
-            archive.writestr(main, (ROOT / "ssh_http_relay.py").read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-            for name in NOTICES:
-                archive.writestr(zipfile.ZipInfo(name, date_time=main.date_time),
-                                 (ROOT.parent / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-            for entry in source.infolist():
-                if not entry.is_dir():
-                    archive.writestr(entry, source.read(entry), compress_type=zipfile.ZIP_DEFLATED)
-        with zipfile.ZipFile(temp) as archive:
-            if archive.testzip() is not None:
-                raise ValueError("Ошибка проверки архива HTTP-шлюза.")
-        temp.replace(target)
-    finally:
-        temp.unlink(missing_ok=True)
-    print(f"{target}\nSHA-256 {write_checksum(target)}")
 
 
 def installer_file_list(payload, output):

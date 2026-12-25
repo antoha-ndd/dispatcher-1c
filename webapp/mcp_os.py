@@ -120,7 +120,7 @@ def validate_policy(data, profile):
             raise ValueError("Для запуска PowerShell разрешите чтение каталога и укажите run_scripts.")
         roots[alias]={"path":directory,"rights":tuple(rights),"run_scripts":run_scripts}
     flags={}
-    for flag in ("diagnostics","process_list","tunnel","allow_any_program"):
+    for flag in ("diagnostics","process_list","nodes","allow_any_program"):
         flags[flag]=profile.get(flag,False)
         if type(flags[flag]) is not bool:
             raise ValueError("Проверьте параметры профиля ОС.")
@@ -419,7 +419,7 @@ class OSManager:
     def policy(self, access):
         if access.get("super_access"):
             return dict(
-                diagnostics=True, process_list=True, tunnel=True, allow_any_program=True, commands=list(COMMANDS),
+                diagnostics=True, process_list=True, nodes=True, allow_any_program=True, commands=list(COMMANDS),
                 roots={"super": {"path": self.files.base/"workspaces"/"_super", "rights": OS_RIGHTS, "run_scripts": True}},
                 services={"*": SERVICE_ACTIONS},
             )
@@ -430,7 +430,7 @@ class OSManager:
         policy=policy_for(self.desk.root,name)
         if policy["fingerprint"]!=fingerprint:
             raise mcp_access.Denied("Профиль ОС изменился. Выпустите новый токен.")
-        if access.get("via_tunnel") and not policy["tunnel"]:
+        if access.get("via_node") and not policy["nodes"]:
             raise mcp_access.Denied("Профиль ОС доступен только на сервере Диспетчера.")
         if not mcp_access.tool_enabled(access,PROGRAM_START,explicit=True):
             policy["allow_any_program"]=False
@@ -474,6 +474,13 @@ class OSManager:
                 if process.finished and (process.owner not in allowed or time.monotonic()-process.finished>900):
                     del self.processes[identifier]
 
+    def cancel_peer(self, peer):
+        self.files.cancel_peer(peer)
+        with self.lock:
+            for process in self.processes.values():
+                if getattr(process, "peer", None) == peer:
+                    process.stop.set()
+
     def close(self):
         self.files.close()
         with self.lock:
@@ -488,7 +495,7 @@ class OSManager:
             raise mcp_access.Denied("Профиль не разрешает запуск этой команды.")
         timeout=files.number(timeout,1,600)
         process=Process(access["id"],command,timeout,COMMANDS[command])
-        identifier=self.start_process(process,self.files.staging())
+        identifier=self.start_process(process,self.files.staging(),access)
         return dict(id=identifier,**process.status())
 
     def start_program(self, access, policy, program, confirm, arguments=None, root="", cwd="", sha256="",
@@ -515,11 +522,15 @@ class OSManager:
                 if hashlib.file_digest(stream,"sha256").hexdigest()!=sha256.lower():
                     raise ValueError("SHA-256 программы или сценария не совпадает.")
         process=Process(access["id"],PROGRAM_START,timeout,launch)
-        identifier=self.start_process(process,directory or path.parent)
+        identifier=self.start_process(process,directory or path.parent,access)
         return dict(id=identifier,program=str(path),**process.status())
 
-    def start_process(self, process, cwd):
+    def start_process(self, process, cwd, access=None):
         with self.lock:
+            if access and access.get("peer_id"):
+                if not access["node_active"]():
+                    raise mcp_access.Denied("Связь прервана.")
+                process.peer = access["peer_id"]
             active=[item for item in self.processes.values() if not item.done.is_set()]
             if len(self.processes)>=32:
                 expired = next((key for key, item in self.processes.items()
@@ -550,7 +561,7 @@ class OSManager:
                 process=Process(access["id"],"powershell_script",timeout,(scripts.POWER_SHELL,scripts.command(scripts.RUN),False),
                                 env=scripts.environment(temporary,parameters), temporary=temporary,
                                 script=dict(root=root,path=path,sha256=sha256.lower()))
-                identifier=self.start_process(process,filename.parent)
+                identifier=self.start_process(process,filename.parent,access)
             except BaseException:
                 copy.close()
                 temporary.unlink(missing_ok=True)
@@ -564,7 +575,7 @@ class OSManager:
             identifier=args["id"]
             with self.lock:
                 process=self.processes.get(identifier)
-                if not process or process.owner!=access["id"] or process.script is None:
+                if not process or process.owner!=access["id"] or getattr(process,"peer",None)!=access.get("peer_id") or process.script is None:
                     raise mcp_access.Denied("Запуск сценария недоступен этому токену.")
             scripts.executable_root(policy,process.script["root"])
             if name=="os_script_stop":
@@ -587,7 +598,7 @@ class OSManager:
     def owned_process(self, access, policy, identifier):
         with self.lock:
             process=self.processes.get(identifier) if isinstance(identifier,str) else None
-            if not process or process.owner!=access["id"] or not (
+            if not process or process.owner!=access["id"] or getattr(process,"peer",None)!=access.get("peer_id") or not (
                     process.command in policy["commands"] or process.command==PROGRAM_START and policy["allow_any_program"]):
                 raise mcp_access.Denied("Процесс недоступен этому токену.")
             return process

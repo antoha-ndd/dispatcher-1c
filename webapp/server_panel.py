@@ -2,7 +2,6 @@
 import base64
 from dataclasses import dataclass
 from datetime import datetime
-import hashlib
 import hmac
 import json
 import os
@@ -57,6 +56,13 @@ class Panel:
         with self.lock:
             for key, session in list(self.sessions.items()):
                 if shutdown or time.monotonic() - session.touched > SESSION_TTL:
+                    self.sessions.pop(key).close()
+
+    def close_peer(self, peer):
+        self.operations.cancel_peer(peer)
+        with self.lock:
+            for key, session in list(self.sessions.items()):
+                if session.scope == peer.encode():
                     self.sessions.pop(key).close()
 
     def login(self, scope):
@@ -127,7 +133,8 @@ class Panel:
         if action in FILE_ACTIONS:
             if action in FILE_CHANGES:
                 self.audit(action, data)
-                job = self.operations.add(action, data["path"], data.get("destination", ""))
+                job = self.operations.add(action, data["path"], data.get("destination", ""),
+                                          peer=None if scope == b"local" else scope.decode())
                 with self.operations.track(job):
                     if action in ("mkdir", "create", "write"):
                         job.measure(1, 1, "items")
@@ -160,7 +167,7 @@ class Panel:
         raise ValueError("Неизвестная команда сервера.")
 
 
-def start_operation(panel, control, data, check_access):
+def start_operation(panel, control, data, check_access, peer=None):
     action = data["action"]
     items = data["items"]
     if action not in ("upload", "copy", "move", "delete") or not isinstance(items, list) or not items:
@@ -178,7 +185,7 @@ def start_operation(panel, control, data, check_access):
         first = targets[0][0]
         if any(path.parent != first.parent for path, _, _ in targets):
             raise ValueError("Выберите одну папку для загрузки.")
-        job = panel.operations.add(action, first.name, first.parent)
+        job = panel.operations.add(action, first.name, first.parent, peer=peer)
         job.measure(sum(size for _, size, _ in targets), len(targets))
 
         def work():
@@ -196,7 +203,7 @@ def start_operation(panel, control, data, check_access):
             paths.append((path, item["revision"], folder / path.name if folder else None))
         if any(path.parent != paths[0][0].parent for path, _, _ in paths):
             raise ValueError("Выберите объекты в одной папке.")
-        job = panel.operations.add(action, paths[0][0], folder or "")
+        job = panel.operations.add(action, paths[0][0], folder or "", peer=peer)
 
         def work():
             check_access()
@@ -227,7 +234,7 @@ def download(handler, panel, form, check_access):
         dict(path=form["path"][0], revision=form["revision"][0])]
     if not isinstance(items, list) or not items:
         raise ValueError("Выберите объекты для скачивания.")
-    job = panel.operations.add("download", items[0]["path"])
+    job = panel.operations.add("download", items[0]["path"], peer=getattr(handler, "node_id", None))
     sent = False
     try:
         with panel.operations.track(job):
@@ -248,8 +255,12 @@ def download(handler, panel, form, check_access):
                 handler.end_headers()
                 sent = True
                 job.interrupt = lambda: handler.connection.shutdown(socket.SHUT_RDWR)
-                files.write_archive(ChunkedArchive(handler.wfile), entries, job)
-                handler.wfile.write(b"0\r\n\r\n")
+                if getattr(handler, "node_id", None):
+                    # Only the workstation talking to the browser applies HTTP framing.
+                    files.write_archive(handler.wfile, entries, job)
+                else:
+                    files.write_archive(ChunkedArchive(handler.wfile), entries, job)
+                    handler.wfile.write(b"0\r\n\r\n")
             else:
                 path, _, st = entries[0]
                 with path.open("rb") as stream:
@@ -265,6 +276,8 @@ def download(handler, panel, form, check_access):
     except (OSError, ValueError):
         if not sent:
             raise
+        if getattr(handler, "node_id", None):
+            handler.wfile.shutdown()
         # A truncated attachment must not be followed by a JSON response.
         handler.close_connection = True
 
@@ -272,11 +285,7 @@ def download(handler, panel, form, check_access):
 def handle(handler, control, action):
     desk = control.desk
     panel = desk.server_panel
-    access = getattr(handler.server, "panel_access", None)
-    tunnel = access is not None
-    # PanelTunnelHandler has already applied the configured web login policy.
-    # Keep the exact policy checked for this request, even if it changes mid-read.
-    panel_auth = handler.checked_panel_auth if tunnel else None
+    peer = getattr(handler, "node_id", None)
     with control.request_lock:
         if desk.stopping.is_set():
             return handler.answer({"error": "Диспетчер завершает работу."}, 503)
@@ -298,15 +307,15 @@ def handle(handler, control, action):
             if not hmac.compare_digest(csrf.encode(), desk.token.encode()):
                 raise Locked("Обновите страницу для подтверждения запроса.")
             def check_access():
-                if tunnel and access.authorization != panel_auth:
-                    raise Locked("Доступ к веб-панели изменился. Обновите страницу.")
+                if peer and not handler.node_active():
+                    raise Locked("Связь с диспетчером прервана.")
 
             if action == "download":
                 return download(handler, panel, form, check_access)
             if action == "upload-part":
                 if mime != "application/octet-stream" or not 0 < size <= CHUNK:
                     raise ValueError("Проверьте размер и формат блока.")
-                job = panel.operations.get(headers.get("X-Operation"))
+                job = panel.operations.get(headers.get("X-Operation"), peer)
                 block = handler.rfile.read(size)
                 if len(block) != size:
                     raise ValueError("Передача блока прервалась.")
@@ -317,7 +326,7 @@ def handle(handler, control, action):
                     raise ValueError("Ожидается файл.")
                 path = unquote(headers["X-File-Path"] or "")
                 panel.audit(action, {"path": path})
-                with panel.operations.track(panel.operations.add(action, path)) as job:
+                with panel.operations.track(panel.operations.add(action, path, peer=peer)) as job:
                     job.measure(size, 1)
                     job.interrupt = lambda: handler.connection.shutdown(socket.SHUT_RD)
                     result = files.upload(path, handler.rfile, size, headers.get("X-Revision"), check_access, job)
@@ -331,16 +340,14 @@ def handle(handler, control, action):
                     raise ValueError("Ожидается объект JSON.")
                 check_access()
                 if action == "operations":
-                    result = {"operations": panel.operations.snapshots()}
+                    result = {"operations": panel.operations.snapshots(peer)}
                 elif action == "operation-control":
-                    job = panel.operations.get(data["id"])
+                    job = panel.operations.get(data["id"], peer)
                     result = job.control(data["command"])
                 elif action == "operation-start":
-                    result = start_operation(panel, control, data, check_access)
+                    result = start_operation(panel, control, data, check_access, peer)
                 else:
-                    scope = b"local"
-                    if tunnel:
-                        scope = hashlib.sha256(panel_auth).digest() if panel_auth else b"tunnel"
+                    scope = peer.encode() if peer else b"local"
                     result = panel.call(token, scope, action, data)
         except Locked as exc:
             return handler.answer({"error": str(exc)}, 403)

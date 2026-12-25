@@ -32,6 +32,7 @@ const icons = {
   up: '<path d="m6 11 6-6 6 6M12 5v14"/>',
   down: '<path d="m6 13 6 6 6-6M12 5v14"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
+  nodes: '<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4H5v3m7-3h7v3"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/>',
   server:
     '<rect x="3" y="3" width="18" height="7" rx="1.5"/><rect x="3" y="14" width="18" height="7" rx="1.5"/><path d="M7 6.5h1m-1 11h1"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
@@ -45,6 +46,13 @@ const routes = {
   mcp: "MCP",
   cluster: "Кластеры 1С",
   server: "Сервер",
+  nodes: "Связи",
+  settings: "Настройки",
+}
+const mobileRoutes = {
+  bases: "Базы",
+  jobs: "Журнал",
+  schedules: "Расписание",
   settings: "Настройки",
 }
 const statuses = {
@@ -96,7 +104,7 @@ let state = null,
   modalGeneration = 0,
   pending = false
 let noticeTimer
-const deliveryDismissKey = "dispatcher.delivery-dismissed"
+const deliveryDismissKey = "dispatcher.delivery-dismissed"+nodePrefix
 let dismissedDeliveries = readDismissedDeliveries()
 let newestRefresh = 0
 let mcpState = null
@@ -175,7 +183,7 @@ async function api(path, body, csrf = state?.token || "") {
     })
   let response
   try {
-    response = await fetch(path, options)
+    response = await fetch(nodePrefix+path, options)
   } catch {
     throw new Error("Связь с диспетчером прервалась. Проверьте, что локальный сервер запущен.")
   }
@@ -290,6 +298,12 @@ function empty(icon, title, subtitle = "", actions = "") {
     "</div>"
   )
 }
+function skeleton(label = "Загрузка рабочего пространства…", rows = 5) {
+  return '<div class="loading-skeleton" role="status"><span class="sr-only">'+esc(label)+'</span>'+
+    '<div class="skeleton-layout" aria-hidden="true"><div class="skeleton-heading"><i></i><i></i></div>'+
+    '<div class="skeleton-rows">'+Array.from({length:rows},()=>'<div class="skeleton-row"><i></i><i></i><i></i><i></i></div>').join("")+
+    '</div></div></div>'
+}
 function panel(title, body, extra = "", count = null) {
   return (
     '<section class="panel"><div class="panelhead"><div class="inline"><h2>' +
@@ -394,21 +408,22 @@ function jobsTable(jobs) {
   if (!jobs.length)
     return empty("jobs", "Операций пока нет", "Здесь появятся состояние, время и результат каждого запуска.")
   return table(
-    ["Операция", "База", "Создано", "Начало", "Длительность", "Состояние", "Действия"],
+    ["Операция и база", "Создано", "Длительность", "Состояние", "Результат"],
     jobRows(jobs,j => ({
       attrs: ' class="report-row" data-report-id="' + esc(j.id) + '"',
-      cells: ['<strong>'+esc(actionName(j.action))+'</strong>'+
+      cells: ['<div class="job-operation"><strong>'+esc(actionName(j.action))+'</strong>'+
+        '<span class="sub job-base">'+esc(j.base_name)+'</span>'+
         (scheduleStepLabel(j) ? '<small class="sub">'+esc(scheduleStepLabel(j))+'</small>' : "")+
         (j.status==="queued" && j.retry_at ? '<small class="sub">Повтор с '+esc(date(j.retry_at,true))+'</small>' : "")+
-        (j.source_version && j.target_version ? '<small class="sub">'+esc(j.source_version+" → "+j.target_version)+'</small>' : "")+jobReason(j),
-        esc(j.base_name), esc(date(j.created)), esc(date(j.started,true)),duration(j),
+        (j.source_version && j.target_version ? '<small class="sub">'+esc(j.source_version+" → "+j.target_version)+'</small>' : "")+jobReason(j)+'</div>',
+        '<span class="job-time">'+esc(date(j.created))+'</span>', '<span class="job-duration">'+duration(j)+'</span>',
         (j.status==="running" && j.stop_requested ? '<span class="badge wait">Остановка</span>' : badge(j.status))+
         (["send_archives","download_archive","restore"].includes(j.action) ?
           '<div class="archive-progress" data-transfer-progress>'+archiveProgress(j)+'</div>' : ""),
         '<div class="rowtools">'+
         (j.status==="queued" ? '<button class="btn subtle" aria-label="'+esc(cancelLabel(j))+'" data-cmd="cancel-job" data-id="'+esc(j.id)+'">Отменить</button>' : "")+
         (j.status==="running" && !j.stop_requested ? btn("Остановить","stop-job","stop","danger",j.id) : "")+
-        iconBtn("Открыть отчёт","report","report",j.id)+'</div>'],
+        '<button type="button" class="btn report-link" aria-label="Открыть отчёт" data-cmd="report" data-id="'+esc(j.id)+'">'+ico("report")+'<span>Отчёт</span></button></div>'],
     })),
     "", "journal-table",
   )
@@ -432,12 +447,24 @@ const registryScopes = {
     Boolean(b.its_release_version) && b.its_release_steps!==0},
   selected: {match:b=>selectedBaseIds.has(b.id)},
 }
+function nextMaintenance() {
+  const upcoming=scheduleEntries().filter(item=>item.enabled && item.next_run)
+    .sort((a,b)=>a.next_run.localeCompare(b.next_run))[0]
+  if (!upcoming) return {value:"Не запланировано",meta:"Открыть расписание"}
+  const count=upcoming.base_ids.length
+  return {value:date(upcoming.next_run),meta:(upcoming.name || upcoming.actions.map(scheduleActionName).join(" → "))+" · баз: "+count}
+}
 function registryOverview() {
-  return Object.entries(registryScopes).filter(([,scope])=>scope.label).map(([key,scope])=>
+  const descriptions={all:"Весь реестр",active:"Активные операции",attention:"Ошибки и предупреждения",updates:"Доступны релизы ИТС"}
+  const filters=Object.entries(registryScopes).filter(([,scope])=>scope.label).map(([key,scope])=>
     '<button type="button" class="scope-tile scope-'+key+'" data-cmd="registry-scope" data-id="'+key+
     '" aria-pressed="'+(registryScope===key)+'"><span class="scope-icon">'+ico(scope.icon)+'</span>'+
-    '<span class="scope-label">'+scope.label+'</span><span class="scope-value">'+
+    '<span class="scope-copy"><span class="scope-label">'+scope.label+'</span><span class="scope-meta">'+descriptions[key]+'</span></span><span class="scope-value">'+
     state.bases.filter(scope.match).length+'</span></button>').join("")
+  const upcoming=nextMaintenance()
+  return filters+'<a class="scope-tile scope-maintenance" href="#schedules"><span class="scope-icon">'+ico("time")+'</span>'+
+    '<span class="scope-copy"><span class="scope-label">Ближайшее окно обслуживания</span><strong class="scope-time">'+esc(upcoming.value)+'</strong>'+
+    '<span class="scope-meta">'+esc(upcoming.meta)+'</span></span></a>'
 }
 function baseStatus(b) {
   const active = b.active_job_status
@@ -450,13 +477,17 @@ function baseStatus(b) {
   if (state.duplicate_targets?.[b.id]) notes.push("Дубликат ИБ · общая очередь")
   if (state.creating_targets?.[b.id]) notes.push("Создание не завершено")
   if (active && (jobFailed({status:b.last_status}) || b.last_status==="warning")) notes.push(result)
-  if (!active && b.last_job && (jobFailed({status:b.last_status}) || b.last_status==="warning"))
-    notes.push(esc(actionName(b.last_action)))
+  if (!active && b.last_job && (jobFailed({status:b.last_status}) || b.last_status==="warning")) {
+    const reason=b.last_message ? " · "+String(b.last_message).split("\n")[0].slice(0,120) : ""
+    notes.push(esc(actionName(b.last_action)+reason))
+  }
   if (b.last_backup_delivery==="error") notes.push("Ошибка доставки копии")
   if (b.pending_config) notes.push("Конфигурация ожидает применения")
+  const recovery=!active && b.last_job && jobFailed({status:b.last_status}) ?
+    '<button type="button" class="textbtn base-report-link" data-cmd="report" data-id="'+esc(b.last_job)+'">'+ico("report")+'Открыть отчёт</button>' : ""
   return (status || '<span class="sub">Нет операций</span>')+
     (transfer ? '<div class="archive-progress" data-base-progress="'+esc(transfer.id)+'">'+archiveProgress(transfer)+'</div>' : "")+
-    notes.map(note=>'<span class="sub status-note">'+note+'</span>').join("")
+    notes.map(note=>'<span class="sub status-note">'+note+'</span>').join("")+recovery
 }
 function baseOverview(b) {
   const field=(label,value)=>'<div><dt>'+label+'</dt><dd>'+value+'</dd></div>'
@@ -587,7 +618,7 @@ function webClientLinks(base) {
   if (!address || !/^https?:\/\//i.test(address)) return ""
   const link='class="btn" target="_blank" rel="noopener noreferrer"'
   return '<a '+link+' href="'+esc(address)+'">'+ico("server")+'Открыть 1С напрямую</a>'+
-    '<a '+link+' href="/client/'+encodeURIComponent(base.id)+'/">'+ico("server")+'Открыть через Диспетчер</a>'
+    (nodeId ? "" : '<a '+link+' href="/client/'+encodeURIComponent(base.id)+'/">'+ico("server")+'Открыть через Диспетчер</a>')
 }
 function baseActionMenu(base) {
   return '<div class="base-menu base-action-list" id="row-menu" popover role="group" aria-label="'+esc("Действия базы «"+base.name+"»")+'">'+
@@ -770,8 +801,8 @@ function basesPage() {
       btn("Импорт из 1С", "import", "download") +
         btn("Добавить базу", "base", "add", "primary"),
     ) +
+    '<section id="registry-overview" class="scope-grid operation-strip" aria-label="Сводка состояния баз">'+registryOverview()+'</section>'+
     '<section class="panel registry-panel" data-density="'+registryView.density+'" aria-label="Реестр баз">'+
-    '<div id="registry-overview" class="scope-grid" role="group" aria-label="Базы по состоянию">'+registryOverview()+'</div>'+
     '<div class="registry-header">'+searchField()+
       '<div class="registry-result"><span id="registry-visible" class="sub" role="status"></span>'+
       '<button type="button" class="textbtn" id="registry-clear" data-cmd="registry-reset" hidden>Сбросить</button></div>'+
@@ -862,7 +893,7 @@ function journalResults() {
   const first = jobsBaseId || jobsFilter || journalQuery ? baseJournal : {jobs:state.jobs,total:state.jobs_total ?? state.jobs.length}
   const rows = current?.jobs || first?.jobs || []
   const total = first?.total ?? rows.length
-  const content = !first ? '<p class="loading" role="status">Загрузка операций…</p>' :
+  const content = !first ? skeleton("Загрузка операций…", 6) :
     first?.error ? empty("jobs","Не удалось загрузить журнал",first.error,btn("Повторить","refresh","refresh")) :
     rows.length || !(jobsFilter || journalQuery || jobsBaseId) ? jobsTable(rows) : empty("jobs","Нет подходящих операций","Выберите другое состояние.")
   const pagination = (current ? btn("Новее","history-newer","up") : "") +
@@ -886,7 +917,7 @@ function jobsPage() {
       (jobsBaseId || jobsFilter || journalQuery ? '<a class="btn" href="#jobs">Все операции</a>' : "")) +
     panel(
       name ? "История запусков · "+name : "История запусков",
-      filters+'<div id="journal-results">'+results.html+'</div>',
+      filters+journalQuickPeriods()+'<div id="journal-results">'+results.html+'</div>',
       '<div class="inline">'+serverTimeLabel()+'<span id="journal-total" class="count" aria-label="Число операций">'+results.total+'</span></div>',
     )
   )
@@ -906,7 +937,6 @@ const settingsSections = {
   "settings/publications": "Веб-публикации",
   "settings/backup": "Резервирование",
   "settings/sql": "Подключения к СУБД",
-  "settings/mcp-tunnel": "Туннель MCP",
   "settings/archives": "Внешние хранилища",
   "settings/application": "Программа и служба",
   packages: "Локальные пакеты",
@@ -914,7 +944,7 @@ const settingsSections = {
 const settingsGroups = {
   "Диспетчер":["settings","settings/application"],
   "Обновление":["settings/update","settings/group","packages","settings/platform"],
-  "Инфраструктура":["settings/servers","settings/publications","settings/sql","settings/mcp-tunnel"],
+  "Инфраструктура":["settings/servers","settings/publications","settings/sql"],
   "Копии и хранение":["settings/backup","settings/archives"],
 }
 function settingsHeader() {
@@ -931,6 +961,12 @@ function settingsNavigation() {
   return '<nav class="settings-directory" aria-label="Разделы настроек"><div class="settings-links">'+links+
     '</div><label class="settings-jump"><span id="settings-jump-label">Раздел настроек</span>'+
     '<select class="filter" id="settings-jump" aria-labelledby="settings-jump-label">'+options+'</select></label></nav>'
+}
+function settingsHelp() {
+  return '<aside class="settings-context" aria-labelledby="settings-context-title"><h2 id="settings-context-title">Как работает хранение</h2>'+
+    '<p>Пустой основной каталог оставляет копии в папке данных Диспетчера. При настроенной доставке очистка начинается после подтверждения передачи.</p>'+
+    '<div class="settings-context-note"><strong>Несохранённые изменения</strong><p>Панель сохранения появится рядом с формой. Перед переходом в другой раздел можно отменить выход и сохранить значения.</p></div>'+
+    '<div class="settings-context-links"><a href="#settings/backup">Способ резервирования</a><a href="#settings/archives">Внешние хранилища</a></div></aside>'
 }
 function settingsPage() {
   const periods = [["retain_weeks","Недель"],["retain_months","Месяцев"],["retain_quarters","Кварталов"],["retain_years","Лет"]]
@@ -969,7 +1005,8 @@ function settingsPage() {
   const form='<form class="form form-area" data-form="settings" data-update-settings="basic">'+
     window.updateSettings.tabs("basic-settings",[["Хранение копий",copies],["Платформа 1С",platform],["Выполнение",execution]],
       "Группы основных настроек")+
-    '<div class="form-actions start"><button class="btn primary" type="submit">Сохранить настройки</button></div></form>'
+    '<div class="form-actions start settings-savebar"><span class="save-state" role="status">'+ico("attention")+'<span>Есть несохранённые изменения</span></span>'+
+    '<div class="actions">'+btn("Отменить изменения","settings-reset","","subtle")+'<button class="btn primary" type="submit">Сохранить настройки</button></div></div></form>'
   return panel("Основные настройки",form)
 }
 function thinClientsPage() {
@@ -979,11 +1016,12 @@ function thinClientsPage() {
     '<div class="path">'+esc(client.file)+'</div><div class="sub path">'+esc(client.path)+'</div>',
     esc((client.size / (1024*1024)).toLocaleString("ru-RU",{maximumFractionDigits:2})+" МБ"),
     esc(date(client.saved)),
-    '<a class="btn" href="'+esc(client.url)+'" download>Скачать файл</a>',
+    '<a class="btn" href="'+esc(nodePrefix+client.url)+'" download>Скачать файл</a>',
   ]}))
   let contents
   if (!thinClientState || thinClientState.error) {
-    contents='<p class="form-area" role="status">'+esc(thinClientState?.error || "Загрузка…")+'</p>'
+    contents=skeleton(thinClientState?.error ? "Не удалось загрузить дистрибутивы" : "Загрузка дистрибутивов…",3)
+    if (thinClientState?.error) contents=empty("packages","Не удалось загрузить дистрибутивы",thinClientState.error,btn("Повторить","refresh","refresh"))
   } else {
     contents='<div class="form-area"><div class="path sub">'+esc(thinClientState.directory)+'</div></div>'+
       (rows.length ? table(["Версия","Разрядность","Дистрибутив","Размер","Сохранён",""],rows) :
@@ -992,15 +1030,16 @@ function thinClientsPage() {
   const available=(thinCatalog?.versions || []).map(({version,downloads})=>({cells:[
     "<strong>"+esc(version)+"</strong>", ...["x64","x86"].map(arch=>{
       const saved=thinClientState?.clients?.find(c=>c.version===version && c.architecture===arch)
-      if (saved) return '<a class="btn" download href="'+esc(saved.url)+'">Получить ZIP</a>'
+      if (saved) return '<a class="btn" download href="'+esc(nodePrefix+saved.url)+'">Получить ZIP</a>'
       if (!downloads[arch]) return "—"
       const key=version+"/"+arch
       return thinDownloading===key ? "Скачивается…" : btn("Скачать "+arch,"thin-download","download","",key)
     })
   ]}))
-  const status=thinCatalog?.error || (!thinCatalog ? "Ищем доступные версии…" : "")
+  const status=thinCatalog?.error || ""
+  const catalogLoading=!thinCatalog
   return panel("Последние версии тонкого клиента для Windows",
-    (status ? '<p class="form-area" role="status">'+esc(status)+'</p>' : "")+
+    (status ? '<p class="form-area" role="status">'+esc(status)+'</p>' : catalogLoading ? skeleton("Поиск доступных версий…",3) : "")+
     (available.length ? table(["Версия","Windows x64","Windows x86"],available) : ""))+
     panel("Сохранённые дистрибутивы",contents,btn("Добавить файл","thin-import","folder"))
 }
@@ -1184,7 +1223,7 @@ async function showApplicationStatus(button,isService) {
     if (isService) {
       result.innerHTML='<p>'+ (data.installed ? (data.running ? "Служба установлена и работает." : "Служба установлена.") :
         "Служба пока отсутствует.")+'</p>'+
-        (data.running ? '<a href="http://127.0.0.1:'+Number(data.port)+'/" target="_blank" rel="noopener">Открыть интерфейс службы</a>' : "")+
+        (data.running && !nodeId ? '<a href="http://127.0.0.1:'+Number(data.port)+'/" target="_blank" rel="noopener">Открыть интерфейс службы</a>' : "")+
         (data.can_manage ? '<div class="actions">'+(data.installed ?
           btn("Удалить службу","manage-windows-service","trash","","remove") :
           btn("Установить службу","manage-windows-service","add","primary","install"))+'</div>' :
@@ -1694,7 +1733,7 @@ function mcpPage() {
   const create = btn("Выдать токен", "mcp-issue", "add", "primary", "", !mcpState || Boolean(mcpState.error))
   const heading=head("MCP",create)+'<nav class="view-switch" aria-label="Разделы MCP">'+
     [["journal","#mcp","Журнал MCP"],["tokens","#mcp?view=tokens","Токены доступа"],
-     ["tunnel","#settings/mcp-tunnel","Туннель MCP"]].map(([key,url,label])=>
+     ["nodes",nodeId ? "/#nodes" : "#nodes","Связи диспетчеров"]].map(([key,url,label])=>
       '<a href="'+url+'"'+(key===mcpView ? ' aria-current="page"' : "")+'>'+label+'</a>').join("")+'</nav>'
   if (!mcpState || mcpState.error)
     return heading + '<p class="panel form-area" role="status">'+esc(mcpState?.error || "Загрузка…")+'</p>'
@@ -1827,6 +1866,7 @@ function mcpIssueForm(template=null) {
   const tabs={bases:"Базы 1С",common:"Диспетчер",windows:"Windows"}
   let scope="bases", base=idOf(bases,Object.keys(permissions.bases)[0]) || bases[0]
   openModal("Выдать токен MCP", '<form class="form" data-form="mcp-issue">'+
+    (nodeId ? '<p class="impact-warning">Токен будет работать только через эту связь до завершения управления.</p>' : '')+
     '<div class="mcp-owner"><label>Владелец<input name="owner" maxlength="120" required></label>'+
     '<label>Режим доступа<select name="mode"><option value="scoped">По группам</option>'+
     '<option value="super">Супер-токен · полный доступ</option></select></label></div>'+
@@ -1946,7 +1986,7 @@ function mcpIssueForm(template=null) {
 }
 function mcpIssued(token) {
   openModal("Токен MCP выдан", '<div class="form"><p>Скопируйте токен. Он показан один раз.</p>'+
-    '<label>Токен<input id="mcp-secret" readonly value="'+esc(token)+'"></label>'+
+    '<label>URL MCP<input readonly value="'+esc(nodeMcpUrl)+'"></label><label>Токен<input id="mcp-secret" readonly value="'+esc(token)+'"></label>'+
     '<div class="form-actions">'+btn("Скопировать токен", "mcp-copy", "", "primary")+btn("Закрыть","close","")+'</div></div>')
   $("#mcp-secret").select()
 }
@@ -1966,7 +2006,7 @@ const pages = {
   "settings/publications": publicationSettingsPage,
   "settings/backup": backupSettingsPage,
   "settings/sql": sqlSettingsPage,
-  "settings/mcp-tunnel": mcpTunnelPage,
+  nodes: nodeDirectory.page,
   "settings/archives": archiveStoragesPage,
   "settings/application": applicationSettingsPage,
 }
@@ -2028,12 +2068,14 @@ window.addEventListener("storage", event => {
 function render() {
   if (!state) return
   const content=pages[page]()
-  replaceContent($("#content"),Object.hasOwn(settingsSections,page) ? settingsHeader()+
-    '<div class="settings-layout">'+settingsNavigation()+'<div class="settings-body">'+content+'</div></div>' : content)
+  const inSettings=Object.hasOwn(settingsSections,page)
+  const help=page==="settings" ? settingsHelp() : ""
+  replaceContent($("#content"),inSettings ? settingsHeader()+
+    '<div class="settings-layout'+(help ? " with-help" : "")+'">'+settingsNavigation()+'<div class="settings-body">'+content+'</div>'+help+'</div>' : content)
   if (page === "cluster") clusterTools.mount($("#cluster-tools"))
   if (page === "server") serverTools.mount($("#server-tools"))
   if (page === "bases") syncSelectVisibleBases()
-  if (page === "settings/mcp-tunnel") initMcpTunnel($("#mcp-tunnel-settings"))
+  if (page === "nodes") nodeDirectory.render()
   if (page === "settings/group") syncPolicyInheritance($('[data-update-settings="group"]'))
   if (page === "settings/update") syncPolicyInheritance($('[data-update-settings="global"]'))
   if (page === "settings/publications" && publicationServers().length && publicationInventory?.key!==publicationProfileKey())
@@ -2053,6 +2095,7 @@ function navigate() {
   const previousPage=page
   if (previousPage==="cluster") clusterTools.leave()
   const [hash, query] = location.hash.slice(1).split("?",2)
+  if (hash==="settings/nodes" || nodeId && hash==="nodes") return location.replace("/#nodes")
   page = Object.hasOwn(pages, hash) ? hash : "bases"
   if (page==="settings/publications" && previousPage!==page) publicationInventory=null
   const params=new URLSearchParams(query)
@@ -2077,7 +2120,7 @@ function navigate() {
     .map(
       ([key, title]) =>
         (key === "settings" ? '<div class="nav-break"></div>' : "") +
-        '<a href="#' +
+        '<a href="' + (key==="nodes" && nodeId ? "/" : "") + "#" +
         key +
         '" class="navlink' +
         (key === navPage ? " active" : "") +
@@ -2088,9 +2131,13 @@ function navigate() {
         "</a>",
     )
     .join("")
+  $("#mobile-nav").innerHTML = Object.entries(mobileRoutes).map(([key,label])=>
+    '<a href="#'+key+'" class="mobile-navlink"'+(key===navPage ? ' aria-current="page"' : "")+'>'+
+    ico(key)+'<span>'+esc(label)+'</span></a>').join("")
+  nodeDirectory.badge()
   $("#crumb").textContent = title
   $("#settings-parent").hidden=navPage!=="settings" || page==="settings"
-  document.title = title + " · Диспетчер 1С"
+  document.title = title + " · "+(nodeDirectory.title() || "Диспетчер 1С")
   closeNav()
   render()
   if (state && ["mcp","settings/platform"].includes(page)) refresh(true)
@@ -2111,7 +2158,7 @@ function allowDiscardModal() {
 function markSettings(event) {
   const form=event.target.closest("#content form[data-form]")
   const edit=event.target.matches("input:not([type=search]):not([data-up-only]),textarea,select")
-  if (edit && form && Object.hasOwn(settingsSections,page) && form.dataset.form!=="select-policy-group") {
+  if (edit && form && (page==="nodes" || Object.hasOwn(settingsSections,page)) && form.dataset.form!=="select-policy-group") {
     dirtySettings.add(form)
     form.classList.add("is-dirty")
   }
@@ -2234,7 +2281,7 @@ async function refresh(force = false) {
       (force && !dirtySettings.size) ||
       (!modal.open && !$(".base-menu:popover-open") &&
         !document.activeElement.closest('#journal-query') && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName) &&
-        !Object.hasOwn(settingsSections, page))
+        page!=="nodes" && !Object.hasOwn(settingsSections, page))
     )
       render()
     else if (page==="bases" && !modal.open) renderBaseRows()
@@ -2265,7 +2312,7 @@ function openModal(title, content, toolbar = "") {
   reportJob = null
   $("#modal-body").innerHTML =
     '<div class="dialog-title"><h2 id="modal-title" tabindex="-1">' +
-    esc(title) +
+    esc(title)+(nodeId ? ' <span class="sub">· '+esc(nodeDirectory.title())+'</span>' : "") +
     "</h2>" +
     iconBtn("Закрыть", "close", "close", "") +
     '</div>' + toolbar +
@@ -2679,7 +2726,7 @@ async function copiesForm(baseId, artifactId="") {
   openModal("Копии · "+base.name,
     (remote ? '<div class="actions remote-copy-entry">'+remote+'</div>' : "")+
     (native.length ? '<details><summary>Копии средствами СУБД</summary><ul>'+native.map(copy=>
-      '<li><a href="/api/artifacts/'+esc(copy.id)+'">'+esc(backupLabel(copy))+'</a></li>').join("")+'</ul></details>' : "")+
+      '<li><a href="'+nodePrefix+'/api/artifacts/'+esc(copy.id)+'">'+esc(backupLabel(copy))+'</a></li>').join("")+'</ul></details>' : "")+
     (copies.length ? '<form class="form" data-form="restore-copy"><input name="base_id" type="hidden" value="'+esc(baseId)+'">'+
     '<label>Копия<select name="artifact_id" required>'+selectOptions(copies,artifactId,backupOptions)+'</select></label>'+
     '<label>Куда восстановить<select name="restore_mode" id="restore-mode"><option value="new">В новую файловую базу</option>'+
@@ -3463,7 +3510,7 @@ function openReportStream(id) {
   const empty = $("#report-log-empty")
   const connection = $("#report-log-connection")
   const text = output.appendChild(document.createTextNode(""))
-  const source = new EventSource("/api/jobs/" + encodeURIComponent(id) + "/log")
+  const source = new EventSource(nodePrefix+"/api/jobs/" + encodeURIComponent(id) + "/log")
   reportStream = source
   source.onopen = () => {
     connection.hidden = true
@@ -3509,7 +3556,7 @@ function reportContent(result) {
   return (
     interruption+
     (archiveProgress(j,true) ? '<div class="report-block archive-progress">'+archiveProgress(j,true)+'</div>' : "") +
-    result.content +
+    reportMarkup(result.content) +
     '<div class="report-block actions">'+
     (idOf(state.bases,j.base_id)?.pending_config===j.id ?
       btn("К применению конфигурации","base-config","packages","",j.base_id) : "")+
@@ -3519,9 +3566,9 @@ function reportContent(result) {
       (jobFailed(j) || j.status === "reviewed") && (j.remote_archive || idOf(state.bases, j.base_id))
         ? btn("Повторить операцию", "retry", "refresh", "", j.id)
         : "") +
-    '</div><details class="report-block" data-report-section="export"><summary>Экспорт отчёта</summary><div class="actions"><a class="btn" href="/api/jobs/' +
+    '</div><details class="report-block" data-report-section="export"><summary>Экспорт отчёта</summary><div class="actions"><a class="btn" href="'+nodePrefix+'/api/jobs/' +
     encodeURIComponent(j.id) +
-    '/report.html" target="_blank" rel="noopener">HTML-отчёт</a><a class="btn" href="/api/jobs/' +
+    '/report.html" target="_blank" rel="noopener">HTML-отчёт</a><a class="btn" href="'+nodePrefix+'/api/jobs/' +
     encodeURIComponent(j.id) +
     '/report.json" download>JSON-отчёт</a></div></details>'
   )
@@ -3661,6 +3708,13 @@ document.addEventListener("click", async (ev) => {
       break
     case "refresh":
       refresh(true)
+      break
+    case "settings-reset":
+      if (confirm("Отменить несохранённые изменения в настройках?")) {
+        dirtySettings.clear()
+        render()
+        showNotice("Несохранённые изменения отменены.")
+      }
       break
     case "check-packages":
       b.disabled = true
@@ -4549,6 +4603,7 @@ document.addEventListener("submit", async (ev) => {
   }
 })
 setupAppearance()
+nodeDirectory.start()
 if (typeof registryFilter.search==="string") searchText=registryFilter.search
 if (["all","active","attention","updates"].includes(registryFilter.scope)) registryScope=registryFilter.scope
 navigate()

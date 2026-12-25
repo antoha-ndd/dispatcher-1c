@@ -21,7 +21,7 @@ const serverTools = (() => {
   async function request(action,body={},options={}) {
     const requestPage=serial
     const session=!options.background && (action==="logout" || action.startsWith("terminal-") || view!=="list") && auth?.session
-    const url="/api/server/"+action
+    const url=nodePrefix+"/api/server/"+action
     const headers={"Content-Type":"application/json","X-CSRF":state.token,...options.headers}
     if (session) headers["X-Server-Session"]=session
     const response=await fetch(url,{
@@ -179,7 +179,7 @@ const serverTools = (() => {
     // Let the browser stream directly to disk, without a key or filename in the URL.
     const form=document.createElement("form")
     form.method="post"
-    form.action="/api/server/download"
+    form.action=nodePrefix+"/api/server/download"
     form.target="_blank"
     form.rel="noopener"
     for (const [name,value] of Object.entries({...ref,csrf:state.token})) {
