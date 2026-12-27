@@ -1,5 +1,8 @@
 """Командная строка локального Диспетчера 1С."""
 import argparse
+import getpass
+import accounts
+from http.cookiejar import CookieJar
 import json
 import os
 from pathlib import Path
@@ -20,6 +23,8 @@ def main(argv=None):
     parser.add_argument("--port",type=int,default=8791)
     parser.add_argument("--data",dest="profile",type=Path,help="Каталог данных диспетчера")
     parser.add_argument("--service",action="store_true",help="Использовать профиль службы Windows")
+    parser.add_argument("--user",default="admin",help="Локальный пользователь Диспетчера")
+    parser.add_argument("--password-stdin",action="store_true",help="Прочитать пароль одной строкой со стандартного ввода")
     commands=parser.add_subparsers(dest="command",required=True)
     for name in ("bases","actions","packages","backups","jobs","schedules"):
         commands.add_parser(name)
@@ -54,14 +59,29 @@ def main(argv=None):
     directory=args.profile or return_path
     port=8792 if args.service and args.port==8791 else args.port
     url=f"http://127.0.0.1:{port}"
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(CookieJar()))
     def request(path,payload=None,token=""):
-        body=json.dumps(payload).encode() if payload is not None else None
+        body=json.dumps(payload,ensure_ascii=False).encode() if payload is not None else None
         req=urllib.request.Request(url+path,data=body,headers={"Content-Type":"application/json","X-CSRF":token})
         with opener.open(req,timeout=120) as response:
             return json.load(response)
+    logged_in=False
     try:
         status=0
+        password=(sys.stdin.buffer.readline(65538).decode("utf-8").rstrip("\r\n") if args.password_stdin
+                  else getpass.getpass("Пароль Диспетчера: "))
+        if args.command in ("mcp-token","mcp-os-token"):
+            target=getattr(args,"data",None) or directory
+            with sqlite3.connect((target/"desk.sqlite3").resolve().as_uri()+"?mode=ro",uri=True) as db:
+                db.row_factory=sqlite3.Row
+                row=db.execute("SELECT id,verifier FROM panel_users WHERE normalized=? AND enabled",
+                               (accounts.clean(args.user).casefold(),)).fetchone()
+                if not row or not accounts.matches(password,row["verifier"]) or "mcp" not in accounts.local_user(db,row["id"])["rights"]:
+                    raise ValueError("Нет доступа к управлению токенами MCP.")
+            db.close()
+        else:
+            request("/api/auth/login",dict(login=args.user,password=password))
+            logged_in=True
         if args.command=="mcp-os-token":
             output=mcp_os.configure_token(directory,args.profile_or_id,owner=args.owner,revoke=args.revoke)
         elif args.command=="mcp-token":
@@ -104,8 +124,14 @@ def main(argv=None):
             msg=json.load(exc)["error"]
         except (ValueError,TypeError,KeyError):
             msg=str(exc)
-    except (OSError,ValueError,sqlite3.Error) as exc:
+    except (OSError,ValueError,sqlite3.Error,EOFError) as exc:
         msg=str(exc)
+    finally:
+        if logged_in and args.command!="stop":
+            try:
+                request("/api/auth/logout",{})
+            except (OSError,ValueError):
+                pass
     print(msg,file=sys.stderr)
     return 1
 

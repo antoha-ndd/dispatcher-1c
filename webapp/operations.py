@@ -35,6 +35,7 @@ ACTIONS = [
     *publications.ACTIONS,
 ]
 LABELS = dict(ACTIONS)
+LABELS.update(verify_archive="Повторная проверка копии",restore_database_new="Восстановление в новую БД")
 LABELS["launch"] = "Открытие базы в клиенте"
 LABELS["download_archive"] = "Скачивание из внешнего хранилища"
 PATCH_ACTIONS = ("apply_patch","revoke_patch")
@@ -68,6 +69,7 @@ MUTATIONS = ("restore","restore_support",*UPDATE_ACTIONS,*PATCH_ACTIONS,"maintai
 CONFIRMED_ACTIONS = (*MUTATIONS,*publications.CHANGES)
 
 NO_SESSION_CHANGES = frozenset({
+    "verify_archive", "restore_database_new",
     "launch", "import_backup", "send_archives", "download_archive", "check",
     "inspect", "publication_check", "find", "plan_update", "download_updates", "download_test",
     "check_support", "compare_config",

@@ -3,6 +3,7 @@ import base64
 from http.client import HTTPConnection
 from io import BytesIO
 import json
+import socket
 from types import SimpleNamespace
 import threading
 import time
@@ -24,6 +25,9 @@ import server_windows as windows
 def panel_listener(control):
     from app import Handler, LocalServer
     with LocalServer(("127.0.0.1", 0), Handler) as server:
+        from unittest.mock import Mock
+        control.desk.accounts=Mock()
+        control.desk.accounts.resolve.return_value=dict(peer="",id="test",revision="1",admin=True,rights=["windows"])
         server.control = control
         server.desk = control.desk
         server.hosts = {"localhost", "127.0.0.1:" + str(server.server_port)}
@@ -122,6 +126,20 @@ class ServerPanelTests(unittest.TestCase):
         finally:
             _winapi.CloseHandle(handle)
 
+    def test_early_rejection_keeps_response_while_body_arrives(self):
+        desk = SimpleNamespace(server_panel=self.panel, token="test-csrf", stopping=threading.Event())
+        control = SimpleNamespace(desk=desk, startup_gate=None, request_lock=threading.Lock(), active_posts=0)
+        with panel_listener(control) as address:
+            with socket.create_connection(address, timeout=5) as conn, conn.makefile("rb") as stream:
+                conn.sendall(b"POST /api/server/login HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n")
+                self.assertIn(b" 403 ", stream.readline())
+                conn.sendall(b"{}")
+                conn.shutdown(socket.SHUT_WR)
+                headers, body = stream.read().split(b"\r\n\r\n", 1)
+                self.assertIn(b"Content-Length:", headers)
+                self.assertIn("error", json.loads(body))
+
     def test_panel_listener_checks_host_csrf_and_session(self):
         desk = SimpleNamespace(server_panel=self.panel, token="test-csrf", stopping=threading.Event())
         control = SimpleNamespace(desk=desk, startup_gate=None, request_lock=threading.Lock(), active_posts=0)
@@ -145,7 +163,9 @@ class ServerPanelTests(unittest.TestCase):
             status, state = post()
             self.assertEqual(status, 200)
             token = state["session"]
-            self.panel.authorize(token, b"local")
+            self.panel.authorize(token, b"local:test:1")
+            with self.assertRaises(server_panel.Locked):
+                self.panel.authorize(token,b"local:another:1")
             with patch.object(windows, "processes", return_value=[]), patch.object(windows, "services", return_value=[]):
                 for action in ("processes", "services"):
                     self.assertEqual(post(action)[0], 403)

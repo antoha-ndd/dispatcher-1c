@@ -3,14 +3,18 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#1d2737" />
+    <meta name="theme-color" content="#f0f7f4" />
     <title>Диспетчер 1С</title>
+    <script src="/themes.js"></script>
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/update-settings.css" />
     <link rel="stylesheet" href="/workspace.css" />
     <link rel="stylesheet" href="/xterm.css" />
     <link rel="stylesheet" href="/server.css" />
     <link rel="stylesheet" href="/cluster.css" />
+    <link rel="stylesheet" href="/dashboard.css" />
+    <link rel="stylesheet" href="/mcp-activity.css" />
+    <link rel="stylesheet" href="/themes.css" />
   </head>
   <body>
     <a class="skip" href="#main">К содержанию</a>
@@ -21,6 +25,7 @@
         >
         <nav id="nav" aria-label="Основная навигация"></nav>
         <button id="collapse-sidebar" type="button" class="navlink" aria-controls="nav"></button>
+        <button type="button" class="navlink" id="session-exit" data-account="logout">Выйти</button>
         <div class="side-foot" id="app-version"></div>
       </aside>
       <div class="workarea">
@@ -41,6 +46,7 @@
           <span id="crumb">Базы</span>
           <time id="today" class="top-date"></time>
           <a id="queue-link" href="#jobs?status=active" hidden></a>
+          <a class="iconbtn" id="manage-themes" href="#settings/appearance" aria-label="Цветовые схемы" title="Цветовые схемы"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 0 0 0 18h1.5a2 2 0 0 0 1.4-3.4 2 2 0 0 1 1.4-3.4H18a3 3 0 0 0 3-3A8.5 8.5 0 0 0 12 3Z"/><circle cx="7.5" cy="11" r=".8"/><circle cx="9" cy="7" r=".8"/><circle cx="14" cy="7" r=".8"/></svg></a>
           <button type="button" class="iconbtn" id="toggle-theme" aria-label="Тёмная тема"></button>
           <span class="connection" role="status"><span class="lamp" id="connection-light"></span><span id="connection-label">Подключение…</span></span>
         </header>
@@ -61,6 +67,10 @@
     <script src="/commander.js" defer></script>
     <script src="/server.js" defer></script>
     <script src="/cluster.js" defer></script>
+    <script src="/overview.js" defer></script>
+    <script src="/dashboard.js" defer></script>
+    <script src="/mcp-activity.js" defer></script>
+    <script src="/accounts.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

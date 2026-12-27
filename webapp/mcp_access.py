@@ -50,8 +50,14 @@ def prepare(db):
     ):
         if column not in columns:
             db.execute(f"ALTER TABLE mcp_tokens ADD COLUMN {column} {definition}")
-    if "target" not in {row[1] for row in db.execute("PRAGMA table_info(mcp_journal)")}:
-        db.execute("ALTER TABLE mcp_journal ADD COLUMN target TEXT NOT NULL DEFAULT ''")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(mcp_journal)")}
+    for column in ("target", "client_name", "client_version"):
+        if column not in columns:
+            db.execute(f"ALTER TABLE mcp_journal ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+    db.execute("CREATE INDEX IF NOT EXISTS mcp_running ON mcp_journal(id) WHERE status='running'")
+    db.execute("""CREATE TABLE IF NOT EXISTS mcp_clients(
+        token_id TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
+        UNIQUE(token_id,name,version))""")
     old = db.execute("SELECT value FROM settings WHERE key='mcp_access'").fetchone()
     if old:
         settings = json.loads(old[0])
@@ -158,15 +164,38 @@ def replace_cli_token(db, base_ids, designer, revoke_only):
     return dict(token=issued["token"], base_ids=base_ids, **({"designer": designer} if designer else {}))
 
 
-def start_event(db, access, action, base_id="", *, target=""):
+def remember_client(db, token_id, client):
+    # Bounded list for the token card only. Never infer the client of a call from this list.
+    db.execute("INSERT OR REPLACE INTO mcp_clients(token_id,name,version) VALUES(?,?,?)",
+               (token_id, *client))
+    db.execute("""DELETE FROM mcp_clients WHERE rowid IN (
+        SELECT rowid FROM mcp_clients WHERE token_id=? ORDER BY rowid DESC LIMIT -1 OFFSET 10)""",
+               (token_id,))
+
+
+def start_event(db, access, action, base_id="", *, target="", client=("", "")):
     base = db.execute("SELECT name FROM bases WHERE id=?", (base_id,)).fetchone() if base_id else None
-    return db.execute("""INSERT INTO mcp_journal(started,token_id,owner,action,base_id,base_name,status,target)
-        VALUES(?,?,?,?,?,?,'running',?)""",
-                      (timestamp(), access["id"], access["owner"], action, base_id, base[0] if base else "",target)).lastrowid
+    if client[0]:
+        remember_client(db, access["id"], client)
+    return db.execute("""INSERT INTO mcp_journal(
+        started,token_id,owner,action,base_id,base_name,status,target,client_name,client_version)
+        VALUES(?,?,?,?,?,?,'running',?,?,?)""",
+                      (timestamp(), access["id"], access["owner"], action, base_id,
+                       base[0] if base else "", target, *client)).lastrowid
 
 
 def finish_event(db, event, status):
     db.execute("UPDATE mcp_journal SET finished=?,status=? WHERE id=?", (timestamp(), status, event))
+
+
+def activity(db):
+    # Read all outstanding tool calls, independently of the 50-row journal cursor.
+    calls = [dict(row) for row in db.execute("""
+        SELECT id,started,substr(token_id,1,8) AS token_id,owner,client_name,client_version,
+               action AS tool,base_id,base_name
+        FROM mcp_journal WHERE status='running' AND token_id<>'web'
+        ORDER BY id""")]
+    return dict(calls=calls, sampled_at=datetime.now().astimezone().isoformat(timespec="seconds"))
 
 
 def snapshot(db, before=None):
@@ -175,6 +204,11 @@ def snapshot(db, before=None):
     tokens = [privileges(row) for row in db.execute(
         """SELECT id,owner,grants,created,legacy,os_profile,super_access,tools,permissions FROM mcp_tokens
            WHERE revoked IS NULL ORDER BY created DESC,id""")]
+    by_token = {token["id"]: token for token in tokens}
+    for row in db.execute("""SELECT c.token_id,c.name,c.version FROM mcp_clients c
+            JOIN mcp_tokens t ON t.id=c.token_id WHERE t.revoked IS NULL ORDER BY c.rowid DESC"""):
+        if row["token_id"] in by_token:
+            by_token[row["token_id"]].setdefault("clients", []).append(dict(name=row["name"], version=row["version"]))
     events = [dict(row) for row in db.execute(
         "SELECT * FROM mcp_journal WHERE (? IS NULL OR id<?) ORDER BY id DESC LIMIT 51",
         (before, before))]

@@ -1,10 +1,13 @@
 "use strict"
 
 const icons = {
+  monitor:'<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M5 11h3l2-4 4 8 2-4h3M8 21h8"/>',
+  backups:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0"/>',
   cluster: '<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4m-7 3v-3h14v3"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/>',
   moon:'<path d="M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z"/>',
   sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>',
   stop:'<rect x="5" y="5" width="14" height="14" rx="2"/>',
+  pause:'<path d="M8 5v14M16 5v14"/>',
   columns:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16"/>',
   bases:
     '<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
@@ -32,6 +35,7 @@ const icons = {
   up: '<path d="m6 11 6-6 6 6M12 5v14"/>',
   down: '<path d="m6 13 6 6 6-6M12 5v14"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
+  users: '<circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 5 0 0 1 14 0v2m1-17a4 4 0 0 1 0 8m1 3q3 1 3 6"/>',
   nodes: '<rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4H5v3m7-3h7v3"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/>',
   server:
     '<rect x="3" y="3" width="18" height="7" rx="1.5"/><rect x="3" y="14" width="18" height="7" rx="1.5"/><path d="M7 6.5h1m-1 11h1"/>',
@@ -44,9 +48,12 @@ const routes = {
   jobs: "Журнал операций",
   schedules: "Расписание",
   mcp: "MCP",
+  backups: "Резервные копии",
+  monitor: "Мониторинг 1С",
   cluster: "Кластеры 1С",
   server: "Сервер",
   nodes: "Связи",
+  users: "Пользователи",
   settings: "Настройки",
 }
 const mobileRoutes = {
@@ -108,7 +115,7 @@ const deliveryDismissKey = "dispatcher.delivery-dismissed"+nodePrefix
 let dismissedDeliveries = readDismissedDeliveries()
 let newestRefresh = 0
 let mcpState = null
-let mcpView = "journal"
+let mcpView = "activity"
 let mcpBefore = ""
 let thinClientState = null
 let thinCatalog = null
@@ -172,8 +179,8 @@ function setConnection(on) {
   queue.innerHTML=ico("jobs")+'<span>Баз в работе · </span>'+active
 }
 let fullStateAt = 0
-async function api(path, body, csrf = state?.token || "") {
-  const options = { cache: "no-store", credentials: "same-origin",
+async function api(path, body, csrf = state?.token || "", signal) {
+  const options = { cache: "no-store", credentials: "same-origin", signal,
     headers: { Accept: "application/json", "X-CSRF": csrf } }
   if (body !== undefined)
     Object.assign(options, {
@@ -193,6 +200,7 @@ async function api(path, body, csrf = state?.token || "") {
   } catch {
     throw new Error("Сервер вернул ответ в неизвестном формате.")
   }
+  if (response.status===401 && !nodeId) panelAccounts.invalidate()
   if (!response.ok)
     throw new Error(
       data.error || data.detail || data.message || "Не удалось выполнить запрос (" + response.status + ").",
@@ -242,6 +250,8 @@ function actionName(id) {
   if (id === "update_latest") return "Обновление"
   if (id === "import_backup") return "Подключение внешней копии DT"
   if (id === "launch") return "Открытие базы в клиенте"
+  if (id === "verify_archive") return "Повторная проверка копии"
+  if (id === "restore_database_new") return "Восстановление в новую БД"
   if (id === "download_archive") return "Скачивание из внешнего хранилища"
   return idOf(state.actions, id)?.label || String(id || "Операция")
 }
@@ -256,6 +266,7 @@ function jobFailed(job) {
   return ["error", "failed", "interrupted"].includes(job.status)
 }
 function btn(text, command, icon, variant = "", id = "", disabled = false) {
+  if (!panelAccounts.commandAllowed(command,id)) return ""
   return (
     '<button type="button" class="btn ' +
     variant +
@@ -272,6 +283,7 @@ function btn(text, command, icon, variant = "", id = "", disabled = false) {
   )
 }
 function iconBtn(label, command, icon, id, disabled = false) {
+  if (!panelAccounts.commandAllowed(command,id)) return ""
   return (
     '<button type="button" class="iconbtn" data-cmd="' +
     esc(command) +
@@ -421,7 +433,7 @@ function jobsTable(jobs) {
         (["send_archives","download_archive","restore"].includes(j.action) ?
           '<div class="archive-progress" data-transfer-progress>'+archiveProgress(j)+'</div>' : ""),
         '<div class="rowtools">'+
-        (j.status==="queued" ? '<button class="btn subtle" aria-label="'+esc(cancelLabel(j))+'" data-cmd="cancel-job" data-id="'+esc(j.id)+'">Отменить</button>' : "")+
+        (j.status==="queued" && panelAccounts.can("jobs") ? '<button class="btn subtle" aria-label="'+esc(cancelLabel(j))+'" data-cmd="cancel-job" data-id="'+esc(j.id)+'">Отменить</button>' : "")+
         (j.status==="running" && !j.stop_requested ? btn("Остановить","stop-job","stop","danger",j.id) : "")+
         '<button type="button" class="btn report-link" aria-label="Открыть отчёт" data-cmd="report" data-id="'+esc(j.id)+'">'+ico("report")+'<span>Отчёт</span></button></div>'],
     })),
@@ -519,7 +531,7 @@ function registryMoveButtons(kind, item, index, length) {
 function registryGroupRow(group,bases,expanded,filter,index,length) {
   const label=esc((expanded ? "Свернуть" : "Развернуть")+" группу «"+group.name+"»")
   const contents=ico("chevron")+'<strong>'+esc(group.name)+'</strong><span class="sub">'+bases.length+'</span>'
-  const heading=group.id ?
+  const heading=group.id && !panelAccounts.can("bases") ? '<div class="registry-group-label">'+contents+'</div>' : group.id ?
     '<button type="button" class="registry-group-toggle" data-cmd="registry-collapse" data-id="'+esc(group.id)+
     '" aria-expanded="'+expanded+'" aria-label="'+label+'"'+(filter ? " disabled" : "")+'>'+contents+'</button>' :
     '<div class="registry-group-label"><strong>Без группы</strong><span class="sub">'+bases.length+'</span></div>'
@@ -588,7 +600,7 @@ function baseRows() {
       [b.name,b.connection,b.config_name,b.config_version,b.its_release_version].join(" ").toLocaleLowerCase("ru").includes(filter)))
     const filtered=Boolean(filter) || registryScope!=="all"
     if (!bases.length && (registryScope!=="all" || !nameMatches)) continue
-    const expanded=filtered || !group.collapsed
+    const expanded=filtered || !group.collapsed || !panelAccounts.can("bases")
     if (groups.length) rows.push(registryGroupRow(group,bases,expanded,filtered,index,groups.length))
     if (expanded) {
       canSelect ||= bases.some(selectableBase)
@@ -612,6 +624,7 @@ function baseActions(base) {
     '" id="toggle-base-actions-'+esc(base.id)+'" popovertarget="row-menu" aria-label="'+label+'" title="'+label+'">'+ico("more")+'</button>'
 }
 function webClientLinks(base) {
+  if (!panelAccounts.can("jobs")) return ""
   const publication=publicationOf(base)
   const address=base.kind==="web" ? base.connection :
     publication?.clients!==false && publication?.status!=="disabled" && publication?.url
@@ -630,7 +643,7 @@ function baseActionMenu(base) {
     (selectableBase(base) ? btn("Отправить архивы","send-archives","upload","",base.id) : "")+
     '<a class="btn" href="#jobs?base='+encodeURIComponent(base.id)+'">'+ico("jobs")+'История операций</a>'+
     (supportsBatch(base) ? btn("Копии и восстановление","copies","folder","",base.id) : "")+'</div>'+
-    (supportsBatch(base) ? '<div class="menu-section"><strong>Диагностика без остановки</strong>'+btn("Считать сведения из 1С","read-base","refresh","",base.id)+
+    (supportsBatch(base) && (panelAccounts.can("jobs") || panelAccounts.can("cluster") || panelAccounts.can("settings")) ? '<div class="menu-section"><strong>Диагностика без остановки</strong>'+btn("Считать сведения из 1С","read-base","refresh","",base.id)+
       btn("Диагностика","base-diagnostics","check","",base.id)+'</div><div class="menu-section"><strong>Администрирование</strong>'+adminLinks(base)+'</div><div class="menu-section">'+
       '<strong>Обслуживание · возможна остановка</strong>'+btn("Конфигурация","base-config","packages","",base.id)+
       btn("Обслуживание","base-maintenance","packages","",base.id)+
@@ -862,24 +875,67 @@ function schedulePage() {
     btn("Добавить расписание",base ? "schedule-base" : "schedule","add","primary",base?.id,base ? !selectableBase(base) : !state.bases.some(selectableBase)))+
     panel(base ? "Задания · "+base.name : "Задания",body,serverTimeLabel(),entries.length)
 }
+const collapsedPackageGroups = new Set()
+const packageOrder = new Intl.Collator("ru", {numeric:true})
+// null shows all packages, an empty product selects files without a manifest name.
+let packageProduct = null
+let groupPackages = true
+
+function packageRoute(product, grouped) {
+  const query = new URLSearchParams()
+  if (product !== null) query.set("product", product)
+  if (!grouped) query.set("view", "flat")
+  return "#packages" + (query.size ? "?" + query : "")
+}
+function packageRow(p) {
+  return {cells: [
+    "<strong>"+esc(p.name)+'</strong><span class="sub">'+esc(p.path)+"</span>",
+    ...(groupPackages ? [] : [esc(p.product || "—")]),
+    esc(p.version || "—"),
+    esc(Array.isArray(p.from_versions) ? p.from_versions.join(", ") || "—" : p.from_versions || "—"),
+  ]}
+}
+function packageGroupRows(group) {
+  const expanded = !collapsedPackageGroups.has(group.id)
+  const heading = '<button type="button" class="registry-group-toggle" data-cmd="package-collapse" data-id="'+
+    esc(group.id)+'" aria-expanded="'+expanded+'">'+ico("chevron")+'<strong>'+esc(group.name)+
+    '</strong><span class="count">'+group.items.length+'</span></button>'
+  const header = {full:true, attrs:' class="registry-group-row"', cells:[heading]}
+  if (!expanded) return [header]
+  group.items.sort((a,b) => packageOrder.compare(b.version || "", a.version || ""))
+  return [header, ...group.items.map(packageRow)]
+}
 function packagesPage() {
-  const body = state.packages.length
-    ? table(
-        ["Файл", "Конфигурация", "Версия", "Совместим с"],
-        state.packages.map(p => ({ cells: [
-          "<strong>"+esc(p.name)+'</strong><span class="sub">'+esc(p.path)+"</span>",
-          esc(p.product || "—"), esc(p.version || "—"),
-          esc(Array.isArray(p.from_versions) ? p.from_versions.join(", ") || "—" : p.from_versions || "—"),
-        ] })),
-      )
-    : empty(
-        "packages",
-      "Пакетов пока нет",
-      "Добавьте CF, CFU или исправление EF_*.cfe для ручного применения.",
-      )
   const actions = '<div class="actions">' + btn("Проверить наличие", "check-packages", "check") +
     btn("Добавить файл", "package", "add", "primary") + "</div>"
-  return panel("Доступные пакеты", body, actions, state.packages.length)
+  const groups = new Map()
+  for (const p of state.packages) {
+    const name = (p.product || "").trim()
+    const id = name.toLowerCase()
+    if (!groups.has(id)) groups.set(id, {id, name:name || "Без конфигурации", items:[]})
+    groups.get(id).items.push(p)
+  }
+  const selected = groups.get(packageProduct)
+  if (packageProduct !== null && !selected) {
+    packageProduct = null
+    history.replaceState(null, "", packageRoute(null, groupPackages))
+  }
+  const total = state.packages.length
+  if (!total) return panel("Доступные пакеты", empty("packages", "Пакетов пока нет",
+    "Добавьте CF, CFU или исправление EF_*.cfe для ручного применения."), actions, 0)
+
+  const products = [...groups.values()].sort((a,b) =>
+    Number(!a.id) - Number(!b.id) || packageOrder.compare(a.name, b.name))
+  const filters = '<div class="base-toolbar package-filters">'+
+    '<select class="filter" id="package-product" name="product" aria-label="Конфигурация">'+
+    '<option value="*">Все конфигурации</option>'+selectOptions(products, packageProduct ?? "*", g => g.name)+
+    '</select><label class="risk-check neutral"><input type="checkbox" id="package-grouped" name="grouped"'+
+    (groupPackages ? " checked" : "")+'>Группировать по конфигурации</label></div>'
+  const columns = groupPackages ? ["Файл", "Версия", "Совместим с"] : ["Файл", "Конфигурация", "Версия", "Совместим с"]
+  const rows = groupPackages ? (selected ? [selected] : products).flatMap(packageGroupRows) :
+    (selected ? selected.items : state.packages).map(packageRow)
+  return panel("Доступные пакеты", filters + table(columns, rows, "", "package-table"), actions,
+    selected ? selected.items.length+" из "+total : total)
 }
 const historyFilters = {"":"Все состояния",active:"В работе и очереди",failed:"С ошибками",warning:"С предупреждениями"}
 function journalRoute(base, status, extra="") {
@@ -908,9 +964,9 @@ function jobsPage() {
   const results=journalResults()
   const bases = [{id:"",name:"Все базы"},...state.bases]
   if (jobsBaseId && !idOf(bases,jobsBaseId)) bases.push({id:jobsBaseId,name:baseJournal?.jobs?.[0]?.base_name || "Удалённая база"})
-  const filters='<div class="journal-filters"><label><span id="job-base-label">База</span><select class="filter" id="job-base" aria-labelledby="job-base-label">'+
+  const filters='<form id="journal-query" class="journal-filters"><label><span id="job-base-label">База</span><select class="filter" id="job-base" aria-labelledby="job-base-label">'+
     selectOptions(bases,jobsBaseId,b=>b.name)+'</select></label><label><span id="job-filter-label">Состояние</span><select class="filter" id="job-filter" aria-labelledby="job-filter-label">'+
-    selectOptions(Object.entries(historyFilters).map(([id,name])=>({id,name})),jobsFilter,f=>f.name)+'</select></label>'+extraJournalFilters()+'</div>'
+    selectOptions(Object.entries(historyFilters).map(([id,name])=>({id,name})),jobsFilter,f=>f.name)+'</select></label>'+extraJournalFilters()+'</form>'
   const name = jobsBaseId ? idOf(bases,jobsBaseId).name : ""
   return (
     head("Журнал операций",(idOf(state.bases,jobsBaseId) ? btn("Карточка базы","base-overview","bases","",jobsBaseId) : "")+
@@ -930,6 +986,7 @@ function historyPath(base, before="", status=jobsFilter) {
 }
 const settingsSections = {
   settings: "Основные настройки",
+  "settings/appearance": "Цветовые схемы",
   "settings/platform": "Тонкие клиенты",
   "settings/update": "Настройки обновления",
   "settings/group": "Групповые настройки",
@@ -942,7 +999,7 @@ const settingsSections = {
   packages: "Локальные пакеты",
 }
 const settingsGroups = {
-  "Диспетчер":["settings","settings/application"],
+  "Диспетчер":["settings","settings/appearance","settings/application"],
   "Обновление":["settings/update","settings/group","packages","settings/platform"],
   "Инфраструктура":["settings/servers","settings/publications","settings/sql"],
   "Копии и хранение":["settings/backup","settings/archives"],
@@ -952,7 +1009,8 @@ function settingsHeader() {
 }
 function settingsNavigation() {
   const groups=Object.entries(settingsGroups).map(([name,routes])=>[name,routes.filter(route=>
-    route!=="settings/group" || groupNames().length || page===route)])
+    panelAccounts.visible(route) && (route!=="settings/group" || groupNames().length || page===route)
+  )]).filter(([,routes])=>routes.length)
   const links=groups.map(([name,routes])=>'<div class="settings-group"><h2>'+name+'</h2>'+
     routes.map(route=>'<a href="#'+route+'"'+(page===route ? ' aria-current="page"' : "")+'>'+
       settingsSections[route]+'</a>').join("")+'</div>').join("")
@@ -1281,7 +1339,7 @@ function serversPage() {
   const body = servers.length ? table(["Сервер", "Агент 1С", "RAS", ""], servers.map(server => ({ cells: [
     "<strong>"+esc(server.name)+'</strong><span class="sub">'+esc(server.host+":"+server.cluster_port)+"</span>",
     esc((server.agent_host || server.host)+":"+server.agent_port),
-    server.ras_port ? esc((server.ras_host || server.host)+":"+server.ras_port)+'<a class="sub rac-link" href="#cluster?server='+esc(server.id)+'">Открыть кластер</a>' : "Отключён",
+    server.ras_port || server.temporary ? (server.temporary ? "Временный RAS" : esc((server.ras_host || server.host)+":"+server.ras_port))+'<a class="sub rac-link" href="#cluster?server='+esc(server.id)+'">Открыть кластер</a>' : "Отключён",
     '<div class="rowtools">'+btn("Проверить подключение","check-server","check","",server.id)+
       btn("Изменить","edit-server","edit","",server.id)+
       iconBtn("Удалить сервер","remove-server","trash",server.id)+"</div>",
@@ -1552,13 +1610,20 @@ function serverForm(server = null) {
     '<div class="light-section"><h3>Служба администрирования RAS</h3><div class="formcols">'+
     input("Узел службы","ras_host",server?.ras_host,'maxlength="253" placeholder="Узел кластера"')+
     input("Порт службы","ras_port",server?.ras_port,port+' placeholder="Отключён"')+
-    '</div><small>Укажите порт RAS для консоли «Кластеры 1С» и резервного подключения. Стандартный порт — 1545.</small></div>'+
+    '</div><small>Укажите порт RAS для консоли «Кластеры 1С» и резервного подключения. Стандартный порт — 1545.</small>'+
+    '<label class="risk-check neutral"><input type="checkbox" name="temporary" '+(server?.temporary ? "checked" : "")+'><span>Запускать временный RAS вместо постоянного. Порт откроется на компьютере Диспетчера и может быть доступен по сети. Ограничьте входящие подключения брандмауэром. Остановка через 2 минуты без запросов.</span></label></div>'+
     '<div class="light-section"><h3>Доступ к кластеру</h3><div class="formcols">'+
     input("Имя администратора","cluster_user",server?.cluster_user,'maxlength="256" autocomplete="off"')+
     input("Пароль","cluster_password","",'type="password" maxlength="512" autocomplete="new-password"'+
       (server?.has_password ? ' placeholder="Оставить прежний"' : ""))+'</div>'+
     (server?.has_password ? '<label class="risk-check neutral"><input type="checkbox" name="clear_password"><span>Удалить сохранённый пароль</span></label>' : "")+
     '</div>'+connectionFormActions()+'</form>')
+  const fields=modal.querySelector("form").elements
+  function selectRasMode(){
+    fields.ras_port.disabled=fields.ras_host.disabled=fields.temporary.checked
+  }
+  fields.temporary.addEventListener("change",selectRasMode)
+  selectRasMode()
 }
 const databases = {postgres:"PostgreSQL",mssql:"Microsoft SQL Server"}
 function backupMethodField(value,inherit=false) {
@@ -1628,6 +1693,7 @@ function readConnectionFields(name,body) {
   if (name.endsWith("-server")) {
     body.cluster_port=Number(body.cluster_port)
     body.agent_port=Number(body.agent_port)
+    body.temporary=Boolean(body.temporary)
     body.ras_port=body.ras_port ? Number(body.ras_port) : null
     if (body.clear_password) body.cluster_password=""
   } else {
@@ -1731,10 +1797,11 @@ const mcpStatuses = {
 }
 function mcpPage() {
   const create = btn("Выдать токен", "mcp-issue", "add", "primary", "", !mcpState || Boolean(mcpState.error))
-  const heading=head("MCP",create)+'<nav class="view-switch" aria-label="Разделы MCP">'+
-    [["journal","#mcp","Журнал MCP"],["tokens","#mcp?view=tokens","Токены доступа"],
+  const heading=head("MCP",create)+'<nav class="view-switch mcp-views" aria-label="Разделы MCP">'+
+    [["activity","#mcp","Активность"],["journal","#mcp?view=journal","Журнал MCP"],["tokens","#mcp?view=tokens","Токены доступа"],
      ["nodes",nodeId ? "/#nodes" : "#nodes","Связи диспетчеров"]].map(([key,url,label])=>
       '<a href="'+url+'"'+(key===mcpView ? ' aria-current="page"' : "")+'>'+label+'</a>').join("")+'</nav>'
+  if (mcpView==="activity") return heading+'<div id="mcp-activity"></div>'
   if (!mcpState || mcpState.error)
     return heading + '<p class="panel form-area" role="status">'+esc(mcpState?.error || "Загрузка…")+'</p>'
   const catalog = new Map(mcpState.tool_catalog.map(item => [item.name, item]))
@@ -1746,7 +1813,9 @@ function mcpPage() {
     const legacy = token.legacy==="admin" ? " · CLI, полный доступ к агенту" : ""
     const profile = token.os_profile ? '<div>'+esc("Профиль ОС · "+token.os_profile.split(":")[0])+'</div>' : ""
     return {cells: [
-      '<strong>'+esc(token.owner)+'</strong><div class="sub">'+esc(token.id.slice(0,8)+legacy)+'</div>',
+      '<strong>'+esc(token.owner)+'</strong><div class="sub">'+esc(token.id.slice(0,8)+legacy)+'</div>'+
+        (token.clients?.length ? '<div class="mcp-known"><strong>Последние клиенты</strong>'+
+          token.clients.map(c=>'<div>'+esc(c.name)+' '+esc(c.version)+'</div>').join("")+'</div>' : ""),
       esc(date(token.created)),
       token.super_access ? '<strong>Супер-токен · полный доступ</strong>' :
         profile+mcpTokenRights(token,grants),
@@ -1759,7 +1828,8 @@ function mcpPage() {
     const [label, tone] = mcpStatuses[event.status] || statuses[event.status] || [event.status, ""]
     return {cells: [
       esc(date(event.started, true)),
-      esc(event.owner)+'<div class="sub">'+esc(event.token_id.slice(0,8))+'</div>',
+      esc(event.owner)+'<div class="sub">'+esc(event.token_id.slice(0,8))+'</div>'+
+        (event.client_name ? '<div class="mcp-known">'+esc(event.client_name)+' '+esc(event.client_version)+'</div>' : ""),
       esc(mcpActions[event.action] || catalog.get(event.action)?.description || event.action)+
         (catalog.has(event.action) ? '<code class="sub">'+esc(event.action)+'</code>' : ""),
       esc(event.base_name || event.base_id || "")+(event.target ? '<div class="event-target">'+esc(event.target)+'</div>' : event.base_id ? "" : "—"),
@@ -1771,7 +1841,7 @@ function mcpPage() {
   if (mcpView==="tokens") return heading+
     panel("Действующие токены", tokenRows.length ? table(["Владелец","Выдан","Права","Действия"], tokenRows) :
       empty("mcp","Нет действующих токенов","Выдайте именной токен и выберите права доступа."),"",tokenRows.length)
-  return heading+panel("События доступа", eventRows.length ? table(["Время","Владелец токена","Действие","Объект","Результат"], eventRows) +
+  return heading+panel("События доступа", eventRows.length ? table(["Время","Владелец и клиент","Действие","Объект","Результат"], eventRows) +
       (paging ? '<div class="form-area actions">'+paging+'</div>' : "") :
       empty("jobs","Журнал пуст","Здесь появятся вызовы инструментов, выпуск и отзыв токенов."))
 }
@@ -1995,10 +2065,13 @@ const pages = {
   jobs: jobsPage,
   schedules: schedulePage,
   mcp: mcpPage,
+  monitor: () => '<div id="monitor-tools"></div>',
+  backups: () => '<div id="backup-tools"></div>',
   cluster: () => '<div id="cluster-tools"></div>',
   server: () => '<div id="server-tools"></div>',
   packages: packagesPage,
   settings: settingsPage,
+  "settings/appearance": () => window.dispatcherThemes.page(),
   "settings/update": updateSettingsPage,
   "settings/platform": thinClientsPage,
   "settings/group": groupSettingsPage,
@@ -2007,6 +2080,7 @@ const pages = {
   "settings/backup": backupSettingsPage,
   "settings/sql": sqlSettingsPage,
   nodes: nodeDirectory.page,
+  users: panelAccounts.page,
   "settings/archives": archiveStoragesPage,
   "settings/application": applicationSettingsPage,
 }
@@ -2070,12 +2144,16 @@ function render() {
   const content=pages[page]()
   const inSettings=Object.hasOwn(settingsSections,page)
   const help=page==="settings" ? settingsHelp() : ""
-  replaceContent($("#content"),inSettings ? settingsHeader()+
-    '<div class="settings-layout'+(help ? " with-help" : "")+'">'+settingsNavigation()+'<div class="settings-body">'+content+'</div>'+help+'</div>' : content)
+  const body=inSettings && panelAccounts.visible("settings") ?
+    '<div class="settings-layout'+(help ? " with-help" : "")+'">'+settingsNavigation()+'<div class="settings-body">'+content+'</div>'+help+'</div>' : content
+  replaceContent($("#content"),(inSettings ? settingsHeader() : "")+body)
+  if (page==="mcp" && mcpView==="activity") mcpActivity.mount($("#mcp-activity"))
+  if (page === "monitor" || page === "backups") overviewTools.mount($("#"+(page==="monitor"?"monitor":"backup")+"-tools"),page)
   if (page === "cluster") clusterTools.mount($("#cluster-tools"))
   if (page === "server") serverTools.mount($("#server-tools"))
   if (page === "bases") syncSelectVisibleBases()
   if (page === "nodes") nodeDirectory.render()
+  if (page === "users") panelAccounts.load()
   if (page === "settings/group") syncPolicyInheritance($('[data-update-settings="group"]'))
   if (page === "settings/update") syncPolicyInheritance($('[data-update-settings="global"]'))
   if (page === "settings/publications" && publicationServers().length && publicationInventory?.key!==publicationProfileKey())
@@ -2093,14 +2171,28 @@ function renderBaseRows() {
 }
 function navigate() {
   const previousPage=page
+  if (previousPage==="mcp") mcpActivity.leave()
   if (previousPage==="cluster") clusterTools.leave()
+  if (previousPage==="monitor" || previousPage==="backups") overviewTools.leave()
   const [hash, query] = location.hash.slice(1).split("?",2)
   if (hash==="settings/nodes" || nodeId && hash==="nodes") return location.replace("/#nodes")
   page = Object.hasOwn(pages, hash) ? hash : "bases"
+  if (!panelAccounts.visible(page)) { page="bases";location.replace("#bases");return }
+  if (page==="settings" && !panelAccounts.can("settings")) {
+    page="settings/application"
+    location.replace("#"+page)
+    return
+  }
   if (page==="settings/publications" && previousPage!==page) publicationInventory=null
   const params=new URLSearchParams(query)
+  if (page==="packages") {
+    packageProduct=params.get("product")?.trim().toLowerCase() ?? null
+    groupPackages=params.get("view")!=="flat"
+    collapsedPackageGroups.delete(packageProduct)
+  }
   scheduleBaseId=page==="schedules" ? params.get("base") || "" : ""
-  mcpView=params.get("view")==="tokens" ? "tokens" : "journal"
+  mcpView=["tokens","journal"].includes(params.get("view")) ? params.get("view") : "activity"
+  if (mcpView!=="journal") mcpBefore=""
   const nextBase = page==="jobs" ? params.get("base") || "" : ""
   const status=params.get("status")
   const nextFilter=page==="jobs" && Object.hasOwn(historyFilters,status) ? status : ""
@@ -2116,7 +2208,7 @@ function navigate() {
   }
   const navPage = Object.hasOwn(settingsSections, page) || page==="packages" ? "settings" : page
   const title = routes[page] ?? settingsSections[page] ?? "Локальные пакеты"
-  $("#nav").innerHTML = Object.entries(routes)
+  $("#nav").innerHTML = Object.entries(routes).filter(([key])=>panelAccounts.visible(key))
     .map(
       ([key, title]) =>
         (key === "settings" ? '<div class="nav-break"></div>' : "") +
@@ -2131,12 +2223,12 @@ function navigate() {
         "</a>",
     )
     .join("")
-  $("#mobile-nav").innerHTML = Object.entries(mobileRoutes).map(([key,label])=>
+  $("#mobile-nav").innerHTML = Object.entries(mobileRoutes).filter(([key])=>panelAccounts.visible(key)).map(([key,label])=>
     '<a href="#'+key+'" class="mobile-navlink"'+(key===navPage ? ' aria-current="page"' : "")+'>'+
     ico(key)+'<span>'+esc(label)+'</span></a>').join("")
   nodeDirectory.badge()
   $("#crumb").textContent = title
-  $("#settings-parent").hidden=navPage!=="settings" || page==="settings"
+  $("#settings-parent").hidden=navPage!=="settings" || page==="settings" || !panelAccounts.can("settings")
   document.title = title + " · "+(nodeDirectory.title() || "Диспетчер 1С")
   closeNav()
   render()
@@ -2162,7 +2254,7 @@ function markSettings(event) {
     dirtySettings.add(form)
     form.classList.add("is-dirty")
   }
-  if (edit && modal.contains(event.target) && event.target.closest("form") &&
+  if (edit && modal.contains(event.target) && event.target.closest("form:not(#theme-editor)") &&
       !event.target.matches('[name="confirm"]')) dirtyModal=true
   if (event.type==="input" && event.target.form?.dataset.form==="remote-restore" && event.target.name!=="confirm")
     syncRemoteRestoreTarget()
@@ -2173,6 +2265,7 @@ function discardSettings() {
   if (!dirtySettings.size) return true
   if (!confirm("В настройках есть несохранённые изменения. Покинуть раздел и отменить изменения?")) return false
   dirtySettings.clear()
+  rendered.delete($("#content"))
   return true
 }
 window.addEventListener("beforeunload",event=>{
@@ -2180,7 +2273,7 @@ window.addEventListener("beforeunload",event=>{
 })
 window.addEventListener("hashchange", event => {
   if (!discardSettings() || !serverTools.leave()) {history.replaceState(null,"",event.oldURL);return}
-  const focus = ["job-filter","job-base"].includes(document.activeElement.id) ? document.activeElement.id : ""
+  const focus = ["job-filter","job-base","package-product","package-grouped"].includes(document.activeElement.id) ? document.activeElement.id : ""
   navigate()
   const control=focus && document.getElementById(focus)
   if (control) control.focus()
@@ -2196,7 +2289,7 @@ $("#nav-toggle").addEventListener("click", () => {
   $("#scrim").hidden = !open
   $("#nav-toggle").setAttribute("aria-expanded", String(open))
   $(".workarea").inert = open
-  if (open) $('#nav [aria-current="page"]').focus()
+  if (open) ($('#nav [aria-current="page"]') || $("#nav a"))?.focus()
 })
 $("#scrim").addEventListener("click", () => closeNav(true))
 $("#nav").addEventListener("click", () => closeNav())
@@ -2220,6 +2313,7 @@ async function refresh(force = false) {
     const response = await api("/api/state"+(full ? "" : "?view=live"))
     if (sequence !== newestRefresh) return
     const data = full ? response : {...state,...response}
+    if (data.user && !nodeId && !panelAccounts.sameAccount([data.user.peer,data.user.id,data.user.revision])) return
     if (full) fullStateAt=Date.now()
     for (const k of ["bases", "jobs", "actions", "packages", "schedules"])
       if (!Array.isArray(data[k])) throw new Error("Сервер вернул неполное состояние.")
@@ -2242,7 +2336,7 @@ async function refresh(force = false) {
           {...journal,received_at:data.server_now}
       }
     }
-    if (page==="mcp") {
+    if (page==="mcp" && (mcpView!=="activity" || force || !mcpState || mcpState.error)) {
       const before=mcpBefore
       const result=await api("/api/mcp"+(before ? "?before="+encodeURIComponent(before) : ""),undefined,data.token)
         .catch(error=>({error:error.message}))
@@ -2261,6 +2355,11 @@ async function refresh(force = false) {
       return
     }
     state = data
+    if (first && state.user) {
+      $("#session-exit").textContent=state.user.login+" · Выйти"
+      if (!state.user.admin) routes.users="Учётная запись"
+      navigate()
+    }
     const status=$("#app-schedule-status")
     if (status && status.textContent!==scheduleReport(data.application_schedule))
       status.textContent=scheduleReport(data.application_schedule)
@@ -2281,7 +2380,7 @@ async function refresh(force = false) {
       (force && !dirtySettings.size) ||
       (!modal.open && !$(".base-menu:popover-open") &&
         !document.activeElement.closest('#journal-query') && !["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName) &&
-        page!=="nodes" && !Object.hasOwn(settingsSections, page))
+        page!=="nodes" && page!=="users" && !Object.hasOwn(settingsSections, page))
     )
       render()
     else if (page==="bases" && !modal.open) renderBaseRows()
@@ -2329,7 +2428,9 @@ function closeModal() {
 }
 
 function pathControl(input, kind = "folder") {
-  const label = ["file","extension"].includes(kind) ? "Выбрать файл" : "Выбрать каталог"
+  if (kind==="dt" && panelAccounts.can("settings")) kind="file"
+  if (kind!=="dt" && !panelAccounts.can("settings")) return input
+  const label = ["file","extension","dt"].includes(kind) ? "Выбрать файл" : "Выбрать каталог"
   return '<span class="path-control">'+input+
     '<button type="button" class="path-pick" data-pick="'+kind+'" aria-label="'+label+'" title="'+label+'">'+
     ico("folder")+'</button></span>'
@@ -2340,7 +2441,8 @@ function pickPath(button) {
   const target=button.parentElement.querySelector("input,textarea")
   const kind=button.dataset.pick
   const multiple=kind==="folders" || kind==="extension"
-  const file=kind==="file" || kind==="extension"
+  const scoped=kind==="dt"
+  const file=kind==="file" || kind==="extension" || scoped
   const destination=kind==="destination"
   let directory=null, request=0
   picker.innerHTML='<div class="dialog-title"><h2 id="path-picker-title">'+
@@ -2349,7 +2451,8 @@ function pickPath(button) {
     '<input aria-label="Путь к каталогу" placeholder="Например, D:\\Базы">'+
     '<button class="btn" type="submit">Перейти</button></form>'+
     '<div class="actions"><button type="button" class="btn" data-picker-up>Выше</button>'+
-    '<button type="button" class="btn" data-picker-drives>Диски</button></div>'+
+    '<button type="button" class="btn" data-picker-drives>'+(scoped ? 'Каталог копий' : 'Диски')+'</button></div>'+
+    (scoped ? '<p class="sub">Здесь видны файлы DT из основного каталога копий. Другой путь можно ввести вручную в форме подключения.</p>' : '')+
     '<p class="form-error" data-picker-error hidden></p><div class="picker-list" data-picker-list></div>'+
     (destination ? '<label>Название новой папки<input data-picker-name required maxlength="200" pattern="[^\\x00-\\x1f<>:&quot;/\\\\|?*]+"></label>' : "")+
     (file ? "" : '<div class="form-actions"><button type="button" class="btn primary" data-picker-use>'+
@@ -2379,11 +2482,11 @@ function pickPath(button) {
     up.disabled=true
     if (use) use.disabled=true
     try {
-      const result=await api("/api/paths",{path,kind:file ? "file" : "folder"})
+      const result=await api(scoped ? "/api/backups/paths" : "/api/paths",{path,kind:file ? "file" : "folder"})
       if (id!==request || !picker.open) return
       directory=result
       if (location.value===path) location.value=result.path
-      up.disabled=!result.path
+      up.disabled=scoped ? !result.parent : !result.path
       if (use) use.disabled=!result.path
       entries.innerHTML=result.entries.map((entry,index)=>
         '<button type="button" class="picker-entry" data-picker-entry="'+index+'">'+
@@ -2694,7 +2797,7 @@ function importBackupForm(baseId) {
   openModal(
     "Подключить копию DT · "+base.name,
     '<form class="form" data-form="import-backup"><input name="base_id" type="hidden" value="'+esc(baseId)+'">'+
-      '<label>Полный путь к файлу DT'+pathControl('<input name="path" required placeholder="D:\\Архивы\\База.dt">',"file")+'</label>' +
+      '<label>Полный путь к файлу DT'+pathControl('<input name="path" required placeholder="D:\\Архивы\\База.dt">',"dt")+'</label>' +
       actions("Подключить копию") +
       "</form>",
   )
@@ -3183,7 +3286,7 @@ function batchOperationFields(action,suffix,base) {
   if (action==="revoke_patch")
     return '<label>Имя исправления<input name="extension'+suffix+'" required placeholder="EF_00_00000000" pattern="[Ee][Ff]_[A-Za-z0-9_]+" maxlength="128"></label>'
   if (action==="import_backup")
-    return '<label>Путь к файлу DT'+pathControl('<input name="path'+suffix+'" required placeholder="D:\\Архивы\\База.dt">',"file")+'</label>'
+    return '<label>Путь к файлу DT'+pathControl('<input name="path'+suffix+'" required placeholder="D:\\Архивы\\База.dt">',"dt")+'</label>'
   if (!["restore","restore_new"].includes(action)) return ""
   return '<label>Копия DT<select name="artifact_id'+suffix+'" required><option value="">Выберите копию</option>'+
     selectOptions(batchDtCopies(base,action),"",backupOptions)+'</select></label>'+
@@ -3507,9 +3610,19 @@ function closeReportStream() {
 }
 function openReportStream(id) {
   const output = $("#report-log-output")
+  const panel = output.closest('[role="tabpanel"]')
   const empty = $("#report-log-empty")
   const connection = $("#report-log-connection")
   const text = output.appendChild(document.createTextNode(""))
+  // Hidden panels have no scroll metrics. Remember whether the reader was following the log.
+  let follow = true
+  output.addEventListener("scroll", () => {
+    if (!panel.hidden) follow = output.scrollHeight - output.scrollTop - output.clientHeight < 12
+  })
+  $("#report-content").addEventListener("tabactivate", event => {
+    event.target.scrollIntoView({block:"nearest",inline:"nearest"})
+    if (!panel.hidden && follow) output.scrollTop = output.scrollHeight
+  })
   const source = new EventSource(nodePrefix+"/api/jobs/" + encodeURIComponent(id) + "/log")
   reportStream = source
   source.onopen = () => {
@@ -3524,12 +3637,14 @@ function openReportStream(id) {
   }
   source.onmessage = ({ data }) => {
     const entry = JSON.parse(data)
-    const atEnd = output.hidden || output.scrollHeight - output.scrollTop - output.clientHeight < 12
-    if (entry.reset) text.data = ""
+    if (entry.reset) {
+      text.data = ""
+      follow = true
+    }
     text.appendData(entry.text)
     output.hidden = text.length === 0
     empty.hidden = !output.hidden
-    if (atEnd || entry.reset) output.scrollTop = output.scrollHeight
+    if (!panel.hidden && follow) output.scrollTop = output.scrollHeight
   }
 }
 function reportJobActions(job) {
@@ -3541,23 +3656,55 @@ function reportJobActions(job) {
   if (job.stop_requested) return links+'<span class="sub" role="status">Принудительная отмена выполняется…</span>'
   return links+btn("Принудительно отменить операцию", "stop-job", "close", "danger", job.id)
 }
-function reportContent(result) {
+function reportTabs(id) {
+  const url = nodePrefix+"/api/jobs/"+encodeURIComponent(id)
+  const section = '<div data-report-block></div>'
+  const log = '<p id="report-log-connection" class="sub" role="status">Подключение к журналу…</p>'+
+    '<p id="report-log-empty" class="sub" hidden>Записей пока нет.</p>'+
+    '<pre id="report-log-output" class="log" tabindex="0" aria-label="Текстовый журнал" hidden></pre>'
+  const links = '<div class="actions"><a class="btn" href="'+url+'/report.html" target="_blank" rel="noopener">HTML-отчёт</a>'+
+    '<a class="btn" href="'+url+'/report.json" download>JSON-отчёт</a></div>'
+  return '<div id="report-content">'+window.updateSettings.tabs("report",[
+    ["Сводка",'<div id="report-summary"><p role="status">Загрузка отчёта…</p></div>'],
+    ["Этапы выполнения",section],
+    ["Текстовый журнал",log],
+    ["Параметры и результаты",section],
+    ["Связанные задания",section],
+    ["Файлы операции",section],
+    ["Доставка второй копии",section],
+    ["Ранее выполненная проверка",'<div data-report-block="interruption"></div>'],
+    ["Экспорт отчёта",links],
+  ],"Разделы отчёта")+'</div>'
+}
+function updateReportBlock(slot, html) {
+  if (rendered.get(slot) === html) return
+  const panel = slot.parentElement
+  const tab = document.getElementById(panel.getAttribute("aria-labelledby"))
+  tab.hidden = !html
+  if (!html && !panel.hidden) {
+    const summary = $('#report-content [role="tab"]')
+    summary.click()
+    summary.focus()
+  }
+  const expanded = new Set(Array.from(slot.querySelectorAll("details[open][data-report-section]"),
+    item => item.dataset.reportSection))
+  replaceContent(slot,html)
+  for (const item of slot.querySelectorAll("details[data-report-section]")) {
+    if (expanded.has(item.dataset.reportSection)) item.open = true
+  }
+}
+function renderReport(result) {
   const j = result.job
   const canRetry = result.deliveries.some((d) => d.status === "error" && d.can_retry!==0)
   const assessment=j.interruption?.assessment
-  const interruption=assessment ? '<div class="report-block" data-report-section="interruption">'+
-    '<h3>Ранее выполненная проверка</h3><p>'+esc(j.interruption.original_message)+'</p>'+
+  const interruption=assessment ? '<p>'+esc(j.interruption.original_message)+'</p>'+
     '<p class="sub">'+esc(date(assessment.checked_at,true))+
       ' · '+(assessment.source==="web" ? "Веб-интерфейс" : "Автоматическая проверка")+'</p>'+
       (assessment.version ? '<p>Версия конфигурации '+esc(assessment.version)+'</p>' : "")+
       (assessment.checks.sessions_available ? '<p>Запрет сеансов и регламентных заданий не обнаружен.</p>' : "")+
       (assessment.issues.length ? '<ul>'+assessment.issues.map(issue=>'<li>'+esc(issue)+'</li>').join("")+'</ul>' :
-        '<p>Проверка завершена.</p>')+'</div>' : ""
-  return (
-    interruption+
-    (archiveProgress(j,true) ? '<div class="report-block archive-progress">'+archiveProgress(j,true)+'</div>' : "") +
-    reportMarkup(result.content) +
-    '<div class="report-block actions">'+
+        '<p>Проверка завершена.</p>') : ""
+  const actions =
     (idOf(state.bases,j.base_id)?.pending_config===j.id ?
       btn("К применению конфигурации","base-config","packages","",j.base_id) : "")+
     (canRetry ? btn("Повторить доставку", "retry-delivery", "refresh", "", j.id) : "") +
@@ -3565,13 +3712,27 @@ function reportContent(result) {
     (j.empty_target ? btn("Повторить создание базы","retry-target","refresh","",j.id) :
       (jobFailed(j) || j.status === "reviewed") && (j.remote_archive || idOf(state.bases, j.base_id))
         ? btn("Повторить операцию", "retry", "refresh", "", j.id)
-        : "") +
-    '</div><details class="report-block" data-report-section="export"><summary>Экспорт отчёта</summary><div class="actions"><a class="btn" href="'+nodePrefix+'/api/jobs/' +
-    encodeURIComponent(j.id) +
-    '/report.html" target="_blank" rel="noopener">HTML-отчёт</a><a class="btn" href="'+nodePrefix+'/api/jobs/' +
-    encodeURIComponent(j.id) +
-    '/report.json" download>JSON-отчёт</a></div></details>'
-  )
+        : "")
+  // Keep the printable HTML contract, including reports returned by older nodes.
+  const body = document.createElement("template")
+  body.innerHTML = reportMarkup(result.content)
+  const headings = new Map(Array.from(body.content.querySelectorAll("section.report-block > h3"),
+    heading => [heading.textContent,heading]))
+  for (const slot of $("#report-content").querySelectorAll("[data-report-block]")) {
+    const heading = headings.get(slot.parentElement.dataset.upGroup)
+    if (!heading) {
+      updateReportBlock(slot,slot.dataset.reportBlock === "interruption" ? interruption : "")
+      continue
+    }
+    const block = heading.parentElement
+    block.remove()
+    heading.remove()
+    updateReportBlock(slot,block.innerHTML)
+  }
+  const progress = archiveProgress(j,true)
+  replaceContent($("#report-summary"),
+    (progress ? '<div class="report-block archive-progress">'+progress+'</div>' : "")+
+    body.innerHTML+(actions ? '<div class="report-block actions">'+actions+'</div>' : ""))
 }
 let reportRequest=0
 let reportLoading=false
@@ -3579,13 +3740,12 @@ async function getReport(id, auto = false) {
   const request=++reportRequest
   reportLoading=true
   if (!auto) {
-    openModal("Отчёт об операции",
-      '<div id="report-content">Загрузка отчёта…</div>'+
-      '<section class="live-report-log" aria-labelledby="report-log-title"><h3 id="report-log-title">Текстовый журнал</h3>' +
-      '<p id="report-log-connection" class="sub" role="status">Подключение к журналу…</p>' +
-      '<p id="report-log-empty" class="sub" hidden>Записей пока нет.</p>' +
-      '<pre id="report-log-output" class="log" tabindex="0" aria-labelledby="report-log-title" hidden></pre></section>',
-      '<div id="report-job-actions" hidden></div>')
+    openModal("Отчёт об операции",reportTabs(id),'<div id="report-job-actions" hidden></div>')
+    for (const panel of $("#report-content").querySelectorAll('[role="tabpanel"]')) {
+      panel.tabIndex = 0
+      const slot = $("[data-report-block]",panel)
+      if (slot) updateReportBlock(slot,"")
+    }
     modalReport = id
     openReportStream(id)
   }
@@ -3607,13 +3767,8 @@ async function getReport(id, auto = false) {
     const actions = reportJobActions(reportJob)
     replaceContent(toolbar, actions)
     toolbar.hidden = !actions
-    const target = $("#report-content")
-    const sections = new Map(Array.from(target.querySelectorAll("details[data-report-section]"),
-      (section) => [section.dataset.reportSection, section.open]))
-    replaceContent(target, reportContent(response))
-    for (const section of target.querySelectorAll("details[data-report-section]")) {
-      if (sections.has(section.dataset.reportSection)) section.open = sections.get(section.dataset.reportSection)
-    }
+    renderReport(response)
+    if ($('#form-error [data-cmd="report"]')) $("#form-error").hidden = true
     if (
       !jobActive(response.job) &&
       !response.bsp_monitoring &&
@@ -3623,14 +3778,16 @@ async function getReport(id, auto = false) {
   } catch (e) {
     if (gen === modalGeneration && request===reportRequest && modal.open) {
       $("#report-job-actions").hidden = true
-      rendered.delete($("#report-content"))
-      $("#report-content").innerHTML =
-        '<p role="alert">' +
+      replaceContent($("#form-error"),
         esc(e.message) +
-        '</p><div class="report-block">' +
+        '<div class="report-block">' +
         btn("Загрузить отчёт снова", "report", "refresh", "", id) +
-        "</div>"
-      if (!auto) modalReport = null
+        "</div>")
+      $("#form-error").hidden = false
+      if (!auto) {
+        $("#report-summary").textContent = ""
+        modalReport = null
+      }
     }
   } finally {
     if (request===reportRequest) reportLoading=false
@@ -3712,9 +3869,44 @@ document.addEventListener("click", async (ev) => {
     case "settings-reset":
       if (confirm("Отменить несохранённые изменения в настройках?")) {
         dirtySettings.clear()
+        rendered.delete($("#content"))
         render()
         showNotice("Несохранённые изменения отменены.")
       }
+      break
+    case "theme-activate": {
+      const theme=dispatcherThemes.activate(id)
+      rememberView("dark",dispatcherThemes.isDark(theme))
+      render()
+      dispatcherThemes.notify('Применена схема «'+theme.name+'».')
+      break
+    }
+    case "theme-create":
+      dispatcherThemes.openEditor()
+      break
+    case "theme-edit":
+      dispatcherThemes.openEditor(id)
+      break
+    case "theme-delete":
+      if (confirm("Удалить пользовательскую цветовую схему?")) {
+        const removed=dispatcherThemes.remove(id)
+        if (removed) {
+          rememberView("dark",dispatcherThemes.isDark(dispatcherThemes.active()))
+          render()
+          dispatcherThemes.notify('Схема «'+removed.name+'» удалена.')
+        }
+      }
+      break
+    case "theme-reset":
+      dispatcherThemes.reset()
+      rememberView("dark",false)
+      render()
+      dispatcherThemes.notify("Восстановлена исходная схема «Петроль».")
+      break
+    case "package-collapse":
+      if (collapsedPackageGroups.has(id)) collapsedPackageGroups.delete(id)
+      else collapsedPackageGroups.add(id)
+      render()
       break
     case "check-packages":
       b.disabled = true
@@ -4334,6 +4526,10 @@ document.addEventListener("change", (ev) => {
     updateSqlProfileFields(ev.target.form)
   if (target.id==="job-filter" || target.id==="job-base")
     location.hash=journalRoute($("#job-base").value,$("#job-filter").value,journalCriteria())
+  if (target.id==="package-product" || target.id==="package-grouped") {
+    const product=$("#package-product")
+    location.hash=packageRoute(product.selectedIndex===0 ? null : product.value, $("#package-grouped").checked)
+  }
   if (target.id==="settings-jump") location.hash=target.value
 })
 function setMutationConfirmation(field,active) {
@@ -4569,7 +4765,7 @@ document.addEventListener("submit", async (ev) => {
       return
     }
     const r = await api(paths[name], name==="batch-operation" ? await batchRequest(values) : body)
-    dirtySettings.delete(form)
+    if (dirtySettings.delete(form)) rendered.delete($("#content"))
     if (name==="stop-job") {
       await refresh(true)
       await getReport(id)
@@ -4606,6 +4802,9 @@ setupAppearance()
 nodeDirectory.start()
 if (typeof registryFilter.search==="string") searchText=registryFilter.search
 if (["all","active","attention","updates"].includes(registryFilter.scope)) registryScope=registryFilter.scope
+window.addEventListener("dispatcher-themes-changed",()=>{
+  if (page==="settings/appearance") render()
+})
 navigate()
 refresh(true)
 function pollView() {
@@ -4615,6 +4814,7 @@ function pollView() {
     if (modalReport !== null && !reportLoading) void getReport(modalReport,true)
     return
   }
+  if (connected && page==="mcp" && mcpView==="activity" && Date.now()-fullStateAt<60000 && !mcpState?.error) return
   if (!connected || ["bases", "jobs", "schedules", "mcp", "settings/application"].includes(page)) void refresh()
 }
 document.addEventListener("visibilitychange",pollView)

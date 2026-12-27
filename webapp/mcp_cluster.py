@@ -18,6 +18,8 @@ TERMINATE = "terminate_infobase_session"
 INFOBASES = "list_cluster_infobases"
 INFO = "get_cluster_infobase_settings"
 PROCESSES = "list_cluster_working_processes"
+LICENSES = "list_cluster_licenses"
+ALL_SESSIONS = "list_cluster_sessions"
 TURN_OFF = "turn_off_cluster_working_process"
 AGENT = "manage_1c_agent_service"
 
@@ -28,7 +30,7 @@ RIGHTS = {
     TERMINATE: mcp_access.SETTINGS_WRITE,
     INFO: mcp_access.SETTINGS_READ,
 }
-GLOBAL_TOOLS = {INFOBASES, PROCESSES, TURN_OFF, AGENT}
+GLOBAL_TOOLS = {INFOBASES, PROCESSES, LICENSES, ALL_SESSIONS, TURN_OFF, AGENT}
 WRITES = {SCHEDULED, SESSIONS_LOCK, TERMINATE, TURN_OFF}
 BASE_ID = dict(type="string", description="ID серверной карточки из list_infobases или list_managed_infobases.")
 UUID = dict(type="string", format="uuid")
@@ -68,6 +70,10 @@ SPECS = {
     INFO: ("Прочитать настройки ИБ из кластера. Укажите base_id или, для общего доступа к кластеру, server_id и infobase_id "
            "из list_cluster_infobases.",
            dict(base_id=BASE_ID, **SERVER, infobase_id=UUID), ()),
+    LICENSES: ("Занятые лицензии сеансов и процессов выбранного кластера, с признаками неполного опроса.",
+               dict(**SERVER, **PAGE), ("server_id",)),
+    ALL_SESSIONS: ("Сеансы всех ИБ выбранного кластера с PID и показателями ожиданий.",
+                   dict(**SERVER, **PAGE), ("server_id",)),
     PROCESSES: ("Получить рабочие процессы кластера или свойства одного процесса по UUID.",
                 dict(**SERVER, **PAGE, process_id=UUID), ("server_id",)),
     TURN_OFF: ("Штатно выключить один рабочий процесс кластера через RAS. Кластер управляет замещением процесса.",
@@ -203,6 +209,19 @@ def profile_target(desk, args):
 
 
 def cluster_call(desk, name, args):
+    if name in (ALL_SESSIONS, LICENSES):
+        import cluster_monitor
+        key = "licenses" if name==LICENSES else "sessions"
+        result = cluster_monitor.snapshot(desk,dict(server_id=args.get("server_id"),version=args.get("platform_version"),
+                                                   section="licenses" if name==LICENSES else "session"))
+        rows = result.pop("rows")
+        for row in rows:
+            row.pop("revision",None)
+            row.pop("context",None)
+        result.pop("context",None)
+        result.pop("pools",None)
+        result["cluster_id"] = result.pop("cluster")
+        return dict(result, **page(rows,key,args))
     platform, access, cluster = profile_target(desk, args)
     cluster_id = cluster.split("=", 1)[1]
     if name == INFOBASES:

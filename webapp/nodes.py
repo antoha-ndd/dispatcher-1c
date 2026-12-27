@@ -1,9 +1,11 @@
 """Direct TLS links with separately negotiated, revocable management rights."""
 import base64
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import json
+import logging
 import re
 import secrets
 import socket
@@ -24,6 +26,7 @@ from websockets.sync.server import serve
 import engine
 import mcp_access
 import node_rpc
+from version import VERSION
 
 TLS_NAME = "dispatcher.invalid"
 OPTIONS = dict(compression=None, open_timeout=10, close_timeout=2, ping_interval=15,
@@ -31,6 +34,38 @@ OPTIONS = dict(compression=None, open_timeout=10, close_timeout=2, ping_interval
 NETWORK_ERRORS = (OSError, EOFError, WebSocketException, TimeoutError, ValueError,
                   KeyError, TypeError, RecursionError, sqlite3.Error, InvalidSignature, UnsupportedAlgorithm)
 TTL = 24 * 60 * 60
+RESYNC = "dispatcher-resync"
+DEFAULT_RECOVERY = dict(enabled=True, initial_delay=1, max_delay=30, max_attempts=0)
+
+
+def recovery_policy(data):
+    enabled, initial = data.get("enabled"), data.get("initial_delay")
+    maximum, limit = data.get("max_delay"), data.get("max_attempts")
+    if type(enabled) is not bool:
+        raise ValueError("Укажите, нужно ли восстанавливать связь автоматически.")
+    if type(initial) is not int or type(maximum) is not int or not 1 <= initial <= maximum <= 3600:
+        raise ValueError("Укажите паузы от 1 до 3600 секунд. Максимальная пауза не может быть короче первой.")
+    if type(limit) is not int or not 0 <= limit <= 1000:
+        raise ValueError("Укажите от 0 до 1000 попыток. Ноль означает без ограничения.")
+    return dict(enabled=enabled, initial_delay=initial, max_delay=maximum, max_attempts=limit)
+
+
+@dataclass
+class Retry:
+    """Only live during an outage. Count scheduled attempts when they start."""
+    attempts: int = 0
+    due: float | None = None
+    next_at: float | None = None
+
+    def schedule(self, policy):
+        limit = policy["max_attempts"]
+        if not policy["enabled"] or (limit and self.attempts >= limit):
+            self.due = self.next_at = None
+            return
+        # Bound the exponent even for an unlimited series. 2**12 exceeds 3600 s.
+        delay = min(policy["initial_delay"] * 2 ** min(self.attempts, 12), policy["max_delay"])
+        self.due = time.monotonic() + delay
+        self.next_at = time.time() + delay
 
 
 def prepare(db):
@@ -122,7 +157,7 @@ class Nodes:
         self.connected = {}
         self.controllers = {}
         self.dialing = set()
-        self.errors = {}
+        self.retries = {}
         self.listener = self.control = None
         self.offers = {}
         self.failure = ""
@@ -136,6 +171,13 @@ class Nodes:
                 row = db.execute("SELECT * FROM node_settings").fetchone()
             self.settings = dict(row)
             self.peers = {r["id"]:json.loads(r["payload"]) for r in db.execute("SELECT * FROM node_links")}
+            db.execute("DELETE FROM peer_users")
+            if not db.execute("SELECT 1 FROM panel_users LIMIT 1").fetchone():
+                for peer in self.peers.values():
+                    if peer["grant"] or peer["granted"] or peer["offer"] or peer["ask"]:
+                        self.clear_control(peer)
+                        db.execute("UPDATE node_links SET payload=? WHERE id=?",(json.dumps(peer),peer["id"]))
+                db.execute("UPDATE mcp_tokens SET revoked=CURRENT_TIMESTAMP WHERE revoked IS NULL AND node_peer<>''")
         self.id = fingerprint(self.settings["certificate"])
 
     def context(self, remote=None, *, pairing=False):
@@ -167,7 +209,7 @@ class Nodes:
     def start(self, control):
         with self.lock:
             self.control = control
-            if self.settings["enabled"] and not self.closed:
+            if self.settings["enabled"] and not self.closed and not self.listener:
                 try:
                     self.listen()
                 except NETWORK_ERRORS:
@@ -178,10 +220,18 @@ class Nodes:
                     return
                 for peer in list(self.peers.values()):
                     self.expire(peer)
-                    if (self.peers.get(peer["id"]) is peer and peer["host"] and peer["state"] in ("pending","linked","closing")
-                            and peer["id"] not in self.dialing and not self.blocked(peer["ip"])):
-                        self.dialing.add(peer["id"])
-                        threading.Thread(target=self.dial, args=(peer,), daemon=True).start()
+                    key = peer["id"]
+                    if (self.peers.get(key) is not peer or not peer["host"]
+                            or peer["state"] not in ("pending","linked","closing")
+                            or key in self.dialing or self.blocked(peer["ip"])):
+                        continue
+                    retry = self.retries.get(key)
+                    if retry:
+                        if retry.due is None or retry.due > time.monotonic():
+                            continue
+                        retry.attempts += 1
+                    self.dialing.add(key)
+                    threading.Thread(target=self.dial, args=(peer,), daemon=True).start()
 
     def listen(self):
         ctx = self.context()
@@ -211,14 +261,16 @@ class Nodes:
         self.listener, self.tls = listener, ctx
         threading.Thread(target=listener.serve_forever, daemon=True).start()
 
-    def disconnect(self, identifier):
+    def disconnect(self, identifier, *, resync=False):
         self.controllers.pop(identifier, None)
         ws = self.connected.pop(identifier, None)
         if ws:
             if self.peers[identifier]["grant"]:
+                self.desk.accounts.drop_peer(identifier)
                 self.desk.server_panel.close_peer(identifier)
                 self.desk.os_management.cancel_peer(identifier)
-            threading.Thread(target=ws.close, daemon=True).start()
+            # A role change requires a fresh handshake even with automatic retries off.
+            threading.Thread(target=ws.close, kwargs={"reason":RESYNC if resync else ""}, daemon=True).start()
 
     def stop_listening(self):
         self.offers.clear()
@@ -272,6 +324,7 @@ class Nodes:
     def persist(self, peer, *, revoke=False):
         with self.desk.db() as db:
             if revoke:
+                db.execute("DELETE FROM peer_users WHERE peer=?",(peer["id"],))
                 for row in list(db.execute("SELECT id FROM mcp_tokens WHERE node_peer=? AND revoked IS NULL",
                                            (peer["id"],))):
                     mcp_access.revoke(db, row[0])
@@ -279,6 +332,7 @@ class Nodes:
                        (peer["id"], json.dumps(peer)))
         self.peers[peer["id"]] = peer
         if revoke:
+            self.desk.accounts.drop_peer(peer["id"])
             self.desk.server_panel.close_peer(peer["id"])
             self.desk.os_management.cancel_peer(peer["id"])
             self.desk.wake.set()
@@ -294,6 +348,7 @@ class Nodes:
                     pairing=pairing, state="pending", expires=int(time.time()) + TTL,
                     ask="", ask_until=0, offer="", offer_until=0, grant="", granted="", denied="")
         self.persist(peer)
+        self.retries.pop(key, None)
         return peer
 
     def expire(self, peer):
@@ -303,6 +358,7 @@ class Nodes:
                 with self.desk.db() as db:
                     db.execute("DELETE FROM node_links WHERE id=?", (peer["id"],))
                 del self.peers[peer["id"]]
+                self.retries.pop(peer["id"], None)
             else:
                 self.end_link(peer, "closed")
             return
@@ -317,7 +373,7 @@ class Nodes:
         peer.update(ask="", ask_until=0, offer="", offer_until=0, grant="", granted="")
 
     def end_control(self, peer):
-        self.disconnect(peer["id"])
+        self.disconnect(peer["id"], resync=True)
         self.clear_control(peer)
         self.persist(peer, revoke=True)
 
@@ -327,11 +383,45 @@ class Nodes:
         pending_notice = state == "closing" or (state == "closed" and not peer["host"]
                                                 and peer["state"] in ("linked", "blocked"))
         peer.update(state=state, expires=0 if pending_notice or state == "blocked" else int(time.time()) + TTL)
+        self.retries.pop(peer["id"], None)
         self.end_control(peer)
 
     def code(self, peer):
         value = "".join(sorted((self.id, peer["id"]))) + peer["pairing"]
         return fingerprint(value.encode())[:12].upper()
+
+    def recovery_status(self, peer):
+        if not peer["host"] or peer["state"] != "linked":
+            return None
+        key = peer["id"]
+        policy = peer.get("recovery", DEFAULT_RECOVERY)
+        retry = self.retries.get(key)
+        if key in self.connected:
+            status = "online"
+        elif not retry or key in self.dialing:
+            status = "connecting"
+        elif retry.due is not None:
+            status = "waiting"
+        else:
+            status = "exhausted" if policy["enabled"] else "manual"
+        return dict(policy, status=status, attempts=retry.attempts if retry else 0,
+                    next_at=retry.next_at if status == "waiting" else None)
+
+    def save_recovery(self, peer, data):
+        policy = recovery_policy(data)
+        previous = peer.get("recovery", DEFAULT_RECOVERY)
+        if policy == previous:
+            return
+        peer["recovery"] = policy
+        try:
+            self.persist(peer)
+        except sqlite3.Error:
+            peer["recovery"] = previous
+            raise
+        key = peer["id"]
+        if key in self.retries:
+            self.retries[key] = Retry()
+            self.retries[key].schedule(policy)
 
     def snapshot(self):
         with self.lock:
@@ -339,7 +429,9 @@ class Nodes:
             for key, peer in self.peers.items():
                 if peer["state"] in ("closed", "closing"):
                     continue
-                rows.append(dict(id=key, name=peer["name"], host=peer["host"], port=peer["port"],
+                controller=self.controllers.get(key)
+                rows.append(dict(version=peer.get("version",""),auto_update=peer.get("auto_update",True),
+                    update_note=controller.updates.note if controller else "",id=key, name=peer["name"], host=peer["host"], port=peer["port"],
                     ip=peer["ip"], outgoing=bool(peer["host"]), state=peer["state"],
                     online=key in self.connected, code=self.code(peer), expires=peer["expires"],
                     managing=bool(peer["granted"]), managed=bool(peer["grant"]),
@@ -347,8 +439,10 @@ class Nodes:
                     incoming=bool(peer["offer"] and not peer["grant"]),
                     request=peer["offer"] or peer["ask"],
                     deadline=peer["offer_until"] or peer["ask_until"],
-                    blocked_ip=self.blocked(peer["ip"]), error=self.errors.get(key, "")))
-            return dict(id=self.id, name=self.settings["name"], enabled=bool(self.settings["enabled"]),
+                    blocked_ip=self.blocked(peer["ip"]), recovery=self.recovery_status(peer),
+                    error="Нет связи. Проверьте адрес, сертификат и доступ на другом сервере."
+                    if key in self.retries else ""))
+            return dict(id=self.id, version=VERSION,name=self.settings["name"], enabled=bool(self.settings["enabled"]),
                         address=self.settings["address"], port=self.settings["port"], error=self.failure,
                         listening=bool(self.listener), peers=rows)
 
@@ -367,6 +461,24 @@ class Nodes:
                 raise ValueError("Заявка устарела. Обновите список связей.")
             key = peer["id"]
             state = peer["state"]
+            if action in ("recovery", "reconnect"):
+                if state != "linked" or not peer["host"] or self.blocked(peer["ip"]) or self.closed:
+                    raise ValueError("Восстановление настраивается на стороне исходящей связи.")
+                if action == "reconnect":
+                    if key in self.connected or key in self.dialing or key not in self.retries:
+                        raise ValueError("Подключение уже установлено или выполняется.")
+                    self.retries.pop(key)
+                else:
+                    self.save_recovery(peer, data)
+                return self.snapshot()
+            if action in ("auto-update","retry-update") and state=="linked":
+                if action=="auto-update":
+                    peer["auto_update"]=data.get("enabled") is True
+                    self.persist(peer)
+                controller=self.controllers.get(key)
+                if controller:
+                    controller.updates.wake.set()
+                return self.snapshot()
             if state == "blocked":
                 if action != "unblock":
                     raise ValueError("Сначала снимите блокировку.")
@@ -385,10 +497,12 @@ class Nodes:
                 if action == "accept":
                     peer.update(state="linked", expires=0)
                     self.persist(peer)
-                    self.disconnect(key)
+                    self.disconnect(key, resync=True)
                 else:
                     self.end_link(peer, "rejected")
             elif state == "linked":
+                if action in ("request","allow") and not peer.get("version"):
+                    raise ValueError("Обновите оба диспетчера до версии 1.6.57 или новее.")
                 if action == "request" and not (peer["offer"] or peer["ask"]) and key in self.connected:
                     peer.update(ask=secrets.token_hex(16), ask_until=int(time.time()) + TTL)
                 elif not data.get("request") or data["request"] != (peer["offer"] or peer["ask"]):
@@ -401,7 +515,7 @@ class Nodes:
                 else:
                     raise ValueError("Действие недоступно.")
                 self.persist(peer)
-                self.disconnect(key)
+                self.disconnect(key, resync=True)
             else:
                 raise ValueError("Действие недоступно.")
             return self.snapshot()
@@ -409,6 +523,7 @@ class Nodes:
     def join(self, data):
         host, port = str(data.get("host", "")).strip(), data.get("port")
         url = endpoint(host, port)
+        stage = "адрес"
         try:
             # Bootstrap only. Pin the discovered leaf before exchanging any application data.
             address = socket.gethostbyname(host)
@@ -421,26 +536,35 @@ class Nodes:
             bootstrap.minimum_version = ssl.TLSVersion.TLSv1_3
             bootstrap.check_hostname = False
             bootstrap.verify_mode = ssl.CERT_NONE
+            stage = "сертификат"
             with connect(url, ssl=bootstrap, proxy=None, **OPTIONS) as ws:
                 der = certificate(encode(peer_der(ws)))
             key = fingerprint(der)
             with self.lock:
                 if key == self.id or self.peers.get(key, {}).get("state") in ("linked","pending","blocked"):
                     raise ValueError()
+            stage = "регистрация"
             with self.open(url, der, pairing=True) as ws:
                 message(ws, enroll=encode(self.settings["certificate"]))
                 pairing = receive(ws)["pairing"]
                 if not re.fullmatch("[a-f0-9]{32}", pairing):
                     raise ValueError()
             # The receiver creates a visible request only after proof of the client's private key.
+            stage = "подтверждение заявки"
             with self.open(url, der) as ws:
+                # The peer may close immediately after its reply, before
+                # receive() returns control to this thread.
+                ip = ws.remote_address[0]
                 message(ws, submit=pairing, name=self.settings["name"])
                 reply = receive(ws)
                 if reply.get("submitted") != pairing:
                     raise ValueError()
-                with self.lock:
-                    self.add(checked_name(reply["name"]), der, pairing, ws.remote_address[0], host, port)
-        except NETWORK_ERRORS:
+            stage = "сохранение"
+            with self.lock:
+                self.add(checked_name(reply["name"]), der, pairing, ip, host, port)
+        except NETWORK_ERRORS as exc:
+            logging.getLogger(__name__).warning("Связь, этап %s — %s (код %s)",
+                                                stage, type(exc).__name__, getattr(exc, "errno", None))
             raise ValueError("Запрос связи не отправлен. Проверьте адрес, порт, блокировки и версию Диспетчера.") from None
         return self.snapshot()
 
@@ -468,6 +592,7 @@ class Nodes:
 
     def describe(self, peer):
         return dict(name=self.settings["name"], pairing=peer["pairing"], state=peer["state"],
+                    version=VERSION,
                     ask=peer["ask"], until=peer["ask_until"], grant=peer["grant"], denied=peer["denied"])
 
     def sync(self, peer, request, ip):
@@ -491,10 +616,15 @@ class Nodes:
                 raise ValueError()
         if type(until) is not int or until < 0:
             raise ValueError()
-        peer.update(ip=ip, name=name)
+        version=request.get("version","")
+        if not isinstance(version,str) or not re.fullmatch(r"(?:[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})?",version):
+            raise ValueError()
+        peer.update(ip=ip, name=name,version=version)
         if peer["host"] and remote == "linked":
             peer.update(state="linked", expires=0)
-        if peer["state"] == "linked":
+        if not version:
+            self.clear_control(peer)
+        elif peer["state"] == "linked":
             if peer["ask"] and (request["denied"] == peer["ask"]
                                 or peer["granted"] and request["grant"] != peer["ask"]):
                 peer.update(ask="", ask_until=0, granted="")
@@ -517,9 +647,9 @@ class Nodes:
     def register(self, peer, ws):
         key = peer["id"]
         self.connected[key] = ws
-        self.errors.pop(key, None)
+        self.retries.pop(key, None)
         if peer["granted"]:
-            self.controllers[key] = node_rpc.Controller(ws)
+            self.controllers[key] = node_rpc.Controller(ws,self.desk,key)
         return self.controllers.get(key), peer["grant"]
 
     def run_channel(self, ws, key, controller, grant):
@@ -536,11 +666,12 @@ class Nodes:
     def cleanup(self, key, ws):
         with self.lock:
             if ws is not None and key and self.connected.get(key) is ws:
+                self.connected.pop(key, None)
                 if self.peers[key]["grant"]:
+                    self.desk.accounts.drop_peer(key)
                     self.desk.server_panel.close_peer(key)
                     self.desk.os_management.cancel_peer(key)
                 self.controllers.pop(key, None)
-                self.connected.pop(key, None)
 
     def incoming(self, ws):
         key = None
@@ -580,8 +711,8 @@ class Nodes:
                         peer["expires"] = int(time.time()) + TTL
                         self.persist(peer)
                     return
+                message(ws, **response)
                 role = self.register(peer, ws)
-            message(ws, **response)
             self.run_channel(ws, key, *role)
         except NETWORK_ERRORS:
             pass
@@ -590,43 +721,48 @@ class Nodes:
 
     def dial(self, peer):
         key = peer["id"]
-        delay = .3
+        ws = sent = None
+        registered = False
         try:
-            while not self.desk.stopping.is_set():
+            with self.lock:
+                if (self.closed or self.desk.stopping.is_set() or self.peers.get(key) is not peer
+                        or peer["state"] not in ("pending","linked","closing") or self.blocked(peer["ip"])):
+                    return
+                sent = self.describe(peer)
+            url = endpoint(peer["host"], peer["port"])
+            if self.blocked(socket.gethostbyname(peer["host"])):
+                raise ValueError()
+            with self.open(url, decode(peer["certificate"])) as ws:
+                ip = ws.remote_address[0]
+                message(ws, **sent)
+                request = receive(ws)
                 with self.lock:
-                    if (self.closed or self.peers.get(key) is not peer
-                            or peer["state"] not in ("pending","linked","closing") or self.blocked(peer["ip"])):
+                    if self.peers.get(key) is not peer or sent != self.describe(peer):
                         return
-                    sent = self.describe(peer)
-                ws = None
-                try:
-                    url = endpoint(peer["host"], peer["port"])
-                    if self.blocked(socket.gethostbyname(peer["host"])):
+                    self.expire(peer)
+                    self.sync(peer, request, ip)
+                    if peer["state"] not in ("pending","linked"):
                         return
-                    with self.open(url, decode(peer["certificate"])) as ws:
-                        message(ws, **sent)
-                        request = receive(ws)
-                        with self.lock:
-                            if self.peers.get(key) is not peer or sent != self.describe(peer):
-                                continue
-                            self.expire(peer)
-                            self.sync(peer, request, ws.remote_address[0])
-                            if peer["state"] not in ("pending","linked"):
-                                return
-                            role = self.register(peer, ws)
-                        delay = .3
-                        self.run_channel(ws, key, *role)
-                except NETWORK_ERRORS:
-                    with self.lock:
-                        if self.peers.get(key) is peer:
-                            self.errors[key] = "Нет связи. Проверьте адрес, сертификат и доступ на другом сервере."
-                    delay = min(delay * 2, 30)
-                finally:
-                    self.cleanup(key, ws)
-                self.desk.stopping.wait(delay)
+                    role = self.register(peer, ws)
+                    registered = True
+                self.run_channel(ws, key, *role)
+        except NETWORK_ERRORS:
+            pass
         finally:
             with self.lock:
                 self.dialing.discard(key)
+                # Both a normal close and a network exception can end an RPC stream.
+                # Only a planned role change or stale handshake skips the outage policy.
+                if registered:
+                    lost = self.connected.get(key) is ws and ws.close_reason != RESYNC
+                else:
+                    lost = sent is not None and sent == self.describe(peer)
+                self.cleanup(key, ws)
+                if (lost and not self.closed and self.peers.get(key) is peer
+                        and peer["state"] in ("pending", "linked", "closing")):
+                    # Enrollment and deletion notices must not depend on a link's retry limit.
+                    policy = peer.get("recovery", DEFAULT_RECOVERY) if peer["state"] == "linked" else DEFAULT_RECOVERY
+                    self.retries.setdefault(key, Retry()).schedule(policy)
 
     def forward(self, handler):
         match = re.fullmatch(r"/nodes/([a-f0-9]{64})(/.*)", handler.path)

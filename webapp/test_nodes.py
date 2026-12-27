@@ -4,13 +4,16 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import app
 import nodes
+import test_panel_login
 
 
 def until(predicate, timeout=20):
@@ -26,7 +29,7 @@ def request(server, path, data=None, headers=None, raw=False):
     try:
         body = data if data is None or isinstance(data, bytes) else json.dumps(data).encode()
         conn.request("GET" if data is None else "POST", path, body,
-                     {"Content-Type":"application/json", **(headers or {})})
+                     {"Content-Type":"application/json", "Cookie":server.cookie, **(headers or {})})
         response = conn.getresponse()
         body = response.read()
         return response.status, body if raw else (json.loads(body) if body else {})
@@ -34,13 +37,30 @@ def request(server, path, data=None, headers=None, raw=False):
         conn.close()
 
 
+class RetryTests(unittest.TestCase):
+    def test_deadlines_and_limit(self):
+        retry = nodes.Retry()
+        policy = dict(nodes.DEFAULT_RECOVERY, initial_delay=3, max_delay=10)
+        with patch.object(nodes.time, "monotonic", return_value=100), patch.object(nodes.time, "time", return_value=500):
+            for count, delay in [(0,3), (1,6), (2,10), (100000,10)]:
+                retry.attempts = count
+                retry.schedule(policy)
+                self.assertEqual((retry.due, retry.next_at), (100+delay, 500+delay))
+            retry.schedule(dict(policy, max_attempts=1))
+            self.assertIsNone(retry.due)
+            self.assertIsNone(retry.next_at)
+            retry.schedule(dict(policy, enabled=False))
+            self.assertIsNone(retry.due)
+
+
 class NodeTests(unittest.TestCase):
-    def start(self, root):
+    def start(self, root, setup=True):
         server = app.LocalServer(("127.0.0.1", 0), app.Handler)
         server.hosts = {f"127.0.0.1:{server.server_port}"}
         server.active_posts = 0
         server.request_lock = threading.Lock()
         server.desk = app.Desk(root)
+        server.cookie = test_panel_login.cookie(server.desk,server.server_port) if setup else ''
         for fn, args in [(server.serve_forever, (.05,)), (server.desk.nodes.start, (server,))]:
             threading.Thread(target=fn, args=args, daemon=True).start()
         self.addCleanup(self.stop, server)
@@ -108,6 +128,26 @@ class NodeTests(unittest.TestCase):
         self.link(self.b)
         return self.manage(self.a, self.b)
 
+    def test_join_peer_closes_after_acknowledgement(self):
+        receive = nodes.receive
+        replies = []
+        def close_after_reply(ws):
+            data = receive(ws)
+            if "submitted" in data:
+                replies.append(data["submitted"])
+                ws.close()
+            return data
+
+        with patch.object(nodes, "receive", close_after_reply):
+            self.join(self.b)
+        self.assertEqual(len(replies), 1)
+        for server in (self.a, self.b):
+            peer, = server.desk.nodes.peers.values()
+            self.assertEqual(peer["pairing"], replies[0])
+            self.assertEqual(peer["ip"], "127.0.0.1")
+            self.assertEqual(peer["state"], "pending")
+            self.assertFalse(peer["grant"])
+
     def test_control_and_mcp(self):
         a, b = self.pair()
         root = self.prefix
@@ -120,7 +160,11 @@ class NodeTests(unittest.TestCase):
         csrf = {"X-CSRF":self.b.desk.token}
         status, login = request(self.a, root+"/api/server/login", {}, csrf)
         self.assertEqual(status, 200, login)
-        self.b.desk.server_panel.authorize(login["session"], b["id"].encode())
+        user=self.a.desk.accounts.resolve(self.a.cookie.split("=",1)[1])
+        scope=":".join((b["id"],user["id"],user["revision"])).encode()
+        self.b.desk.server_panel.authorize(login["session"],scope)
+        with self.assertRaises(ValueError):
+            self.b.desk.server_panel.authorize(login["session"],b["id"].encode())
         status, issued = request(self.a, root+"/api/mcp/tokens", dict(owner="Node", super_access=True), csrf)
         self.assertEqual(status, 200, issued)
         rpc = dict(jsonrpc="2.0", id=1, method="tools/list")
@@ -132,6 +176,22 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(status, 200, result.keys())
         self.assertTrue(result["result"]["tools"])
         self.assertEqual(request(self.b, "/mcp", rpc, auth)[0], 401)
+        conn = http.client.HTTPConnection(*self.a.server_address, timeout=10)
+        try:
+            init = dict(rpc, method="initialize", params=dict(protocolVersion="2025-11-25",
+                        clientInfo=dict(name="Node client", version="2.1")))
+            conn.request("POST", root+"/mcp", json.dumps(init), {**auth, "Content-Type":"application/json"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200, response.read())
+            session = response.getheader("Mcp-Session-Id")
+            self.assertTrue(session)
+        finally:
+            conn.close()
+        call = dict(rpc, method="tools/call", params={"name":"list_infobases"})
+        self.assertEqual(request(self.a, root+"/mcp", call, {**auth, "Mcp-Session-Id":session})[0], 200)
+        event = request(self.a, root+"/api/mcp", headers=csrf)[1]["events"][0]
+        self.assertEqual((event["owner"], event["client_name"], event["client_version"]), ("Node","Node client","2.1"))
+        self.assertEqual(request(self.a, root+"/api/mcp/activity", headers=csrf)[1]["calls"], [])
         self.action(self.b, "end", b)
         self.assertFalse(self.b.desk.server_panel.sessions)
         with self.b.desk.db() as db:
@@ -152,6 +212,114 @@ class NodeTests(unittest.TestCase):
         self.action(self.a, "remove", a)
         self.assertEqual(request(self.a, self.prefix+"/api/state")[0], 503)
         self.assertFalse(self.a.desk.nodes.snapshot()["peers"])
+
+    def recovery(self):
+        return self.row(self.b, self.a)["recovery"]
+
+    def test_recovery_settings_and_manual_mode(self):
+        self.link(self.b)
+        a, b = self.row(self.a,self.b), self.row(self.b,self.a)
+        self.assertIsNone(a["recovery"])
+        self.assertEqual(b["recovery"], dict(nodes.DEFAULT_RECOVERY, status="online", attempts=0, next_at=None))
+        settings = dict(b, enabled=False, initial_delay=5, max_delay=90, max_attempts=3)
+        for invalid in [dict(enabled=1), dict(code="wrong"), dict(initial_delay=0), dict(initial_delay=True),
+                        dict(max_delay=4), dict(max_delay=3601), dict(max_attempts=3.5),
+                        dict(max_attempts=-1), dict(max_attempts=1001)]:
+            self.action(self.b, "recovery", dict(settings, **invalid), 400)
+        self.action(self.a, "recovery", dict(settings,id=a["id"]), 400)
+        self.action(self.a, "reconnect", a, 400)
+        self.action(self.b, "reconnect", b, 400)
+        socket = self.b.desk.nodes.connected[b["id"]]
+        self.action(self.b, "recovery", settings)
+        self.assertIs(self.b.desk.nodes.connected[b["id"]], socket)
+        # Neither side's intentional changes of role count as a link failure.
+        self.manage(self.a, self.b)
+        self.stop(self.b)
+        until(lambda: not self.row(self.a,self.b)["online"])
+        self.b = self.start(self.root / "b")
+        until(lambda: a["id"] in self.a.desk.nodes.controllers)
+        self.assertEqual(self.recovery(), dict(enabled=False, initial_delay=5, max_delay=90,
+                                              max_attempts=3, attempts=0, status="online", next_at=None))
+        self.action(self.a, "save", dict(self.settings, enabled=False))
+        until(lambda: self.recovery()["status"] == "manual")
+        self.assertIsNone(self.recovery()["next_at"])
+        self.action(self.a, "save", self.settings)
+        self.assertEqual(request(self.a, self.prefix+"/api/state")[0], 503)
+        self.action(self.b, "reconnect", b)
+        until(lambda: a["id"] in self.a.desk.nodes.controllers)
+        self.assertEqual(request(self.a, self.prefix+"/api/state")[1]["token"], self.b.desk.token)
+        self.action(self.a, "end", self.row(self.a,self.b))
+        until(lambda: self.row(self.b,self.a)["online"] and not self.row(self.b,self.a)["managed"])
+
+    def test_recovery_limit_and_reconfiguration(self):
+        a, b = self.pair()
+        settings = dict(b, enabled=True, initial_delay=1, max_delay=1, max_attempts=1)
+        self.action(self.b, "recovery", settings)
+        with patch.object(self.b.desk.nodes, "open", side_effect=ConnectionRefusedError) as attempt:
+            self.action(self.a, "save", dict(self.settings, enabled=False))
+            until(lambda: self.recovery()["status"] == "waiting")
+            self.assertEqual(self.recovery()["attempts"], 0)
+            self.assertAlmostEqual(self.recovery()["next_at"], time.time()+1, delta=.5)
+            until(lambda: self.recovery()["status"] == "exhausted")
+            self.assertEqual(self.recovery()["attempts"], 1)
+            self.assertIsNone(self.recovery()["next_at"])
+            self.action(self.a, "save", self.settings)
+            self.action(self.b, "recovery", dict(settings, initial_delay=120, max_delay=120))
+            self.assertEqual(self.recovery()["status"], "waiting")
+            self.assertAlmostEqual(self.recovery()["next_at"], time.time()+120, delta=1)
+            self.action(self.b, "recovery", dict(settings, enabled=False))
+            self.assertEqual(self.recovery()["status"], "manual")
+            self.assertEqual(attempt.call_count, 1)
+        self.action(self.b, "recovery", settings)
+        until(lambda: a["id"] in self.a.desk.nodes.controllers)
+        self.assertEqual(self.recovery()["attempts"], 0)
+        self.assertIsNone(self.recovery()["next_at"])
+
+    def test_recovery_manual_override_and_delete_offline(self):
+        self.link(self.b)
+        b = self.row(self.b,self.a)
+        self.action(self.b, "recovery", dict(b, enabled=True, initial_delay=3600, max_delay=3600, max_attempts=0))
+        self.action(self.a, "save", dict(self.settings, enabled=False))
+        until(lambda: self.recovery()["status"] == "waiting")
+        self.action(self.a, "save", self.settings)
+        with self.b.desk.nodes.lock:
+            self.b.desk.nodes.action("reconnect", b)
+            with self.assertRaises(ValueError):
+                self.b.desk.nodes.action("reconnect", b)
+        until(lambda: self.recovery()["status"] == "online")
+        self.action(self.b, "recovery", b | nodes.DEFAULT_RECOVERY | {"enabled":False})
+        self.action(self.a, "save", dict(self.settings, enabled=False))
+        until(lambda: self.recovery()["status"] == "manual")
+        self.action(self.b, "remove", b)
+        self.action(self.b, "reconnect", b, 400)
+        self.action(self.a, "save", self.settings)
+        until(lambda: not self.row(self.a,self.b))
+        self.assertNotIn(b["id"], self.b.desk.nodes.retries)
+
+    def test_recovery_abrupt_disconnect_isolated_per_peer(self):
+        a, b = self.pair()
+        other = self.start(self.root / "other")
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.action(other, "save", dict(self.settings, name="Other", port=port))
+        self.action(self.b, "join", dict(host="127.0.0.1", port=port))
+        self.action(other, "accept", self.row(other,self.b))
+        until(lambda: self.row(self.b,other)["state"] == "linked" and self.row(self.b,other)["online"])
+        second = self.row(self.b,other)
+        self.action(self.b, "recovery", second | nodes.DEFAULT_RECOVERY | {"enabled":False})
+        connections = self.b.desk.nodes.connected
+        previous, unchanged = connections[b["id"]], connections[second["id"]]
+        previous.socket.shutdown(socket.SHUT_RDWR)
+        until(lambda: self.recovery()["status"] == "waiting")
+        until(lambda: self.recovery()["status"] == "online" and a["id"] in self.a.desk.nodes.controllers)
+        self.assertIsNot(connections[b["id"]], previous)
+        self.assertIs(connections[second["id"]], unchanged)
+        self.assertEqual(self.row(self.b,self.a)["code"], b["code"])
+        self.assertEqual(request(self.a, self.prefix+"/api/state")[1]["token"], self.b.desk.token)
+        unchanged.socket.shutdown(socket.SHUT_RDWR)
+        until(lambda: self.row(self.b,other)["recovery"]["status"] == "manual")
+        self.assertEqual(self.recovery()["status"], "online")
 
     def test_reject_retry_and_block(self):
         self.assertEqual(request(self.a, "/api/nodes/accept", {})[0], 403)
@@ -270,6 +438,9 @@ class NodeTests(unittest.TestCase):
         self.link(third)
         b,a = self.manage(self.b,self.a)
         self.manage(third,self.a)
+        def sources():
+            return {u["peer"] for u in request(self.a,"/api/users")[1]["imported"]}
+        until(lambda:sources()=={self.b.desk.nodes.id,third.desk.nodes.id})
         url = "/nodes/"+b["id"]
         rpc = dict(jsonrpc="2.0", id=1, method="tools/list")
         creds = dict(owner="Peer", super_access=True)
@@ -281,6 +452,7 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(request(self.b,url+"/mcp",rpc,auth)[0],200)
         self.action(self.a,"end",a)
         until(lambda: not self.row(self.b,self.a)["managing"])
+        self.assertEqual(sources(),{third.desk.nodes.id})
         self.manage(self.b,self.a)
         self.assertEqual(request(self.b,url+"/mcp",rpc,auth)[0],401)
         self.assertEqual(request(third,url+"/mcp",rpc,local)[0],200)
@@ -336,7 +508,9 @@ class NodeTests(unittest.TestCase):
         status, op = request(self.a,path+"operation-start",
                              dict(action="upload",items=[dict(path=str(target),size=20000)]),headers)
         self.assertEqual(status,200,op)
-        job = desk.server_panel.operations.get(op["id"],b["id"])
+        owner = desk.server_panel.sessions[login["session"]].scope.decode()
+        self.assertTrue(owner.startswith(b["id"]+":"))
+        job = desk.server_panel.operations.get(op["id"],owner)
         self.assertFalse(desk.server_panel.operations.snapshots())
         token = desk.post("/api/mcp/tokens",dict(owner="Local",super_access=True))
         auth = {"Authorization":"Bearer "+token["token"]}
@@ -374,12 +548,12 @@ class NodeTests(unittest.TestCase):
         log = http.client.HTTPConnection(*self.a.server_address, timeout=15)
         conn = http.client.HTTPConnection(*self.a.server_address, timeout=15)
         try:
-            log.request("GET", self.prefix+"/api/jobs/"+job+"/log")
+            log.request("GET", self.prefix+"/api/jobs/"+job+"/log",headers={"Cookie":self.a.cookie})
             events = log.getresponse()
             self.assertEqual(events.status, 200)
             self.assertEqual(events.readline(), b"retry: 1000\n")
             conn.request("POST", self.prefix+"/api/server/download", data,
-                         {"Content-Type":"application/x-www-form-urlencoded"})
+                         {"Content-Type":"application/x-www-form-urlencoded","Cookie":self.a.cookie})
             response = conn.getresponse()
             self.assertEqual(response.status, 200)
             self.assertTrue(response.chunked)

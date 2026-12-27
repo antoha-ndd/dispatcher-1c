@@ -85,11 +85,13 @@ def verify(root):
             with urllib.request.urlopen(url+"/api/settings",data=b"{}",timeout=10):
                 raise AssertionError("Принят запрос без токена CSRF.")
         except urllib.error.HTTPError as error:
-            assert error.code==403
+            assert error.code==401
             error.close()
         with sync_playwright() as pw:
             browser=pw.chromium.launch(headless=True,args=["--no-proxy-server"])
+            import test_panel_login
             backup_preview=browser.new_page()
+            test_panel_login.sign_in(backup_preview,url)
             def inherited_backup_state(route):
                 result=route.fetch()
                 state=result.json()
@@ -114,6 +116,7 @@ def verify(root):
             assert sum("Одна копия DT перед цепочкой" in label for label in labels)==2,labels
             backup_preview.close()
             remote=browser.new_page(timezone_id="Europe/Kaliningrad")
+            test_panel_login.sign_in(remote,url)
             remote.goto(url+"/#jobs?base="+base)
             expect(remote.locator(f'tr[data-report-id="{job_id}"]')).to_contain_text("13.12.2026, 03:00")
             expect(remote.locator("#today")).to_contain_text(server_zone)
@@ -182,8 +185,12 @@ def verify(root):
             transfer_progress.update(percent=100,bytes=10485760)
             expect(transfer_report.locator(".archive-progress-text")).to_have_text("Сверка SHA-256")
             expect(transfer_report.locator(".archive-progress progress")).to_have_count(0)
+            transfer_steps=transfer_report.get_by_role("tab",name="Этапы выполнения")
+            transfer_steps.click()
             transfer_status="success"
             expect(transfer_report.locator(".archive-progress")).to_have_count(0)
+            expect(transfer_steps).to_have_attribute("aria-selected","true")
+            expect(transfer_steps).to_be_focused()
             expect(transfer_row.locator("[data-transfer-progress]")).to_be_hidden()
             remote.keyboard.press("Escape")
             expect(transfer_row.locator("[data-transfer-progress]")).to_be_hidden()
@@ -191,11 +198,12 @@ def verify(root):
             remote.unroute_all(behavior="wait")
             remote.close()
             page=browser.new_page(timezone_id="America/Los_Angeles")
+            test_panel_login.sign_in(page,url)
             errors=[]
             page.on("pageerror",lambda error:errors.append(str(error)))
             # Explicitly discard test drafts, without bypassing other browser dialogs.
             def discard_draft(prompt):
-                if prompt.message.startswith("Закрыть окно и потерять"):
+                if prompt.message.startswith(("Закрыть окно и потерять","Отменить несохранённые изменения в настройках?")):
                     prompt.accept()
             page.on("dialog",discard_draft)
 
@@ -213,10 +221,41 @@ def verify(root):
             dialog=page.get_by_role("dialog")
             expect(page.locator(f'tr[data-report-id="{job_id}"]')).to_contain_text("13.12.2026, 03:00")
             expect(page.get_by_text("Время сервера · "+server_zone,exact=True)).to_be_visible()
+            controls=page.locator('#job-base, #job-filter, #journal-query [name=search], #journal-query button[type=submit]')
+            def journal_bounds():
+                return controls.evaluate_all("""fields => fields.map(field => {
+                    const {top, bottom} = field.getBoundingClientRect()
+                    return [top, bottom]
+                })""")
+            bounds=journal_bounds()
+            assert len(bounds)==4 and all(box==bounds[0] for box in bounds),bounds
+            more_filters=page.locator(".journal-advanced > summary")
+            more_filters.click()
+            expect(page.locator('#journal-query [name=action]')).to_be_visible()
+            assert journal_bounds()==bounds
+            assert page.locator('#journal-query [name=since]').bounding_box()["x"]==page.get_by_label("Поиск по журналу").bounding_box()["x"]
+            fits(320)
+            mobile=journal_bounds()
+            assert mobile[2]==mobile[3],mobile
+            more_filters.click()
+            page.set_viewport_size(dict(width=1280,height=800))
             page.locator("tr[data-report-id]").first.locator(".job-base").click()
-            dialog.get_by_role("heading",name="Этапы выполнения").wait_for()
+            tabs=dialog.get_by_role("tablist",name="Разделы отчёта")
+            summary=tabs.get_by_role("tab",name="Сводка")
+            steps=tabs.get_by_role("tab",name="Этапы выполнения")
+            log_tab=tabs.get_by_role("tab",name="Текстовый журнал")
+            expect(summary).to_have_attribute("aria-selected","true")
             expect(dialog.get_by_text("13.12.2026 03:00:25 UTC"+created.isoformat()[-6:],exact=True)).to_be_visible()
+            expect(tabs.get_by_role("tab",name="Доставка второй копии")).to_have_count(0)
+            expect(dialog.get_by_role("tabpanel")).to_have_count(1)
+            summary.press("ArrowRight")
+            expect(steps).to_be_focused()
+            expect(dialog.get_by_role("tabpanel",name="Этапы выполнения")).to_be_visible()
+            expect(dialog.locator(".report-steps > li")).to_have_count(2)
             text_log=dialog.locator("#report-log-output")
+            expect(text_log).to_be_hidden()
+            steps.press("ArrowRight")
+            expect(log_tab).to_be_focused()
             text_log.wait_for(timeout=1800)
             assert "[НАЧАЛО]" in text_log.text_content() and "[ГОТОВО]" in text_log.text_content()
             text_log.evaluate("node => node.dataset.original = 'true'")
@@ -226,16 +265,26 @@ def verify(root):
             desk.log(data/"jobs"/job_id,"\n".join(f"Строка журнала {index}" for index in range(1,81)))
             expect(text_log).to_contain_text("Строка журнала 80",timeout=1800)
             assert text_log.evaluate("node => node.scrollHeight - node.clientHeight - node.scrollTop < 2")
-            text_log.evaluate("node => node.scrollTop = 0")
+            text_log.evaluate("node => node.scrollTop = 80")
+            summary.click()
             desk.log(data/"jobs"/job_id,"Запись во время чтения начала журнала")
             expect(text_log).to_contain_text("Запись во время чтения начала журнала",timeout=1800)
-            assert text_log.evaluate("node => node.scrollTop") == 0
+            log_tab.click()
+            assert text_log.evaluate("node => node.scrollTop") == 80
+            assert text_log.get_attribute("data-original")=="true"
+            tabs.get_by_role("tab",name="Параметры и результаты").click()
             assert dialog.get_by_text("SHA-256 входного файла",exact=True).is_visible()
+            tabs.get_by_role("tab",name="Файлы операции").click()
             assert dialog.get_by_text("DT · 23 байт",exact=True).is_visible()
             page.set_viewport_size(dict(width=390,height=844))
             assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
+            tabs.get_by_role("tab",name="Файлы операции").press("End")
+            export=tabs.get_by_role("tab",name="Экспорт отчёта")
+            expect(export).to_be_in_viewport(ratio=1)
+            export.press("Home")
+            expect(summary).to_be_in_viewport(ratio=1)
             page.set_viewport_size(dict(width=1280,height=800))
-            dialog.get_by_text("Экспорт отчёта",exact=True).click()
+            export.click()
             with page.expect_popup() as popup:
                 dialog.get_by_role("link",name="HTML-отчёт").click()
             html_report=popup.value
@@ -327,7 +376,9 @@ def verify(root):
             lookup.fill("Несуществующее название")
             page.get_by_role("button",name="Сбросить фильтры").click()
             expect(lookup).to_be_focused()
-            assert page.locator("#nav a").count()==8
+            assert page.locator("#nav a").count()==11
+            assert page.locator('#nav a[href="#backups"]').inner_text()=="Резервные копии"
+            assert page.locator('#nav a[href="#monitor"]').inner_text()=="Мониторинг 1С"
             assert page.locator('#nav a[href="#nodes"]').inner_text()=="Связи"
             assert page.locator('#nav a[href="#cluster"]').inner_text()=="Кластеры 1С"
             assert page.locator('#nav a[href="#server"]').inner_text()=="Сервер"
@@ -369,7 +420,7 @@ def verify(root):
             expect(dialog).to_be_hidden()
             page.reload()
             expect(page.locator(".registry-panel")).to_have_attribute("data-density","compact")
-            expect(page.locator("html")).to_have_attribute("data-theme","dark")
+            expect(page.locator("html")).to_have_attribute("data-theme","graphite")
             expect(page.locator("html.rail")).to_have_count(1)
             expect(page.locator("th[data-col=backup]")).to_be_visible()
             page.set_viewport_size(dict(width=931,height=768))
@@ -432,16 +483,18 @@ def verify(root):
             advanced_tab=dialog.get_by_role("tab",name="Дополнительно",exact=True)
             advanced_tab.click()
             advanced=dialog.locator('[data-update-settings="base"]')
-            route_section=advanced.locator("details").filter(has=page.get_by_text("Маршрут",exact=True))
-            route_section.locator("summary").click()
+            route_tab=advanced.get_by_role("tab",name="Маршрут",exact=True)
+            route_tab.click()
             search_policy=advanced.get_by_role("searchbox",name="Найти параметр")
             search_policy.fill("платформ")
-            assert advanced.locator("details[open]:visible").count()>1
+            assert advanced.get_by_role("tab").count()>1
+            expect(advanced.get_by_role("tabpanel")).to_have_count(1)
             search_policy.fill("maxdop")
             expect(advanced.get_by_text("Подходящих параметров нет.")).to_be_visible()
+            expect(advanced.get_by_role("tabpanel")).to_have_count(0)
             advanced.get_by_role("button",name="Сбросить поиск").click()
             expect(search_policy).to_be_focused()
-            expect(route_section).to_have_attribute("open","")
+            expect(route_tab).to_have_attribute("aria-selected","true")
             steps_field=advanced.get_by_label("Максимум релизов за запуск",exact=True)
             steps_field.fill("12")
             assert dialog.evaluate("element => element.scrollWidth <= element.clientWidth")
@@ -457,6 +510,7 @@ def verify(root):
             settings_tab.click()
             dialog.get_by_role("button",name="Сохранить",exact=True).click()
             expect(advanced_tab).to_have_attribute("aria-selected","true")
+            expect(route_tab).to_have_attribute("aria-selected","true")
             expect(steps_field).to_be_focused()
             expect(search_policy).to_have_value("")
             steps_field.fill("12")
@@ -797,6 +851,18 @@ def verify(root):
             expect(page.locator("#notice")).to_contain_text("Удалено записей: 1")
 
             page.goto(url+"/#settings")
+            count=page.locator('input[name="retain_count"]')
+            previous=count.input_value()
+            count.fill("86")
+            page.click('[data-cmd="settings-reset"]')
+            expect(count).to_have_value(previous)
+            page.locator('input[name="retain_months"]').fill("2")
+            with page.expect_response("**/api/settings") as saved:
+                page.get_by_role("button",name="Сохранить настройки").click()
+            assert saved.value.ok
+            expect(page.locator("#notice")).to_contain_text("Настройки сохранены.")
+            after=page.request.get(url+"/api/state").json()
+            assert after["retain_count"]==int(previous) and after["retain_months"]==2
             page.locator('input[name="retain_count"]').fill("3")
             expect(page.get_by_role("tab",name="Хранение копий")).to_have_attribute("aria-selected","true")
             assert page.locator('input[name="retain_weeks"]').input_value()=="0"
@@ -807,8 +873,7 @@ def verify(root):
                 page.get_by_role("button",name="Сохранить настройки").click()
             assert response.value.ok
             page.locator("#notice").get_by_text("Настройки сохранены.",exact=True).wait_for()
-            with urllib.request.urlopen(url+"/api/state") as result:
-                settings=json.load(result)
+            settings=page.request.get(url+"/api/state").json()
             assert settings["retain_count"]==3 and settings["retain_months"]==8
             settings_nav=page.get_by_role("navigation",name="Разделы настроек")
             update_tab=settings_nav.get_by_role("link",name="Настройки обновления")
@@ -819,9 +884,39 @@ def verify(root):
             global_policy=page.locator('main form[data-form="update-policy"][data-scope="global"]')
             assert global_policy.locator('[data-up-key="package_priority"]').count()==1
             assert global_policy.locator('[data-up-key="min_age"]').count()==0
+            policy_tabs=global_policy.get_by_role("tablist",name="Разделы настроек обновления")
+            expect(policy_tabs.get_by_role("tab")).to_have_count(7)
+            sources=policy_tabs.get_by_role("tab",name="Источники",exact=True)
+            expect(sources).to_have_attribute("aria-selected","true")
+            expect(global_policy.get_by_role("tabpanel")).to_have_count(1)
             steps=page.locator('[data-up-key="max_steps"] input')
-            page.get_by_role("searchbox",name="Найти параметр").fill("максимум релизов")
+            expect(steps).to_be_hidden()
+            sources.press("ArrowRight")
+            expect(steps).to_be_visible()
+            steps.fill("1000")
+            policy_tabs.get_by_role("tab",name="Платформа",exact=True).click()
+            platform_min=global_policy.locator('[data-up-key="platform_min"] input')
+            platform_min.fill("ошибка")
+            sources.click()
+            save_policy=global_policy.get_by_role("button",name="Сохранить",exact=True)
+            save_policy.click()
+            expect(steps).to_be_focused()
             steps.fill("5")
+            save_policy.click()
+            expect(platform_min).to_be_focused()
+            platform_min.fill("")
+            sources.click()
+            expect(steps).to_be_hidden()
+            only_changed=global_policy.get_by_role("checkbox",name="Только изменённые")
+            only_changed.check()
+            expect(steps).to_be_visible()
+            expect(steps).to_have_value("5")
+            only_changed.uncheck()
+            expect(sources).to_have_attribute("aria-selected","true")
+            page.get_by_role("searchbox",name="Найти параметр").fill("максимум релизов")
+            expect(policy_tabs.get_by_role("tab")).to_have_count(1)
+            expect(policy_tabs.get_by_role("tab").locator(".up-count")).to_have_text("1")
+            expect(global_policy.get_by_role("tabpanel",name="Маршрут")).to_be_visible()
             page.once("dialog",lambda d:d.dismiss())
             global_policy.get_by_role("link",name="Отмена").click()
             expect(steps).to_have_value("5")
@@ -833,8 +928,10 @@ def verify(root):
             page.get_by_role("searchbox",name="Найти параметр").fill("максимум релизов")
             assert steps.input_value()==str(settings["update_defaults"]["max_steps"])
             steps.fill("6")
+            global_policy.get_by_role("button",name="Сбросить поиск").click()
+            expect(steps).to_be_hidden()
             with page.expect_response(lambda r:r.url.endswith("/api/update/policy")) as response:
-                global_policy.get_by_role("button",name="Сохранить",exact=True).click()
+                save_policy.click()
             assert response.value.ok
             assert response.value.request.post_data_json=={
                 "scope":"global","owner":"","values":{"max_steps":6}
@@ -849,10 +946,10 @@ def verify(root):
             page.reload()
             settings_nav.get_by_role("link",name="Групповые настройки").click()
             page.get_by_text("Параметры обновления · Сохранённая группа",exact=True).wait_for()
-            page.locator("summary").filter(has_text="Маршрут").click()
+            page.get_by_role("tab",name="Маршрут",exact=True).click()
             assert steps.input_value()=="7"
             expect(steps.locator("..").locator("[data-up-source]")).to_have_text("Общие настройки · 6")
-            page.locator("summary").filter(has_text="Источники").click()
+            page.get_by_role("tab",name="Источники",exact=True).click()
             source=page.locator('[data-up-key="source_dirs"]')
             source.get_by_role("button",name="Выбрать каталог").click()
             picker=page.get_by_role("dialog",name="Выбрать каталог")
@@ -1103,6 +1200,7 @@ def verify(root):
             expect(second).to_contain_text("Шаг 1 «Резервная копия базы» отменён")
             second.get_by_role("button",name="Открыть отчёт").click()
             expect(dialog.get_by_text("2 из 2",exact=True)).to_be_visible()
+            dialog.get_by_role("tab",name="Связанные задания").click()
             dialog.get_by_role("link",name="Шаг, остановивший выполнение").click()
             expect(dialog.get_by_text("1 из 2",exact=True)).to_be_visible()
             dialog.get_by_role("button",name="Закрыть",exact=True).click()
@@ -1231,6 +1329,7 @@ def verify(root):
             assert downloaded.value.request.post_data_json==dict(mode="download",selection=base_ids["Учебная Б"][:8])
             dialog.wait_for(state="hidden")
             page.locator("#notice").get_by_role("button",name="Открыть отчёт").click()
+            dialog.get_by_role("tab",name="Файлы операции").click()
             attachment=dialog.locator('a[href^="/api/artifacts/"]').first
             with page.expect_download() as downloaded_file:
                 attachment.click()
@@ -1332,6 +1431,7 @@ def verify(root):
             assert len(secret)==43
             dialog.get_by_role("button",name="Закрыть",exact=True).last.click()
             expect(dialog).to_be_hidden()
+            page.get_by_role("link",name="Журнал MCP",exact=True).click()
             denied=page.request.post(url+"/mcp", headers={"Authorization":"Bearer "+secret}, data={
                 "jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"query_infobase","arguments":{"base_id":base_ids["Учебная Б"],"query":"SELECT 1"}},

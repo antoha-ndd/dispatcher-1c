@@ -145,13 +145,13 @@ def verify_designer(rpc, cli, headers, root, base, register):
     assert any(port["port"] == 1541 for port in call("cluster_diagnose", base_id=server)["ports"])
 
 
-def verify_rag(rpc, url, headers, state, base):
+def verify_rag(rpc, url, headers, state, base, opener):
     """Wait for the real worker, including a BSL change made through the packaged HTTP endpoint."""
     tools = ["rag_status","rag_search","set_infobase_settings","metadata_get_module","metadata_write_module"]
     issue = urllib.request.Request(url+"/api/mcp/tokens",data=json.dumps(
         dict(owner="Code probe",tools=tools,grants={base:["config_read","config_write","settings_write"]})).encode(),
         headers={"Content-Type":"application/json","X-CSRF":state["token"]})
-    with urllib.request.urlopen(issue,timeout=15) as response:
+    with opener.open(issue,timeout=15) as response:
         access = {**headers,"Authorization":"Bearer "+json.load(response)["token"]}
 
     def call(tool, **args):
@@ -201,12 +201,15 @@ def verify(archive):
         url=f"http://127.0.0.1:{port}"
         proc=subprocess.Popen([python,"-B",app/"app.py","--data",root/"profile","--port",str(port)],
                               creationflags=subprocess.CREATE_NO_WINDOW,stdout=subprocess.DEVNULL)
+        import test_panel_login
+        from http.cookiejar import CookieJar
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(CookieJar()))
         def get(path):
-            with urllib.request.urlopen(url+path,timeout=10) as response:
+            with opener.open(url+path,timeout=10) as response:
                 return response.read()
         def cli(*args):
-            cmd=[os.environ["COMSPEC"],"/d","/c","dispatcher.cmd","--port",str(port),"--data",str(root/"profile"),*args]
-            result=subprocess.run(cmd,cwd=app,capture_output=True,timeout=240)
+            cmd=[os.environ["COMSPEC"],"/d","/c","dispatcher.cmd","--port",str(port),"--data",str(root/"profile"),"--password-stdin",*args]
+            result=subprocess.run(cmd,cwd=app,capture_output=True,timeout=240,input=(test_panel_login.PASSWORD+"\n").encode())
             assert result.returncode==0,(result.stdout,result.stderr)
             return json.loads(result.stdout)
         try:
@@ -225,6 +228,10 @@ def verify(archive):
             assert health["build"] == build_identity.describe(mcp_server.tool_catalog())
             subprocess.run([app/"tools/rclone.exe","version"],capture_output=True,check=True,timeout=15)
             assert "Диспетчер 1С" in get("/").decode() and get("/app.js")
+            req=urllib.request.Request(url+"/api/auth/setup",data=json.dumps(dict(login="admin",
+                password=test_panel_login.PASSWORD)).encode(),headers={"Content-Type":"application/json"})
+            with opener.open(req,timeout=15) as response:
+                assert response.status==200
             state=json.loads(get("/api/state"))
             assert cli("bases")==[]
             assert "update_chain" in {r["id"] for r in cli("actions")}
@@ -237,7 +244,7 @@ def verify(archive):
             def register(name, path, *, kind="file"):
                 req=urllib.request.Request(url+"/api/bases",data=json.dumps(dict(name=name,kind=kind,connection=str(path))).encode(),
                     headers={"Content-Type":"application/json","X-CSRF":state["token"]})
-                with urllib.request.urlopen(req,timeout=15) as response:
+                with opener.open(req,timeout=15) as response:
                     return json.load(response)["id"]
             base=register("Демо", database)
             token=cli("mcp-token","--data",str(root/"profile"),base)["token"]
@@ -282,7 +289,7 @@ def verify(archive):
             issue=urllib.request.Request(url+"/api/mcp/tokens",data=json.dumps(
                 dict(owner="Write probe",grants={base:["data_write"]})).encode(),
                 headers={"Content-Type":"application/json","X-CSRF":state["token"]})
-            with urllib.request.urlopen(issue,timeout=15) as response:
+            with opener.open(issue,timeout=15) as response:
                 writer_headers={**headers,"Authorization":"Bearer "+json.load(response)["token"]}
             item=str(uuid.uuid4())
             write_args=dict(base_id=base,catalog="Probe",item_id=item,fields={"Description":"Created"},confirm=True)
@@ -294,7 +301,7 @@ def verify(archive):
             stored=rpc("tools/call",dict(name="query_infobase",arguments={
                 "base_id":base,"query":"SELECT Description FROM Catalog.Probe"}))
             assert stored["structuredContent"]["rows"]==[["Updated"]]
-            verify_rag(rpc,url,headers,state,base)
+            verify_rag(rpc,url,headers,state,base,opener)
             verify_designer(rpc, cli, headers, root, base, register)
             assert cli("mcp-token","--revoke","--data",str(root/"profile"))=={"revoked":True}
             assert rpc("tools/list")==401

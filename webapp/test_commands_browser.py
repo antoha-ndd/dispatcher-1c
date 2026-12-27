@@ -19,6 +19,8 @@ if __name__=="__main__":
             with sync_playwright() as pw:
                 browser=pw.chromium.launch(headless=True,args=["--no-proxy-server"])
                 page=browser.new_page(viewport={"width":1366,"height":780})
+                import test_panel_login
+                test_panel_login.sign_in(page,f"http://127.0.0.1:{s.server_port}")
                 page.set_default_timeout(7000)
                 errors=[]
                 page.on('pageerror',lambda e: errors.append(str(e)))

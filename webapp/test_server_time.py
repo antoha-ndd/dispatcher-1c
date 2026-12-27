@@ -26,7 +26,10 @@ class ServerTimeTests(unittest.TestCase):
         request.path = path
         request.command = "GET"
         request.server = SimpleNamespace(desk=self.desk, hosts={"127.0.0.1:8791"})
+        import test_panel_login
+        request.server.server_port=8791
         request.headers = HTTPMessage()
+        request.headers["Cookie"]=test_panel_login.cookie(self.desk,8791)
         request.headers["Host"] = "127.0.0.1:8791"
         request.headers["X-CSRF"] = self.desk.token
         request.answer = lambda data: data

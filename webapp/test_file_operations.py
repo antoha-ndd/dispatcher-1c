@@ -127,7 +127,7 @@ class FileOperationsTests(unittest.TestCase):
                 conn.request("POST","/api/server/download",form,{"Content-Type":"application/x-www-form-urlencoded"})
                 response=conn.getresponse()
                 self.assertEqual(response.status,200)
-                job=panel.operations.get(panel.operations.snapshots()[0]["id"])
+                job=panel.operations.get(panel.operations.snapshots("local:test:1")[0]["id"],"local:test:1")
                 job.control("pause")
                 with ThreadPoolExecutor(1) as pool:
                     read = pool.submit(response.read)

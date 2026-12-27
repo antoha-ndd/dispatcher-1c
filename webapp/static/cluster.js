@@ -76,7 +76,7 @@ const clusterTools = (() => {
     loading=false
   }
   function mount(el) {
-    const servers=(state.servers||[]).filter(s=>s.ras_port)
+    const servers=(state.servers||[]).filter(s=>s.ras_port || s.temporary)
     const key=JSON.stringify([servers,state.platforms])
     if (root===el && root.dataset.profiles===key) return
     leave()
@@ -94,15 +94,18 @@ const clusterTools = (() => {
     server=servers.find(s=>s.id===requested)?.id || servers[0].id
     version=""
     const versions=[...new Set((state.platforms||[]).map(p=>p.split(/[\\/]/).at(-3)).filter(Boolean))]
-    root.innerHTML=head("Кластеры 1С",'<a class="btn" href="#settings/servers">Настроить серверы</a>')+
+    root.innerHTML=head("Кластеры 1С",'<a class="btn" href="#monitor?tab=watch&server='+encodeURIComponent(server)+'">Дежурный экран</a><a class="btn" href="#monitor">Все серверы</a><a class="btn" href="#settings/servers">Настроить серверы</a>')+
       '<section class="panel rac-bar"><label>Сервер 1С<select id="rac-server">'+servers.map(s=>
         option(s.id,s.name+" · "+s.host+":"+s.cluster_port,server)).join("")+'</select></label>'+
-      '<label>Версия RAC<select id="rac-version">'+option("","По умолчанию","")+versions.map(v=>option(v,v)).join("")+
+      '<label>Версия RAC<select id="rac-version">'+option("","Автоматически","")+versions.map(v=>option(v,v)).join("")+
       '</select></label><span id="rac-status" role="status"></span><label>Обновление<select id="rac-interval">'+
       [0,15,30,60].map(n=>option(n,n?"Раз в "+n+" с":"Вручную",interval)).join("")+'</select></label>'+
       button("reload","Обновить","","btn")+'</section><nav class="rac-tabs" aria-label="Разделы кластера"></nav>'+
       '<div id="rac-feedback" role="status"></div><div id="rac-body"></div>'
-    go("overview")
+    const sessionId=new URLSearchParams(location.hash.split("?")[1]).get("session")
+    if(requested===server && /^[a-f0-9-]{36}$/i.test(sessionId||"")){
+      go("session",{key:"session",id:sessionId,title:"Сеанс из мониторинга"})
+    }else go("overview")
     timer=setInterval(()=>{
       if (interval && !loading && !document.hidden && !modal.open && Date.now()-last>=interval*1000) refresh(true)
     },1000)
@@ -147,7 +150,7 @@ const clusterTools = (() => {
       if (epoch!==ticket) return
       snapshot=data
       scope=data.scope||""
-      status.textContent=(data.endpoint?"RAS "+data.endpoint+" · RAC "+data.version+" · ":"")+new Date().toLocaleTimeString("ru")
+      status.textContent=(data.endpoint?(data.temporary?"Временный RAS · ":"RAS ")+data.endpoint+" · RAC "+data.version+(data.remote_version?" · сервер "+data.remote_version:"")+" · "+(data.warning||""):"")+new Date().toLocaleTimeString("ru")
       if (view==="overview") overview()
       else listing(auto)
     } catch (e) {

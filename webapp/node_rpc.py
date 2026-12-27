@@ -14,6 +14,8 @@ import uuid
 
 from websockets.exceptions import ConnectionClosed
 
+import accounts
+import node_updates
 import mcp_server
 from server_panel import ChunkedArchive
 
@@ -25,9 +27,9 @@ MAX_META = 32768
 MAX_FRAME = MAX_BODY + MAX_META + 1
 IN_HEADERS = ("Content-Type", "Authorization", "MCP-Protocol-Version", "Mcp-Method",
               "Mcp-Name", "X-CSRF", "Last-Event-ID", "X-Server-Session", "X-Operation",
-              "X-Offset", "X-File-Path", "X-Revision")
+              "X-Offset", "X-File-Path", "X-Revision", mcp_server.SESSION_HEADER)
 OUT_HEADERS = ("Content-Type", "Content-Length", "Content-Disposition", "X-Next-Offset",
-               "X-File-Size", "Allow", "WWW-Authenticate")
+               "X-File-Size", "Allow", "WWW-Authenticate", mcp_server.SESSION_HEADER)
 DISCONNECT = "Связь прервалась. Перед повтором операции проверьте её результат на удалённом диспетчере."
 
 
@@ -67,21 +69,59 @@ def allowed(method, path):
     if mcp_server.is_path(url):
         return method in ("POST", "GET", "DELETE")
     return (method in ("POST", "GET") and re.fullmatch(r"/api/[a-zA-Z0-9_./-]+", url)
-            and ".." not in url and "//" not in url and not url.startswith("/api/nodes"))
+            and ".." not in url and "//" not in url and not url.startswith(("/api/nodes","/api/auth","/api/users")))
 
 
 class Controller:
     """One pending-response queue per local HTTP request."""
-    def __init__(self, socket):
+    def __init__(self, socket, desk, peer):
         self.socket = socket
+        self.desk = desk
+        self.peer = peer
+        self.directory_lock = threading.Lock()
+        self.ready = threading.Event()
+        self.updates = node_updates.Sender(self)
         self.pending = {}
         self.lock = threading.Lock()
         self.closed = False
 
+    def publish(self):
+        with self.directory_lock:
+            if self.desk.nodes.connected.get(self.peer) is not self.socket:
+                return
+            try:
+                payload=json.dumps(self.desk.accounts.directory(),ensure_ascii=False).encode()
+                self.socket.send(frame("directory",uuid.uuid4().hex,payload))
+            except (ConnectionClosed,OSError):
+                self.socket.close()
+
+    def verify_login(self,meta):
+        try:
+            actor=self.desk.accounts.authenticate(meta.get("login"),meta.get("password"),remote=True)
+        except ValueError:
+            actor={}
+        if self.desk.nodes.connected.get(self.peer) is self.socket:
+            self.socket.send(frame("verified",meta["id"],user=actor.get("id"),revision=actor.get("revision")))
+
     def run(self):
         try:
+            self.publish()
             for packet in self.socket:
                 meta, data = unpack(packet)
+                if meta["kind"]=="update-result":
+                    self.updates.inbox.put_nowait(meta)
+                    continue
+                if meta["kind"]=="synced":
+                    self.updates.start(meta)
+                    self.ready.set()
+                    continue
+                if meta["kind"]=="login":
+                    if data:
+                        if "password" in meta or len(data)>65536:
+                            raise ValueError()
+                        meta["password"]=data.decode("utf8")
+                    self.verify_login(meta)
+                    continue
                 if len(data) > BLOCK or meta["kind"] not in ("headers", "data", "end", "error"):
                     raise ValueError()
                 with self.lock:
@@ -89,6 +129,7 @@ class Controller:
                     if response is not None:
                         response.put_nowait((meta, data))
         finally:
+            self.updates.close()
             with self.lock:
                 self.closed = True
                 for response in self.pending.values():
@@ -96,6 +137,8 @@ class Controller:
                         response.put_nowait(({"kind":"error"}, b""))
 
     def forward(self, handler, path):
+        if not self.ready.wait(5):
+            return handler.answer({"error":"Ожидается синхронизация пользователей."},503)
         origin = handler.headers.get_all("Origin", [])
         if origin and origin != ["http://" + handler.headers["Host"]]:
             return handler.answer({"error":"Origin не разрешён."}, 403)
@@ -125,7 +168,9 @@ class Controller:
             body = handler.rfile.read(size)
             if len(body) != size:
                 raise ValueError()
-            self.socket.send(frame("call", rid, body, method=handler.command, path=path, headers=headers))
+            actor=getattr(handler,"actor",None) or {}
+            self.socket.send(frame("call", rid, body, method=handler.command, path=path, headers=headers,
+                                   user=actor.get("id"),revision=actor.get("revision"),mcp_sessions=True))
             while True:
                 meta, data = response.get(timeout=600)
                 if meta["kind"] == "headers" and not sent:
@@ -209,14 +254,19 @@ class Reply:
 def serve_calls(socket, control, peer, active, grant):
     """Run the same Dispatcher handlers without listening on a second HTTP socket."""
     calls = {}
+    updates = node_updates.Receiver(socket,control,peer,active)
     lock = threading.Lock()
 
     class NodeRequest(control.RequestHandlerClass):
         def __init__(self, meta, body, reply):
             self.node_id = peer
             self.node_grant = grant
+            # Older controllers reject response headers outside their original allowlist.
+            self.mcp_sessions = meta.get("mcp_sessions") is True
             self.node_active = lambda: active() and not reply.cancelled.is_set()
             self.server = control
+            with control.desk.db() as db:
+                self.actor=accounts.peer_user(db,peer,grant,meta.get("user"),meta.get("revision"))
             self.command, self.path = meta["method"], meta["path"]
             self.headers = Message()
             self.headers["Host"] = "127.0.0.1:" + str(control.server_port)
@@ -259,6 +309,18 @@ def serve_calls(socket, control, peer, active, grant):
         for packet in socket:
             meta, body = unpack(packet)
             rid = meta["id"]
+            if not active():
+                return
+            if meta["kind"]=="update":
+                updates.receive(meta,body)
+                continue
+            if meta["kind"]=="directory":
+                control.desk.accounts.accept_directory(peer,grant,json.loads(body),active)
+                socket.send(frame("synced",rid,**node_updates.status(control.desk)))
+                continue
+            if meta["kind"]=="verified":
+                control.desk.accounts.login_reply(socket,meta)
+                continue
             with lock:
                 if meta["kind"] == "call":
                     if len(calls) >= 24 or rid in calls or len(body) > MAX_BODY:
@@ -274,6 +336,7 @@ def serve_calls(socket, control, peer, active, grant):
                 else:
                     raise ValueError()
     finally:
+        updates.close()
         with lock:
             for reply in calls.values():
                 reply.shutdown()

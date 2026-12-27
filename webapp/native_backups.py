@@ -52,12 +52,44 @@ def sqlcmd_text(data):
         return data.decode(f"cp{codepage}",errors="replace")
 
 
-def run(args, env=None, *, timeout=None, password="", capture=False):
+def progress_values(output):
+    return [int(value) for value in re.findall(
+        r"(?i)(?<!\d)(100|[1-9]?\d)\s*(?:%|percent|процент|проц\.)",output)]
+
+
+def sql_with_progress(args, options, folder):
+    # sqlcmd -r 1 routes SQL informational messages to stderr. Read through
+    # a separate handle so the child writer's file offset is never changed.
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        path=Path(temp)/"stats"
+        last=0
+        processed=0
+        def poll():
+            nonlocal last,processed
+            if path.stat().st_size==processed:
+                return
+            with path.open("rb") as stream:
+                stream.seek(max(0,processed-128))
+                raw=stream.read()
+                processed=stream.tell()
+            for value in progress_values(sqlcmd_text(raw)):
+                if value>last:
+                    last=value
+                    job_reports.log(folder,f"SQL Server · обработано {value}%")
+        with path.open("wb") as stream:
+            result=job_control.run(args,**options,stderr=stream,on_poll=poll)
+        poll()
+        if result.stderr is None:
+            result.stderr=path.read_bytes()
+        return result
+
+
+def run(args, env=None, *, timeout=None, password="", capture=False, progress=None):
     try:
-        process = job_control.run(
-            args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, timeout=timeout,
-            stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        options=dict(env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                     timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
+        process=(sql_with_progress(args,options,progress) if progress else
+                 job_control.run(args,**options,stderr=subprocess.PIPE))
     except subprocess.TimeoutExpired:
         raise ValueError(f"{Path(args[0]).stem}: истекло время ожидания подключения.") from None
     if process.returncode:
@@ -319,14 +351,14 @@ def sql_backup(base, folder, root, final, options, env, password):
     query = (
         f"DECLARE @bytes bigint=(SELECT SUM(CONVERT(bigint,size))*8192 FROM [{identifier}].sys.database_files); "
         f"{sql_space_guard(budget, estimate, force)}"
-        f"BACKUP DATABASE [{identifier}] TO DISK=N'{escaped_path}' WITH COPY_ONLY,CHECKSUM{compression}; "
+        f"BACKUP DATABASE [{identifier}] TO DISK=N'{escaped_path}' WITH COPY_ONLY,CHECKSUM{compression},STATS=5; "
         f"RESTORE VERIFYONLY FROM DISK=N'{escaped_path}' WITH CHECKSUM; "
         f"BEGIN TRY RESTORE HEADERONLY FROM DISK=N'{escaped_path}'; END TRY "
         "BEGIN CATCH SELECT 'D1C_NO_HEADER'; END CATCH;"
     )
     job_reports.event(folder,"facts",sql_backup_host=base["sql_host"],sql_backup_database=base["sql_database"],sql_staging_file=str(shared))
     try:
-        output = run([*cmd, "-Q", query], env, password=password, capture=True)
+        output = run([*cmd, "-Q", query], env, password=password, capture=True, progress=folder)
         size = shared.stat().st_size
         if not size:
             raise ValueError("SQL Server вернул пустой архив.")

@@ -78,6 +78,8 @@ def prepare(db):
         id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, cluster_port INTEGER NOT NULL,
         agent_host TEXT NOT NULL, agent_port INTEGER NOT NULL, ras_host TEXT NOT NULL, ras_port INTEGER,
         cluster_user TEXT NOT NULL, cluster_secret BLOB NOT NULL)""")
+    if "temporary" not in {row[1] for row in db.execute("PRAGMA table_info(servers_1c)")}:
+        db.execute("ALTER TABLE servers_1c ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0")
     if "server_id" not in {row[1] for row in db.execute("PRAGMA table_info(bases)")}:
         db.execute("ALTER TABLE bases ADD COLUMN server_id TEXT NOT NULL DEFAULT ''")
 
@@ -104,14 +106,14 @@ def migrate(db):
             profile_id = existing["id"]
         else:
             profile_id = uuid.uuid4().hex
-            db.execute("INSERT INTO servers_1c VALUES(?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO servers_1c VALUES(?,?,?,?,?,?,?,?,?,?,0)",
                        (profile_id, f"{host}:{port} · {row['name']}", *access))
         db.execute("UPDATE bases SET server_id=? WHERE id=?", (profile_id, row["id"]))
 
 
 def listed(db):
     return [dict(row) for row in db.execute("""SELECT id,name,host,cluster_port,agent_host,agent_port,
-        ras_host,ras_port,cluster_user,length(cluster_secret)>0 has_password
+        ras_host,ras_port,temporary,cluster_user,length(cluster_secret)>0 has_password
         FROM servers_1c ORDER BY name COLLATE NOCASE, id""")]
 
 
@@ -150,8 +152,9 @@ def profile_access(profile):
     host = profile["host"]
     agent = f"{profile['agent_host'] or host}:{profile['agent_port']}"
     ras = f"{profile['ras_host'] or host}:{profile['ras_port']}" if profile["ras_port"] else ""
+    temporary = bool(dict(profile).get("temporary"))
     secret = profile["cluster_secret"]
-    return dict(agent=agent, ras=ras, port=profile["cluster_port"], user=profile["cluster_user"],
+    return dict(agent=agent, ras=agent if temporary else ras, temporary=temporary, port=profile["cluster_port"], user=profile["cluster_user"],
                 password=engine.protect(secret, decrypt=True).decode() if secret else "")
 
 
@@ -174,7 +177,10 @@ def connection_settings(data,old=None):
         raise ValueError("Укажите узел кластера 1С.")
     cluster_port = checked_port(data.get("cluster_port", CLUSTER_PORT))
     agent_port = checked_port(data.get("agent_port", AGENT_PORT))
-    ras_port = data.get("ras_port")
+    temporary = data.get("temporary", bool(old and dict(old).get("temporary")))
+    if type(temporary) is not bool:
+        raise ValueError("Укажите режим подключения к RAS.")
+    ras_port = None if temporary else data.get("ras_port")
     if ras_port is not None:
         ras_port = checked_port(ras_port)
     agent_host = node("agent_host")
@@ -183,7 +189,7 @@ def connection_settings(data,old=None):
     if not isinstance(password, str) or len(password) > 512 or "\0" in password or (password and not user):
         raise ValueError("Проверьте имя администратора и пароль.")
     profile=dict(host=host,cluster_port=cluster_port,agent_host=agent_host,agent_port=agent_port,
-                 ras_host=ras_host,ras_port=ras_port,cluster_user=user)
+                 ras_host=ras_host,ras_port=ras_port,cluster_user=user,temporary=temporary)
     secret=b""
     if password:
         secret = engine.protect(password.encode())
@@ -199,10 +205,10 @@ def save(db, data, old=None):
     profile=connection_settings(data,old)
     profile_id = old["id"] if old else uuid.uuid4().hex
     db.execute("""INSERT INTO servers_1c VALUES(:id,:name,:host,:cluster_port,:agent_host,:agent_port,
-        :ras_host,:ras_port,:cluster_user,:cluster_secret) ON CONFLICT(id) DO UPDATE SET
+        :ras_host,:ras_port,:cluster_user,:cluster_secret,:temporary) ON CONFLICT(id) DO UPDATE SET
         name=excluded.name,host=excluded.host,cluster_port=excluded.cluster_port,
         agent_host=excluded.agent_host,agent_port=excluded.agent_port,
-        ras_host=excluded.ras_host,ras_port=excluded.ras_port,
+        ras_host=excluded.ras_host,ras_port=excluded.ras_port,temporary=excluded.temporary,
         cluster_user=excluded.cluster_user,cluster_secret=excluded.cluster_secret""",
         dict(profile,id=profile_id,name=name))
     return profile_id

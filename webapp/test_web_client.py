@@ -26,6 +26,8 @@ class WebClient(unittest.TestCase):
         self.backend=self.serve(Endpoint)
         self.panel=self.serve(app.Handler)
         self.panel.desk=self.desk
+        import test_panel_login
+        self.cookie=test_panel_login.cookie(self.desk,self.panel.server_port)
         self.host="127.0.0.1:"+str(self.panel.server_port)
         self.panel.hosts={self.host}
 
@@ -38,7 +40,9 @@ class WebClient(unittest.TestCase):
 
     def request(self,path,headers=None,data=None):
         with contextlib.closing(http.client.HTTPConnection(self.host,timeout=5)) as conn:
-            conn.request("GET" if data is None else "POST",path,data,headers or {})
+            headers=dict(headers or {})
+            headers["Cookie"]=self.cookie+"; "+headers.get("Cookie","")
+            conn.request("GET" if data is None else "POST",path,data,headers)
             response=conn.getresponse()
             return response.status,response.headers,response.read()
 

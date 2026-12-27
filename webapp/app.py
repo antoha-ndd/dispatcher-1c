@@ -45,6 +45,7 @@ import server_panel
 import mcp_techlog
 import mcp_server
 import nodes
+import accounts
 import mcp_groups
 import build_identity
 
@@ -56,6 +57,11 @@ import application_schedule
 import registry
 import server_profiles
 import cluster_admin
+import cluster_monitor
+import cluster_watch
+import backup_center
+import ibcmd_export
+import rac_io
 import sql_profiles
 import startup
 import native_backups
@@ -120,6 +126,40 @@ def clean(value, maximum=2048):
 
 def allrows(cursor):
     return [dict(row) for row in cursor]
+
+
+def browse_backup_paths(data, root):
+    """List DT files under the configured root without granting general filesystem browsing."""
+    root = root.absolute()
+    value = clean(data.get("path", ""), 32767)
+    directory = Path(value) if value else root
+    error = "Выберите папку в основном каталоге резервных копий."
+    if not directory.is_relative_to(root):
+        raise ValueError(error)
+    current = root
+    for part in directory.relative_to(root).parts:
+        if part != part.rstrip(" .") or ":" in part:
+            raise ValueError(error)
+        current /= part
+        if current.is_symlink() or current.is_junction():
+            raise ValueError(error)
+    if not directory.resolve().is_relative_to(root.resolve()):
+        raise ValueError(error)
+    if directory == root and not root.exists():
+        return dict(path=str(root), parent="", entries=[])
+    if directory != root and directory.suffix.lower() == ".dt" and directory.is_file():
+        directory = directory.parent
+    if not directory.is_dir():
+        raise ValueError("Каталог не найден или недоступен.")
+    entries = []
+    for child in directory.iterdir():
+        if child.is_symlink() or child.is_junction():
+            continue
+        folder = child.is_dir()
+        if folder or (child.suffix.lower() == ".dt" and child.is_file()):
+            entries.append(dict(name=child.name, path=str(child), directory=folder))
+    entries.sort(key=lambda item: (not item["directory"], item["name"].casefold()))
+    return dict(path=str(directory), parent=str(directory.parent) if directory != root else "", entries=entries)
 
 
 def browse_paths(data):
@@ -198,6 +238,8 @@ class Desk:
         self.default = engine.default_platform(self.platforms)
         self.wake = threading.Event()
         self.stopping = threading.Event()
+        self.mcp_sessions = mcp_server.ClientSessions()
+        self.watch = cluster_watch.Collector(self)
         self.delivery_stop = job_control.StopRequest()
         self.service_mode = False
         self.service_port = windows_service.PORT
@@ -274,6 +316,7 @@ class Desk:
             publications.prepare(db)
             mcp_access.prepare(db)
             nodes.prepare(db)
+            accounts.prepare(db)
             db.execute("""UPDATE mcp_tokens SET tools=(SELECT json_group_array(name) FROM (
                 SELECT DISTINCT CASE value WHEN 'unregister_infobase' THEN 'preview_infobase_unregistration'
                     ELSE value END name FROM json_each(mcp_tokens.tools)))
@@ -286,6 +329,9 @@ class Desk:
             config_repositories.prepare(db)
             server_profiles.prepare(db)
             cluster_admin.prepare(db)
+            cluster_monitor.prepare(db)
+            cluster_watch.prepare(db)
+            backup_center.prepare(db)
             server_profiles.migrate(db)
             update_policy.remove_retired(db)
             db.execute("UPDATE group_schedules SET plan=json_remove(plan,'$.advance') WHERE json_type(plan,'$.advance') IS NOT NULL")
@@ -349,6 +395,7 @@ class Desk:
         self.rag_cleanup_at=0
         self.os_management=mcp_os.OSManager(self)
         self.server_panel=server_panel.Panel(self.root)
+        self.accounts=accounts.Accounts(self)
         self.nodes=nodes.Nodes(self)
         self.techlog=mcp_techlog.TechLog(self)
         self.finish_expiry()
@@ -1371,6 +1418,22 @@ class Desk:
     def post(self, url, data, *, guard=None, node=None):
         if guard is None and url in ("/api/repositories/check","/api/repositories/locks"):
             return config_repositories.inspect(self,data,check=url.endswith("/check"))
+        if guard is None and url=="/api/backups/ibcmd":
+            return ibcmd_export.queue(self,data)
+        if guard is None and url=="/api/backups/check":
+            return backup_center.submit(self,data)
+        if guard is None and url=="/api/backups/deadline":
+            return backup_center.deadline(self,data)
+        if guard is None and url=="/api/cluster/monitor":
+            return cluster_monitor.snapshot(self,data)
+        if guard is None and url=="/api/cluster/watch":
+            return self.watch.read(data)
+        if guard is None and url=="/api/cluster/watch/windows":
+            return self.watch.machine(data)
+        if guard is None and url=="/api/cluster/registration":
+            return cluster_monitor.registration(self,data)
+        if guard is None and url=="/api/cluster/windows":
+            return cluster_monitor.windows_inventory(self.platforms)
         if guard is None and url=="/api/cluster":
             return cluster_admin.handle(self,data)
         if guard is None and url=="/api/base-admin":
@@ -1465,10 +1528,18 @@ class Desk:
                     raise ValueError("Укажите параметры подключения.")
                 profile=profiles.connection_settings(data["settings"],profile)
             if cluster:
-                return {"checks": maintenance.check_cluster_connection(self.default,server_profiles.profile_access(profile))}
+                access=server_profiles.profile_access(profile)
+                client,remote,warning=rac_io.choose(self.default,self.platforms,access)
+                checks=maintenance.check_cluster_connection(client,access)
+                if remote:
+                    checks.append(dict(method="Совместимость",ok=not warning,
+                        message=f"RAC {Path(client).parent.parent.name} · сервер {remote}. {warning}"))
+                return {"checks":checks}
             return {"checks": [native_backups.check_connection(sql_profiles.apply({},profile))]}
         if url=="/api/paths":
             return browse_paths(data)
+        if url=="/api/backups/paths":
+            return browse_backup_paths(data,self.backup_directory())
         if url=="/api/backups/import":
             return self.import_backup(data)
         if url=="/api/releases/refresh-registry":
@@ -1694,6 +1765,8 @@ class Desk:
                 if item["status"] not in ("error","warning","interrupted","reviewed") or item["action"] not in REQUEUE_ACTIONS:
                     raise ValueError("Для этого задания задайте параметры повторного запуска вручную.")
                 args=json.loads(item["args"])
+                if args.get("ibcmd"):
+                    raise ValueError("Повторно подтвердите выгрузку ibcmd в разделе резервных копий.")
                 if item["action"]=="send_archives":
                     archive_storage.send_profile(db,args)
                 previous=args if item["action"]=="send_archives" else {}
@@ -2404,6 +2477,10 @@ class Desk:
     def execute(self,job,session=None,update_operation=None):
         folder=self.root/"jobs"/job["id"]
         folder.mkdir(parents=True,exist_ok=True)
+        if job["action"]=="backup" and json.loads(job["args"]).get("ibcmd"):
+            return ibcmd_export.execute(self,job,folder)
+        if job["action"] in backup_center.ACTIONS:
+            return backup_center.execute(self,job,folder)
         if job["action"]=="send_archives":
             try:
                 return self.send_archives(job,folder)
@@ -3401,18 +3478,22 @@ class Desk:
                               AND (d.job_id IS NULL OR d.status='delivered')
                               AND NOT EXISTS (SELECT 1 FROM archive_transfers t WHERE t.job_id=j.id
                                   AND t.status IN ('pending','error','sending')) ORDER BY j.rowid DESC""",(base_id,))):
-                files=list(db.execute("""SELECT a.id,a.path,a.kind,i.size,i.sha256,COALESCE(i.generation,'') generation
-                    FROM artifacts a LEFT JOIN artifact_integrity i ON i.artifact_id=a.id WHERE a.job_id=?""",(job["id"],)))
+                files=list(db.execute("""SELECT a.id,a.path,a.kind,i.size,i.sha256,COALESCE(i.generation,'') generation,x.ok
+                    FROM artifacts a LEFT JOIN artifact_integrity i ON i.artifact_id=a.id
+                    LEFT JOIN backup_checks x ON x.artifact=a.id WHERE a.job_id=?""",(job["id"],)))
                 if not files or any(f["generation"]!=generation for f in files) or not all(self.owned_backup_path(Path(f["path"]),job["id"],backup_root) for f in files):
                     continue
                 if not any(f["kind"] in ("dt","dt_zip","bak","pgdump") and Path(f["path"]).is_file()
                            and Path(f["path"]).stat().st_size>0 for f in files):
                     continue
-                retained+=1
+                # A failed check must never displace a usable copy from the retention window.
+                failed_check=any(f["ok"]==0 for f in files)
+                if not failed_check:
+                    retained+=1
                 complete=next((f for f in files if f["kind"] in ("dt","dt_zip","bak","pgdump") and f["sha256"]
                         and f["size"] and Path(f["path"]).is_file() and Path(f["path"]).stat().st_size==f["size"]
                         ),None)
-                if retained<=count and complete:
+                if not failed_check and retained<=count and complete:
                     stamp=work_cleanup.timestamp(job["created"])
                     if stamp:
                         verified.append((stamp,complete))
@@ -3421,10 +3502,12 @@ class Desk:
                     key=RETENTION[i+1]
                     if 0<=today[i]-period<int(limits[key]) and (key,period) not in kept_periods:
                         by_period=True
-                        kept_periods.add((key,period))
+                        if not failed_check:
+                            kept_periods.add((key,period))
                 if checks or retained<=count or by_period or any(f["id"] in protected for f in files):
                     continue
                 db.executemany("INSERT OR IGNORE INTO expired_files VALUES(?,?)",[(f["path"],job["id"]) for f in files])
+                db.executemany("DELETE FROM backup_checks WHERE artifact=?",[(f["id"],) for f in files])
                 db.executemany("DELETE FROM artifact_integrity WHERE artifact_id=?",[(f["id"],) for f in files])
                 db.execute("DELETE FROM artifacts WHERE job_id=?",(job["id"],))
             if len(verified)!=count:
@@ -3733,6 +3816,9 @@ class Desk:
         paused=""
         session={}
         action=job["action"]
+        if action=="backup" and json.loads(job["args"]).get("ibcmd"):
+            yield dict(native_backup=True)
+            return
         if action=="download_archive" or (action=="restore" and json.loads(job["args"]).get("new_target")):
             yield session
             return
@@ -3895,7 +3981,7 @@ class Desk:
         if any((folder/name).is_file() for name in RECOVERY_FILES if name!="session-recovery.json"):
             return "interrupted",message,metadata
         if (status!="interrupted" and folder.is_dir() and not session.get("native_backup")
-                and job["action"] not in ("sql_backup","import_backup","send_archives","download_archive",*publications.ACTION_IDS)):
+                and job["action"] not in ("sql_backup","import_backup","send_archives","download_archive",*backup_center.ACTIONS,*publications.ACTION_IDS)):
             verify=bool(target_version and status=="success")
             action=job["action"]
             check=action=="check" and status=="success"
@@ -4162,9 +4248,32 @@ class Handler(BaseHTTPRequestHandler):
     server_version="Dispatcher1C"
     timeout=60
 
+    def finish(self):
+        # Windows can reset the connection, losing an early 403, if some of
+        # the POST body is still in flight. Send EOF first and drain briefly.
+        if getattr(self, "_rejected_post", False) and self.close_connection:
+            try:
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(.15)
+                remaining = 65536
+                deadline = time.monotonic() + .15
+                while remaining and time.monotonic() < deadline:
+                    chunk = self.rfile.read1(remaining)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+        super().finish()
+
+    def send_response(self, code, message=None):
+        self._rejected_post = code >= 400 and self.command == "POST"
+        super().send_response(code, message)
+
     def log_request(self,code="-",size="-"):
         path=re.sub(r"^/nodes/[a-f0-9]{64}/", "/", urlsplit(self.path).path)
-        quiet=path in ("/api/state","/api/health","/api/nodes","/api/mcp","/api/server/operations",
+        quiet=path in ("/api/state","/api/health","/api/nodes","/api/mcp","/api/mcp/activity","/api/server/operations",
             "/api/server/terminal-read","/api/server/terminal-send","/api/server/terminal-resize") or self.path.endswith("/log")
         if not quiet or code!=200:
             super().log_request(code,size)
@@ -4173,6 +4282,28 @@ class Handler(BaseHTTPRequestHandler):
         if len(self.headers.get_all("Host", [])) != 1 or self.headers.get("Host") not in self.server.hosts:
             self.send_error(403)
             return False
+        path=urlsplit(self.path).path
+        desk=self.server.desk
+        peer=getattr(self,"node_id",None)
+        if path in ("/api/auth","/api/auth/setup","/api/auth/login","/api/auth/logout"):
+            desk.accounts.http(self,path.removeprefix("/api/auth").lstrip("/"))
+            return False
+        shell=bool(self.command=="GET" and (path=="/" or re.fullmatch(r"/nodes/[a-f0-9]{64}/",path)))
+        node_path=re.fullmatch(r"/nodes/[a-f0-9]{64}(/.*)",path)
+        mcp=mcp_server.is_path(node_path[1] if node_path else path)
+        protected=path.startswith(("/api/","/client/","/nodes/")) and path!="/api/health" and not mcp
+        if shell or protected:
+            if not peer:
+                self.actor=desk.accounts.resolve(accounts.cookie_token(self))
+            if not getattr(self,"actor",None):
+                if shell:
+                    self.path="/login.html"
+                    return True
+                self.answer({"error":"Войдите в Диспетчер."},401)
+                return False
+            if protected and not accounts.allowed(self.actor,self.command,path):
+                self.answer({"error":"Недостаточно прав для этой операции."},403)
+                return False
         if self.path.startswith("/nodes/"):
             if getattr(self, "node_id", None):
                 self.answer({"error":"Транзит запрещён."},403)
@@ -4194,9 +4325,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy","same-origin")
         self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
 
-    def answer(self,obj,status=200):
+    def answer(self,obj,status=200,*,headers=None):
         data=json.dumps(obj,ensure_ascii=False).encode()
         self.headers_for(status,"application/json; charset=utf-8",len(data))
+        for key,value in (headers or {}).items():
+            self.send_header(key,value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -4212,7 +4345,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"retry: 1000\n\n")
         heartbeat=time.monotonic()+3
+        check_at=0
         while not desk.stopping.is_set():
+            if time.monotonic()>=check_at:
+                check_at=time.monotonic()+2
+                if getattr(self,"node_id",None):
+                    with desk.db() as db:
+                        if not self.node_active() or not accounts.peer_user(
+                                db,self.node_id,self.node_grant,self.actor["id"],self.actor["revision"]):
+                            break
+                elif not desk.accounts.resolve(accounts.cookie_token(self)):
+                    break
             offset,text,reset=job_reports.log_chunk(folder,offset)
             if text or reset:
                 data=json.dumps(dict(text=text,reset=reset),ensure_ascii=False)
@@ -4236,7 +4379,21 @@ class Handler(BaseHTTPRequestHandler):
         desk=self.server.desk
         try:
             if url=="/api/nodes" and not getattr(self,"node_id",None):
-                return self.answer(desk.nodes.snapshot())
+                directory=desk.nodes.snapshot()
+                directory["identity"]=[self.actor[k] for k in ("peer","id","revision")]
+                directory["links"]="links" in self.actor["rights"]
+                directory["updates"]="updates" in self.actor["rights"]
+                if "links" not in self.actor["rights"]:
+                    directory["peers"]=[p for p in directory["peers"]
+                                        if "remote" in self.actor["rights"] and p["managing"]]
+                return self.answer(directory)
+            if url=="/api/users":
+                with desk.db() as db:
+                    listing=accounts.account_list(db)
+                for user in listing["imported"]:
+                    source=desk.nodes.peers.get(user["peer"],{}).get("name","")
+                    user["source"]=f'{source} · {user["peer"][:8]}'
+                return self.answer(listing)
             if url=="/api/health":
                 health={"application":"dispatcher-1c","version":VERSION,"build":BUILD}
                 stage=parse_qs(address.query).get("update",[""])[0]
@@ -4245,8 +4402,15 @@ class Handler(BaseHTTPRequestHandler):
                 if getattr(self.server,"startup_gate",None) and self.server.startup_gate.exists():
                     health["installer_pid"]=self.server.installer_pid
                 return self.answer(health)
+            if url=="/api/backups/overview":
+                return self.answer(backup_center.coverage(desk))
+            if url=="/api/cluster/catalog":
+                with desk.db() as db:
+                    return self.answer(dict(token=desk.token,servers=[dict(id=r["id"],name=r["name"])
+                        for r in server_profiles.listed(db) if r["ras_port"] or r["temporary"]]))
             if url=="/api/state":
                 state=desk.state(live=address.query=="view=live",include_backups=False)
+                state["user"]=self.actor
                 job_reports.server_times(state["jobs"],"created","started","finished","retry_at")
                 job_reports.server_times(state["bases"],"last_backup","its_release_checked_at")
                 if "publications" in state:
@@ -4269,11 +4433,13 @@ class Handler(BaseHTTPRequestHandler):
                 clients=platform_ops.thin_clients(root)
                 job_reports.server_times(clients,"saved")
                 return self.answer(dict(directory=str(root),clients=clients))
-            if url=="/api/mcp":
+            if url in ("/api/mcp","/api/mcp/activity"):
                 if not hmac.compare_digest(self.headers.get("X-CSRF","").encode("utf-8"),desk.token.encode("ascii")):
                     return self.answer({"error":"Обновите страницу для подтверждения запроса."},403)
                 before=parse_qs(address.query,keep_blank_values=True).get("before",[None])[0]
                 with desk.db() as db:
+                    if url=="/api/mcp/activity":
+                        return self.answer(mcp_server.activity(db))
                     snapshot=mcp_access.snapshot(db,before)
                 job_reports.server_times(snapshot["events"],"started","finished")
                 job_reports.server_times(snapshot["tokens"],"created")
@@ -4335,6 +4501,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             files={"/":("index.html","text/html"),"/static/app.js":("app.js","text/javascript"),"/static/style.css":("style.css","text/css")}
             files["/commander.js"]=("commander.js","text/javascript")
+            files["/overview.js"]=("overview.js","text/javascript")
+            files["/dashboard.js"]=("dashboard.js","text/javascript")
+            files["/dashboard.css"]=("dashboard.css","text/css")
+            files["/mcp-activity.js"]=("mcp-activity.js","text/javascript")
+            files["/mcp-activity.css"]=("mcp-activity.css","text/css")
             files["/cluster.js"]=("cluster.js","text/javascript")
             files["/cluster.css"]=("cluster.css","text/css")
             files["/server.js"]=("server.js","text/javascript")
@@ -4346,10 +4517,15 @@ class Handler(BaseHTTPRequestHandler):
             files["/admin.js"]=("admin.js","text/javascript")
             files["/workspace.js"]=("workspace.js","text/javascript")
             files["/workspace.css"]=("workspace.css","text/css")
+            files["/themes.js"]=("themes.js","text/javascript")
+            files["/themes.css"]=("themes.css","text/css")
             files.update({"/app.js":files["/static/app.js"],"/style.css":files["/static/style.css"]})
             files.update({"/update-settings.js":("update-settings.js","text/javascript"),
                           "/update-settings.css":("update-settings.css","text/css")})
             files["/nodes.js"]=("nodes.js","text/javascript")
+            files["/login.html"]=("login.html","text/html")
+            files["/accounts.js"]=("accounts.js","text/javascript")
+            files["/login.js"]=("login.js","text/javascript")
             if url not in files:
                 return self.answer({"error":"Не найдено."},404)
             name,mime=files[url]
@@ -4388,6 +4564,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data,dict):
                 raise ValueError("Ожидается объект JSON.")
             path=urlsplit(self.path).path
+            accounts.require_operation(desk,self.actor,path,data)
             with control.request_lock:
                 if desk.stopping.is_set():
                     return self.answer({"error":"Диспетчер завершает работу."},503)
@@ -4422,14 +4599,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer({"ok":True})
                 control.active_posts+=1
             try:
+                if path.startswith("/api/users/") or path=="/api/auth/password":
+                    return self.answer(desk.accounts.admin(self.actor,path.rsplit("/",1)[1],data))
                 if path.startswith("/api/nodes/") and not getattr(self,"node_id",None):
-                    return self.answer(desk.nodes.action(path.removeprefix("/api/nodes/"),data))
+                    return self.answer(dict(desk.nodes.action(path.removeprefix("/api/nodes/"),data),
+                                            links="links" in self.actor["rights"],updates="updates" in self.actor["rights"]))
+                if path=="/api/mcp/tokens" and self.actor["peer"] and not getattr(self,"node_id",None):
+                    return self.answer({"error":"Выпускайте токены через панель управляющего сервера."},403)
                 if path == "/api/mcp/tokens" and getattr(self,"node_id",None):
                     return self.answer(desk.post(path,data,node=self))
                 self.answer(desk.post(path,data))
             finally:
                 with control.request_lock:
                     control.active_posts-=1
+        except accounts.Denied as exc:
+            self.answer({"error":str(exc)},403)
         except (ValueError,KeyError,OSError,sqlite3.Error,engine.zipfile.BadZipFile) as exc:
             self.answer({"error":str(exc)},400)
 
@@ -4509,6 +4693,7 @@ def main():
 
             workers=[threading.Thread(target=start_worker,args=(fn,),daemon=True)
                      for fn in (server.desk.worker,server.desk.delivery_worker,partial(server.desk.nodes.start,server),os_worker,
+                                server.desk.watch.worker,
                                 server.desk.cleanup_worker,lambda: application_schedule.worker(server,APP_DIR))]
             for worker in workers:
                 worker.start()

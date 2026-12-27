@@ -104,7 +104,8 @@ const serverTools = (() => {
     root.oninput=e=>{
       if (e.target===byId("search")) {filter=e.target.value;count=100;draw()}
     }
-    run(()=>show("list"))
+    const requested=new URLSearchParams(location.hash.split("?")[1]).get("tab")
+    run(()=>show(requested==="services"?"services":"list"))
   }
   async function show(tab) {
     view=tab

@@ -92,7 +92,7 @@ class NativeBackups(unittest.TestCase):
         self.assertEqual(run.call_count,2)
         self.assertIn("SERVERPROPERTY",run.call_args_list[0].args[0][-1])
         batch=run.call_args.args[0][-1]
-        self.assertIn("WITH COPY_ONLY,CHECKSUM;",batch)
+        self.assertIn("WITH COPY_ONLY,CHECKSUM,STATS=5;",batch)
         self.assertIn("@bytes+@bytes/10",batch)
         self.assertNotIn("@packed",batch)
         self.assertNotIn("VERIFYONLY",job_reports.read_log(self.job))
@@ -163,7 +163,7 @@ class NativeBackups(unittest.TestCase):
             self.assertIn("@bytes*250.0",batch)
             self.assertIn("IF @packed<300",batch)
             self.assertIn("RETURN",batch)
-            self.assertIn("WITH COPY_ONLY,CHECKSUM,COMPRESSION;",batch)
+            self.assertIn("WITH COPY_ONLY,CHECKSUM,COMPRESSION,STATS=5;",batch)
             self.assertLess(batch.index("RESTORE VERIFYONLY"),batch.index("RESTORE HEADERONLY"))
             (share/"dispatcher-job.bak").write_bytes(b"verified")
             return "BackupName|Compressed|BackupSize|CompressedBackupSize|Extra\n---|---|---|---|---\nNULL|1|32|8|NULL"
@@ -386,6 +386,14 @@ class PostgreSQLIntegration(unittest.TestCase):
                     pg("pg_restore", "--exit-on-error", "--dbname=roundtrip_restored", dump)
                     read = pg("psql", "-X", "-At", "-d", "roundtrip_restored", "-c", "SELECT i,memo FROM sample")
                     self.assertEqual(read, b"42|dispatcher")
+                    import backup_center
+                    import engine
+                    profile = dict(kind="postgres",host=base["sql_host"],username=base["sql_user"],
+                                   secret=base["sql_secret"],share="",trust_server_certificate=False)
+                    backup_center.restore(profile,dump,"New_DB",engine.sha(dump))
+                    with self.assertRaisesRegex(ValueError,"psql"):
+                        backup_center.restore(profile,dump,"New_DB",engine.sha(dump))
+                    self.assertEqual(pg("psql","-X","-At","-d","New_DB","-c","SELECT i,memo FROM sample"),read)
                     failed = root / "failed"
                     failed.mkdir()
                     with self.assertRaisesRegex(ValueError, "pg_dump"):

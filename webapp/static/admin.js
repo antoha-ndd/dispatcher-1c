@@ -1,5 +1,6 @@
 // Base administration is scoped to the connection shown when the panel opened.
 function adminLinks(base) {
+  if (!panelAccounts.can("cluster")) return ""
   if (!["file","server"].includes(base.kind)) return ""
   return '<div class="actions admin-links">'+Object.entries({
     extensions:"Расширения ИБ", jobs:"Задания 1С", events:"Журнал регистрации",

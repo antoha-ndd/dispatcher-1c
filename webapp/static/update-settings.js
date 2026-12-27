@@ -113,13 +113,12 @@
     const search = '<div class="up-searchbar"><input class="up-control" type="search" data-up-search ' +
       'aria-label="Найти параметр" placeholder="Найти параметр или раздел" autocomplete="off">' +
       '<button type="button" data-up-reset aria-label="Сбросить поиск" title="Сбросить поиск" hidden>×</button></div>'
-    const sections = [...groups].map(([group,rows]) =>
-      '<details class="up-section"><summary><span class="up-section-name">' + escape(group) +
-      '</span><span class="up-count" aria-hidden="true">' + rows.length + '</span></summary>' +
-      '<div class="up-rows">' + rows.join("") + '</div></details>').join("")
-    return '<section class="update-settings" data-update-settings="' + scope + '">' + search +
-      '<label class="risk-check up-only"><input type="checkbox" data-up-only>Только изменённые</label>'+
-      '<p class="up-note" data-up-result role="status"></p><div class="up-sections">' + sections + '</div></section>'
+    const filters = '<div class="up-filters">' + search +
+      '<label class="risk-check up-only"><input type="checkbox" data-up-only>Только изменённые</label></div>' +
+      '<p class="up-note" data-up-result role="status"></p>'
+    const sections = [...groups].map(([group, rows]) => [group, rows.join(""), rows.length])
+    return '<section class="update-settings" data-update-settings="' + scope + '">' +
+      tabs(id, sections, "Разделы настроек обновления", filters) + '</section>'
   }
 
   function updateOrigin(field) {
@@ -152,12 +151,13 @@
     for (const field of root.querySelectorAll("[data-up-key]")) updateOrigin(field)
   }
 
-  function tabs(id, groups, label) {
+  function tabs(id, groups, label, toolbar = "") {
     return '<div class="settings-nav up-tabs" role="tablist" aria-label="'+escape(label)+'">'+
-      groups.map(([group],index)=>
+      groups.map(([group,,count],index)=>
         '<button type="button" role="tab" id="'+id+'-tab-'+index+'" aria-controls="'+id+'-panel-'+index+
-        '" aria-selected="'+(index===0)+'" tabindex="'+(index===0 ? "0" : "-1")+'">'+escape(group)+'</button>').join("")+
-      '</div>'+groups.map(([group,content],index)=>
+        '" aria-selected="'+(index===0)+'" tabindex="'+(index===0 ? "0" : "-1")+'">'+escape(group)+
+        (count == null ? "" : '<span class="up-count" aria-hidden="true">'+escape(count)+'</span>')+'</button>').join("")+
+      '</div>'+toolbar+groups.map(([group,content],index)=>
         '<section role="tabpanel" class="up-fields" id="'+id+'-panel-'+index+'" aria-labelledby="'+id+'-tab-'+index+
         '" data-up-group="'+escape(group)+'"'+(index===0 ? "" : " hidden")+'>'+content+'</section>').join("")
   }
@@ -173,18 +173,20 @@
       tab.setAttribute("aria-selected",String(active))
       document.getElementById(tab.getAttribute("aria-controls")).hidden=!active
     }
+    selected?.dispatchEvent(new Event("tabactivate", {bubbles:true}))
   }
 
   function filter(root) {
     const words = normalize(root.querySelector("[data-up-search]").value.trim()).split(/\s+/).filter(Boolean)
-    const groups = [...root.querySelectorAll(".up-section")]
+    const list = root.querySelector(".up-tabs")
+    const active = list.querySelector('[aria-selected="true"]')
     const only=root.querySelector("[data-up-only]").checked
     const filtering=words.length || only
-    if (filtering && !beforeSearch.has(root))
-      beforeSearch.set(root, new Set(groups.filter(group=>group.open)))
+    if (filtering && !beforeSearch.has(root)) beforeSearch.set(root, active)
     let total = 0
-    for (const group of groups) {
-      const name = group.querySelector(".up-section-name").textContent
+    for (const tab of list.querySelectorAll('[role="tab"]')) {
+      const group = document.getElementById(tab.getAttribute("aria-controls"))
+      const name = group.dataset.upGroup
       let matches = 0
       for (const field of group.querySelectorAll("[data-up-key]")) {
         const label = field.querySelector(".up-label").textContent
@@ -196,12 +198,14 @@
         field.hidden = !match
         if (match) matches++
       }
-      group.querySelector(".up-count").textContent = matches
-      group.hidden = !matches
-      if (filtering) group.open = !!matches
-      else if (beforeSearch.has(root)) group.open = beforeSearch.get(root).has(group)
+      tab.querySelector(".up-count").textContent = matches
+      tab.hidden = !matches
       total += matches
     }
+    list.hidden = !total
+    const preferred = filtering ? active : beforeSearch.get(root) || active
+    const next = preferred && !preferred.hidden ? preferred : list.querySelector('[role="tab"]:not([hidden])')
+    if (next !== active) activate(list, next)
     if (!filtering) beforeSearch.delete(root)
     root.querySelector("[data-up-reset]").hidden = !words.length
     root.querySelector("[data-up-result]").textContent = !filtering ? "" :
@@ -281,9 +285,11 @@
   })
 
   document.addEventListener("invalid", event => {
-    if (event.target.closest(".base-editor")) {
+    if (event.target.closest('.base-editor, [data-form="update-policy"]')) {
       if (event.target===event.target.form.querySelector("input:invalid, select:invalid, textarea:invalid"))
         reveal(event.target)
+      else if (event.target.closest('[role="tabpanel"][hidden]'))
+        event.preventDefault() // The browser cannot focus a second error on another tab.
       return
     }
     if (event.target.matches("[data-up-control]") ||

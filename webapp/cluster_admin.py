@@ -9,6 +9,7 @@ import threading
 
 import engine
 import maintenance
+import rac_io
 import mcp_cluster
 import mcp_designer
 import server_profiles
@@ -163,6 +164,9 @@ def enabled(row):
     return row.get("turned-on",row.get("is-enable",""))
 
 
+SESSION_IDENTITY=("session","session-id","infobase","user-name","started-at","app-id","host")
+
+
 class Cluster:
     def __init__(self,desk,data):
         self.desk=desk
@@ -180,6 +184,9 @@ class Cluster:
         self.access=server_profiles.profile_access(self.profile)
         if not self.access["ras"]:
             raise ValueError("Укажите порт RAS в настройках сервера 1С.")
+        self.platform,self.remote_version,self.warning=rac_io.choose(self.platform,desk.platforms,self.access,bool(version))
+        if data.get("action") and self.remote_version and self.warning:
+            raise ValueError(self.warning)
         rows=self.call("cluster","list")
         matches=[row for row in rows if row.get("port")==str(self.access["port"])]
         if len(matches)!=1:
@@ -187,7 +194,7 @@ class Cluster:
         self.cluster=matches[0]
         self.uuid=mcp_cluster.object_id(self.cluster.get("cluster"),"cluster")
         self.arg="--cluster="+self.uuid
-        self.context=revision([self.id,self.platform,self.access["ras"],self.profile["host"],self.uuid,self.cluster["port"]])
+        self.context=revision([self.id,self.platform,self.access.get("temporary"),self.access["ras"],self.profile["host"],self.uuid,self.cluster["port"]])
         self.base_list=None
         self.login=None
         if data.get("ib_user") or data.get("ib_password"):
@@ -269,7 +276,7 @@ class Cluster:
 
     def detail(self,kind,identifier,scope):
         row=self.info(kind,identifier,scope)
-        stable={"session":("session","session-id","infobase","user-name","started-at"),
+        stable={"session":SESSION_IDENTITY,
                 "process":("process","pid","host","port","started-at","turned-on","is-enable"),
                 "connection":("connection","conn-id","process","infobase","connected-at")}
         token=revision({k:row.get(k) for k in stable[kind]} if kind in stable else row)
@@ -280,7 +287,8 @@ class Cluster:
         if not isinstance(view,str):
             raise ValueError("Укажите раздел консоли.")
         result=dict(context=self.context,cluster=safe(self.cluster),endpoint=self.access["ras"],
-                    version=Path(self.platform).parent.parent.name)
+                    version=Path(self.platform).parent.parent.name, remote_version=self.remote_version,
+                    warning=self.warning, temporary=self.access.get("temporary",False))
         from cluster_commands import VIEWS, Page
         if view in VIEWS:
             return Page(self,data).describe(result,data.get("inspect"))

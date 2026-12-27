@@ -1,5 +1,6 @@
 """MCP Streamable HTTP endpoint for registered 1C infobases."""
 import base64
+from collections import OrderedDict
 from contextlib import closing, nullcontext
 from urllib.parse import parse_qs,urlsplit
 import json
@@ -33,12 +34,66 @@ MODERN = "2026-07-28"
 HANDSHAKE = ("2025-11-25", "2025-06-18", "2025-03-26")
 PROTOCOL_KEY = "io.modelcontextprotocol/protocolVersion"
 CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+CLIENT_KEY = "io.modelcontextprotocol/clientInfo"
+SESSION_HEADER = "Mcp-Session-Id"
 SERVER_KEY = "io.modelcontextprotocol/serverInfo"
 SERVER = dict(name="dispatcher-1c", title="Диспетчер 1С", version=VERSION)
 CAPABILITIES = {"tools": {}}
 IDENTIFIER = r"[^\W\d]\w*"
 QUERY_TOKEN = re.compile(r'"(?:[^"]|"")*"|//[^\r\n]*|\w+|[^\s]', re.UNICODE)
 COM_SLOTS = threading.BoundedSemaphore(2)
+
+
+def client_info(info):
+    """Keep only short, printable, self-reported labels. They never grant access."""
+    def label(key, limit):
+        value = info.get(key)
+        if (not isinstance(value, str) or len(value) > limit or not value.isprintable()
+                or re.search(r"[a-zA-Z0-9_-]{43}", value)):
+            return ""
+        return value.strip()
+
+    name = label("name", 100) if isinstance(info, dict) else ""
+    return (name, label("version", 64)) if name else ("", "")
+
+
+class ClientSessions:
+    """Legacy HTTP handshakes, private to this dispatcher and bound to the authenticated route."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sessions = OrderedDict()
+
+    def open(self, access, client):
+        key = uuid.uuid4().hex
+        with self.lock:
+            self.sessions[key] = (access["id"], access.get("peer_id"), client)
+            if len(self.sessions) > 1024:
+                self.sessions.popitem(last=False)
+        return key
+
+    def find(self, access, key, *, close=False):
+        with self.lock:
+            found = self.sessions.get(key)
+            if not found or found[:2] != (access["id"], access.get("peer_id")):
+                return None
+            if close:
+                del self.sessions[key]
+            else:
+                self.sessions.move_to_end(key)
+            return found[2]
+
+
+def activity(db):
+    result = mcp_access.activity(db)
+    calls = []
+    for call in result["calls"]:
+        name = call["tool"]
+        if name not in TOOLS and name not in mcp_designer.TOOLS and name not in mcp_os.SPECS:
+            continue
+        call["service"] = mcp_groups.service_title(name, call["base_id"])
+        calls.append(call)
+    result["calls"] = calls
+    return result
 
 
 def is_path(path):
@@ -499,7 +554,7 @@ def token_details(desk, identifier):
                 unavailable=sorted(set(access["tools"] or []) - {i["name"] for i in effective}))
 
 
-def invoke_tool(desk, access, params, version, modern):
+def invoke_tool(desk, access, params, version, modern, *, client=("", "")):
     name = params.get("name")
     os_tool=isinstance(name,str) and name in mcp_os.SPECS
     known = isinstance(name, str) and (name in TOOLS or name in mcp_designer.TOOLS or os_tool)
@@ -539,7 +594,7 @@ def invoke_tool(desk, access, params, version, modern):
         target = mcp_cluster.audit_target(args)
     with desk.db() as db:
         event = mcp_access.start_event(db, access, name if known else "unknown_tool", base_id,
-                                       target=target)
+                                       target=target, client=client)
     status = "error"
     try:
         if not known:
@@ -603,7 +658,7 @@ def invoke_tool(desk, access, params, version, modern):
     return dict(content=[dict(type="text", text=message)], isError=True)
 
 
-def dispatch(desk, headers, request, access):
+def dispatch(desk, headers, request, access, *, response_headers=None):
     if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
             or not isinstance(request.get("method"), str) or not request["method"]
             or "id" in request and type(request["id"]) not in (int, str)):
@@ -626,7 +681,14 @@ def dispatch(desk, headers, request, access):
         if version != MODERN:
             return rpc_error(request_id, -32022, "Unsupported protocol version", 400,
                              supported=[MODERN, *HANDSHAKE], requested=version)
-    elif request_id is None:
+    client = ("", "")
+    if modern:
+        client = client_info(metadata.get(CLIENT_KEY))
+    elif SESSION_HEADER in headers:
+        client = desk.mcp_sessions.find(access, headers[SESSION_HEADER])
+        if client is None:
+            return rpc_error(request_id, -32001, "Unknown MCP session", 404)
+    if request_id is None:
         return (202, None) if method.startswith("notifications/") else rpc_error(None, -32600, "Invalid Request", 400)
 
     if method == "initialize" and not modern:
@@ -635,6 +697,9 @@ def dispatch(desk, headers, request, access):
             return rpc_error(request_id, -32602, "Invalid protocolVersion")
         result = dict(protocolVersion=requested if requested in HANDSHAKE else HANDSHAKE[0],
                       serverInfo=SERVER, capabilities=CAPABILITIES)
+        client = client_info(params.get("clientInfo"))
+        if client[0] and response_headers is not None:
+            response_headers[SESSION_HEADER] = desk.mcp_sessions.open(access, client)
     elif method == "server/discover" and modern:
         result = dict(resultType="complete", supportedVersions=[MODERN, *HANDSHAKE], capabilities=CAPABILITIES)
     elif method == "ping":
@@ -668,11 +733,14 @@ def dispatch(desk, headers, request, access):
                         available.append(mcp_groups.service_schema(entry, access, policy))
         result = dict(tools=available)
     elif method == "tools/call":
-        result = invoke_tool(desk, access, params, version, modern)
+        result = invoke_tool(desk, access, params, version, modern, client=client)
         if result is None:
             return rpc_error(request_id, -32602, "Unknown tool")
     else:
         return rpc_error(request_id, -32601, "Method not found", 404 if modern or method == "server/discover" else 200)
+    if client[0] and (method == "initialize" or modern and method in ("server/discover", "tools/list")):
+        with desk.db() as db:
+            mcp_access.remember_client(db, access["id"], client)
     if modern:
         result["_meta"] = {SERVER_KEY: SERVER}
         if method in ("tools/list", "tools/call"):
@@ -689,6 +757,13 @@ def handle(handler):
         path=urlsplit(handler.path)
         if match:=FILE_PATH.fullmatch(path.path):
             return handle_file(handler,control,access,match[1],path.query)
+        session_ids = handler.headers.get_all(SESSION_HEADER, [])
+        if len(session_ids) > 1:
+            return handler.answer({"error": "Повтор заголовка сеанса MCP."}, 400)
+        if handler.command == "DELETE" and session_ids:
+            closed = handler.server.desk.mcp_sessions.find(access, session_ids[0], close=True)
+            handler.headers_for(204 if closed else 404, "application/json", None if closed else 0)
+            return handler.end_headers()
         if handler.command != "POST":
             handler.headers_for(405, "application/json", 0)
             handler.send_header("Allow", "POST")
@@ -701,6 +776,7 @@ def handle(handler):
         size = int(sizes[0])
         if size > 4 * 1024 * 1024:
             return handler.answer({"error": "Запрос слишком велик."}, 413)
+        response_headers = {}
         try:
             body = json.loads(handler.rfile.read(size).decode("utf-8"))
             # Reject escaped lone surrogate characters before passing JSON to COM or echoing IDs.
@@ -716,12 +792,13 @@ def handle(handler):
                     return handler.answer({"error": "Диспетчер завершает работу."}, 503)
                 control.active_posts += 1
             try:
-                status, response = dispatch(handler.server.desk, handler.headers, body, access)
+                status, response = dispatch(handler.server.desk, handler.headers, body, access,
+                                            response_headers=response_headers if getattr(handler, "mcp_sessions", True) else None)
             finally:
                 with control.request_lock:
                     control.active_posts -= 1
         if response is not None:
-            return handler.answer(response, status)
+            return handler.answer(response, status, headers=response_headers)
         handler.headers_for(status, "application/json", 0)
         handler.end_headers()
     except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):

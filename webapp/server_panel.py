@@ -62,7 +62,7 @@ class Panel:
         self.operations.cancel_peer(peer)
         with self.lock:
             for key, session in list(self.sessions.items()):
-                if session.scope == peer.encode():
+                if session.scope == peer.encode() or session.scope.startswith(peer.encode()+b":"):
                     self.sessions.pop(key).close()
 
     def login(self, scope):
@@ -228,13 +228,13 @@ class ChunkedArchive:
         self.stream.flush()
 
 
-def download(handler, panel, form, check_access):
+def download(handler, panel, form, check_access, peer=None):
     archive = "items" in form
     items = json.loads(form["items"][0]) if archive else [
         dict(path=form["path"][0], revision=form["revision"][0])]
     if not isinstance(items, list) or not items:
         raise ValueError("Выберите объекты для скачивания.")
-    job = panel.operations.add("download", items[0]["path"], peer=getattr(handler, "node_id", None))
+    job = panel.operations.add("download", items[0]["path"], peer=peer)
     sent = False
     try:
         with panel.operations.track(job):
@@ -285,7 +285,9 @@ def download(handler, panel, form, check_access):
 def handle(handler, control, action):
     desk = control.desk
     panel = desk.server_panel
-    peer = getattr(handler, "node_id", None)
+    origin = getattr(handler, "node_id", None)
+    actor = handler.actor
+    peer = ":".join([actor["peer"] or "local",actor["id"],actor["revision"]])
     with control.request_lock:
         if desk.stopping.is_set():
             return handler.answer({"error": "Диспетчер завершает работу."}, 503)
@@ -307,11 +309,11 @@ def handle(handler, control, action):
             if not hmac.compare_digest(csrf.encode(), desk.token.encode()):
                 raise Locked("Обновите страницу для подтверждения запроса.")
             def check_access():
-                if peer and not handler.node_active():
+                if origin and not handler.node_active():
                     raise Locked("Связь с диспетчером прервана.")
 
             if action == "download":
-                return download(handler, panel, form, check_access)
+                return download(handler, panel, form, check_access, peer)
             if action == "upload-part":
                 if mime != "application/octet-stream" or not 0 < size <= CHUNK:
                     raise ValueError("Проверьте размер и формат блока.")

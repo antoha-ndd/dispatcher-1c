@@ -94,6 +94,20 @@ class Storage(unittest.TestCase):
         reopened.post("/api/registry/move",dict(kind="base",id=self.base,direction="up"))
         self.assertEqual([base["id"] for base in Desk(reopened.root).state()["bases"]],[self.base,other])
 
+    def test_failed_check_cannot_displace_previous_copy(self):
+        self.desk.post("/api/settings",{"retain_count":1,"release_source":str(self.root)})
+        _,_,original=self.backup()
+        latest,artifact,new=self.backup()
+        with self.desk.db() as db:
+            db.execute("INSERT INTO backup_checks VALUES(?,?,0,?)",(artifact,now(),uid()))
+        self.desk.prune_backups(latest)
+        self.assertTrue(original.is_file() and new.is_file())
+        with self.desk.db() as db:
+            db.execute("UPDATE backup_checks SET ok=1 WHERE artifact=?",(artifact,))
+        self.desk.prune_backups(latest)
+        self.assertTrue(new.is_file())
+        self.assertFalse(original.exists())
+
     def test_retention_waits_for_confirmed_delivery_and_protects_pending_restores(self):
         self.desk.post("/api/settings",{"retain_count":1,"release_source":str(self.root)})
         first,aid,original=self.backup()
@@ -238,7 +252,11 @@ class Storage(unittest.TestCase):
             server.hosts={f"{host}:{port}"}
             server.timeout=5
             request=pool.submit(server.handle_request)
-            with urlopen(f"http://{host}:{port}"+artifacts["dt"]["url"],timeout=5) as response:
+            import test_panel_login
+            from urllib.request import Request
+            req=Request(f"http://{host}:{port}"+artifacts["dt"]["url"],
+                        headers={"Cookie":test_panel_login.cookie(self.desk,port)})
+            with urlopen(req,timeout=5) as response:
                 self.assertEqual(unquote(response.headers["Content-Disposition"]),f"attachment; filename*=UTF-8''{dt.name}")
                 self.assertEqual(response.read(),data)
             request.result(timeout=5)

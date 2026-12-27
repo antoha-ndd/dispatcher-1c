@@ -55,7 +55,7 @@ GROUPS = [
           "set_dispatcher_settings set_dispatcher_backup_policy set_dispatcher_update_policy manage_dispatcher_profile"),
     group("common", "techlog", "Технологический журнал", "techlog_status techlog_read techlog_analyze",
           "techlog_start techlog_stop techlog_cleanup"),
-    group("common", "cluster", "Базы и процессы кластеров", "list_cluster_infobases list_cluster_working_processes get_cluster_infobase_settings",
+    group("common", "cluster", "Базы и процессы кластеров", "list_cluster_infobases list_cluster_working_processes list_cluster_sessions list_cluster_licenses get_cluster_infobase_settings",
           "turn_off_cluster_working_process"),
     group("common", "agent", "Службы агента 1С", "manage_1c_agent_service", "manage_1c_agent_service"),
     group("windows", "diagnostics", "Профиль и диагностика", "os_capabilities os_status os_events"),
@@ -83,6 +83,15 @@ for (scope, key), names in RULES.items():
 
 SERVICES = {"os_service": ("status", "start", "stop", "restart"),
             "manage_1c_agent_service": ("list", "status", "start", "stop", "restart")}
+
+
+def service_title(name, base_id):
+    # Cluster settings can be read through either the common or per-base permission.
+    groups = [g for g in GROUPS if name in g["read"] or name in g["write"]]
+    if not groups:
+        return "Другие инструменты"
+    preferred = "bases" if base_id else "common"
+    return next((g["title"] for g in groups if g["scope"] == preferred), groups[0]["title"])
 
 
 def mode_of(action):

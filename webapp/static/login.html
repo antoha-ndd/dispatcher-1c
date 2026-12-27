@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f0f7f4">
+  <title>Вход · Диспетчер 1С</title>
+  <script src="/themes.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/themes.css">
+  <script src="/login.js" defer></script>
+</head>
+<body class="access-screen">
+  <main>
+    <div class="access-brand"><span class="brandmark">1С</span>Диспетчер</div>
+    <form id="login" class="form panel">
+      <h1 id="login-title">Вход в Диспетчер</h1>
+      <p class="sub" id="login-hint">Проверяем настройки…</p>
+      <label id="login-source" hidden>Учётная запись<select name="peer"><option value="">Этот диспетчер</option></select></label>
+      <label>Логин<input name="login" autocomplete="username" required maxlength="60" autofocus></label>
+      <label>Пароль<input type="password" name="password" autocomplete="current-password" required></label>
+      <label id="repeat" hidden>Повторите пароль<input name="repeat" type="password" autocomplete="new-password"></label>
+      <div id="login-error" role="alert" hidden></div>
+      <button class="btn primary" type="submit" disabled>Войти</button>
+    </form>
+  </main>
+</body>
+</html>

@@ -170,7 +170,7 @@ class Operations:
     def cancel_peer(self, peer):
         with self.lock:
             for job in self.jobs.values():
-                if job.peer == peer and job.finished is None:
+                if (job.peer == peer or job.peer and job.peer.startswith(peer+":")) and job.finished is None:
                     job.control("cancel")
 
     def shutdown(self):

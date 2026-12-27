@@ -72,9 +72,11 @@ class ServiceUpdateTests(unittest.TestCase):
             server.active_posts=0
             server.hosts={f"127.0.0.1:{server.server_port}"}
             origin="http://127.0.0.1:"+str(server.server_port)
+            import test_panel_login
+            cookie=test_panel_login.cookie(desk,server.server_port)
             def post(action,**values):
                 request=Request(origin+"/api/application/"+action,json.dumps(values).encode(),
-                                {"Content-Type":"application/json","X-CSRF":desk.token,"Origin":origin})
+                                {"Content-Type":"application/json","Cookie":cookie,"X-CSRF":desk.token,"Origin":origin})
                 with urlopen(request,timeout=10) as response:
                     return json.load(response)
             def prepare(root,identifier,version):

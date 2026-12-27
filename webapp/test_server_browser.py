@@ -37,6 +37,8 @@ def verify(home, captures, executable=sys.executable, application=Path(__file__)
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, args=["--no-proxy-server"])
             page = browser.new_page(viewport={"width": 1366, "height": 780})
+            import test_panel_login
+            test_panel_login.sign_in(page,url)
             page.set_default_timeout(10000)
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))

@@ -13,22 +13,24 @@ function rememberView(key,value,session=false) {
 function setupAppearance() {
   const root=document.documentElement
   const theme=$("#toggle-theme"), collapse=$("#collapse-sidebar")
-  function applyTheme(dark) {
-    root.dataset.theme=dark ? "dark" : "light"
-    theme.title=dark ? "Светлая тема" : "Тёмная тема"
-    theme.setAttribute("aria-pressed",String(dark))
-    theme.innerHTML=ico(dark ? "sun" : "moon")
-    $('meta[name="theme-color"]').content=dark ? "#101a29" : "#f5f7fb"
+  if (!dispatcherThemes.hasSavedActive()) {
+    const legacyDark=preference("dark",null)
+    if (legacyDark===true || legacyDark===false) dispatcherThemes.activate(legacyDark ? "graphite" : "petrol")
   }
+  dispatcherThemes.syncToggle()
   function applySidebar(compact) {
     root.classList.toggle("rail",compact)
     collapse.setAttribute("aria-expanded",String(!compact))
     collapse.title=compact ? "Развернуть меню" : "Свернуть меню"
     collapse.innerHTML=ico("chevron")+"<span>"+collapse.title+"</span>"
   }
-  applyTheme(preference("dark",false)===true)
   applySidebar(preference("rail",false)===true)
-  theme.onclick=()=>{ applyTheme(root.dataset.theme!=="dark");rememberView("dark",root.dataset.theme==="dark") }
+  theme.onclick=()=>{
+    dispatcherThemes.toggle()
+    dispatcherThemes.notify()
+    rememberView("dark",dispatcherThemes.isDark(dispatcherThemes.active()))
+    if (page==="settings/appearance") render()
+  }
   collapse.onclick=()=>{ applySidebar(!root.classList.contains("rail"));rememberView("rail",root.classList.contains("rail")) }
 }
 
@@ -176,11 +178,12 @@ function extraJournalFilters() {
   const actions=new Set([...state.actions.map(a=>a.id),...state.jobs.map(j=>j.action),"import_backup","download_archive"])
   if (criteria.has("action")) actions.add(criteria.get("action"))
   const expanded=criteria.has("action") || criteria.has("since") || criteria.has("until")
-  return '<form id="journal-query"><label class="journal-search-field">Поиск по журналу<input class="filter" type="search" name="search" maxlength="200" placeholder="Операция, база или сообщение…" value="'+esc(criteria.get("search"))+'"></label>'+
-    '<button class="btn" type="submit">Найти</button><details class="journal-advanced"'+(expanded ? " open" : "")+'><summary>Дополнительные фильтры</summary><div class="journal-advanced-grid"><label>Операция<select class="filter" name="action"><option value="">Все операции</option>'+
+  return '<div class="journal-search"><label class="journal-search-field">Поиск по журналу<input class="filter" type="search" name="search" maxlength="200" placeholder="Операция, база или сообщение…" value="'+esc(criteria.get("search"))+'"></label>'+
+    '<button class="btn" type="submit">Найти</button></div>'+
+    '<details class="journal-advanced"'+(expanded ? " open" : "")+'><summary>Дополнительные фильтры</summary><div class="journal-advanced-grid"><label>Операция<select class="filter" name="action"><option value="">Все операции</option>'+
     selectOptions([...actions].sort((a,b)=>actionName(a).localeCompare(actionName(b),"ru")).map(id=>({id})),
       criteria.get("action"),a=>actionName(a.id))+'</select></label>'+
-    field("since","С даты","date")+field("until","По дату","date")+'</div></details></form>'
+    field("since","С даты","date")+field("until","По дату","date")+'</div></details>'
 }
 function journalCriteria() {
   const query=new URLSearchParams()

@@ -20,6 +20,7 @@ import job_control
 import job_reports
 import work_cleanup
 import server_profiles
+import rac_io
 from legacy import hold_readonly
 
 
@@ -319,14 +320,11 @@ def rac(platform,access,entity,action,*parameters,timeout=45,base=None):
         password=engine.protect(base.get("secret") or b"",decrypt=True).decode()
         args.extend(["--infobase-user="+base["user"],"--infobase-pwd="+password])
     try:
-        result=job_control.run([*args,endpoint],capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
+        with rac_io.endpoint(platform, access) as address:
+            result=job_control.run([*args,address],capture_output=True,timeout=timeout,creationflags=subprocess.CREATE_NO_WINDOW)
     except subprocess.TimeoutExpired:
         raise ValueError("RAS не ответил за отведённое время.") from None
-    def decode(payload):
-        try:
-            return payload.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return payload.decode("cp866",errors="replace")
+    decode = rac_io.decode
     if result.returncode:
         details=decode(result.stderr or result.stdout).strip()
         codes=[arg.partition("=")[2] for arg in parameters if arg.startswith(("--permission-code=","--agent-pwd=","--pwd=","--db-pwd="))]
@@ -334,9 +332,7 @@ def rac(platform,access,entity,action,*parameters,timeout=45,base=None):
             if secret:
                 details=details.replace(secret,"••••")
         raise ValueError(f"RAS: {entity} {action}. {details[-1200:] or result.returncode}")
-    return [{key:value.strip().strip('"') for key,value in
-             re.findall(r"^[ \t]*([\w-]+)[ \t]*:[ \t]*([^\r\n]*)",part,re.M)}
-            for part in re.split(r"\r?\n[ \t]*\r?\n",decode(result.stdout).strip()) if part.strip()]
+    return rac_io.parse(decode(result.stdout),entity,action,parameters)
 
 
 def cluster_target(base,platform,access, *, timeout=None):
@@ -369,7 +365,7 @@ def cluster_target(base,platform,access, *, timeout=None):
 def restore_ras(base,platform,access,recovery):
     saved=json.loads(recovery.read_text(encoding="utf-8"))
     cluster,infobase,previous=saved["cluster"],saved["infobase"],saved["previous"]
-    if not access["ras"] or server_profiles.endpoint(saved["endpoint"],server_profiles.RAS_PORT)!=server_profiles.endpoint(access["ras"],server_profiles.RAS_PORT):
+    if bool(access.get("temporary")) != bool(saved.get("temporary")) or not access["ras"] or server_profiles.endpoint(saved["endpoint"],server_profiles.RAS_PORT)!=server_profiles.endpoint(access["ras"],server_profiles.RAS_PORT):
         raise ValueError("Адрес RAS изменился после блокировки. Проверьте конфигурацию кластера.")
     current=rac(platform,access,"infobase","info",cluster,infobase,base=base)
     if len(current)!=1:
@@ -795,7 +791,7 @@ def _ras_session_lock(base,platform,access,policy,folder,log,target,previous,*,b
     if previous.get("permission-code"):
         saved_previous["permission-code-protected"]=base64.b64encode(engine.protect(previous["permission-code"].encode())).decode()
     job_control.check()
-    recovery.write_text(json.dumps(dict(cluster=cluster,infobase=infobase,endpoint=access["ras"],
+    recovery.write_text(json.dumps(dict(cluster=cluster,infobase=infobase,endpoint=access["ras"],temporary=bool(access.get("temporary")),
                                        message=message,previous=saved_previous),ensure_ascii=False),encoding="utf-8")
     def update(*arguments):
         return rac(platform,access,"infobase","update",cluster,infobase,*arguments,base=base)
