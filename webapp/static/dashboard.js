@@ -50,14 +50,14 @@ const clusterDashboard = (() => {
     cleanup=null
   }
 
-  function mount(el,url,tabs){
+  function preferred(profiles){
+    return stored("server")||(profiles.length===1?profiles[0].id:"")
+  }
+  function mount(el,{profiles,server,href}){
     leave()
     const life=new AbortController(), opts={signal:life.signal}
     const local=()=>!life.signal.aborted&&el.isConnected
-    const profiles=(state.servers||[]).filter(s=>s.ras_port||s.temporary)
-    const selection=url.get("server")||stored("server")
-    const profile=profiles.find(s=>s.id===selection)||(!selection&&profiles.length===1?profiles[0]:null)
-    const server=profile?.id||""
+    const profile=profiles.find(s=>s.id===server)
     const pref=k=>server+"."+k
     let period=Number(stored(pref("period")))||30, minutes=Number(stored(pref("minutes")))||60
     if(![15,30,60].includes(period))period=30
@@ -66,29 +66,15 @@ const clusterDashboard = (() => {
     let busy=false, timer, tick, tone, heard="", accepted="", lastStale=false, resourceTimer
     let warnCPU=Number(stored(pref("cpu")))||80, warnRAM=Number(stored(pref("ram")))||90
     let sound=stored(pref("sound"))==="true"
-    const cluster="#cluster?server="+encodeURIComponent(server)
-    const href=(tab,id)=>"#monitor?"+new URLSearchParams({tab,server,...(id?{q:id}:{})})
-    const linkToSession=id=>cluster+"&session="+encodeURIComponent(id)
+    const linkToSession=id=>href("session",{session:id})
     const watching=()=>data?.sample
     const now=()=>data?data.now+Math.max(0,Math.floor((Date.now()-lastContact)/1000)):Math.floor(Date.now()/1000)
     const stale=()=>!!(problem||data?.error||!watching()||now()-watching().stamp>2*period+5)
     el.innerHTML=`<div class="watch-chrome">
-      ${head(routes.monitor,server?link(cluster,"Открыть кластер"):"")}
-      <nav class="rac-tabs" aria-label="Представление">${Object.entries(tabs).map(([k,v])=>
-        `<a href="${esc(href(k))}" class="rac-tab${k==="watch"?" active":""}" ${k==="watch"?'aria-current="page"':""}>${esc(v)}</a>`).join("")}</nav>
-      ${profiles.length?`<div class="watch-picker"><label>Сервер 1С
-        <select id="watch-server"><option value="">Выберите профиль</option>${profiles.map(p=>
-          `<option value="${esc(p.id)}" ${server===p.id?"selected":""}>${esc(p.name+" · "+p.host+":"+p.cluster_port)}</option>`).join("")}</select></label>
-        ${server?btn("reload","Обновить","btn")+btn("wide","На весь экран","btn primary"):""}
+      ${profile?`<div class="watch-picker">${btn("reload","Обновить","btn")}${btn("wide","На весь экран","btn primary")}
         <span class="sub" id="watch-info" role="status"></span></div>`:""}</div><div id="watch-board"></div>`
     const board=$("#watch-board",el)
     const info=$("#watch-info",el)
-    $("#watch-server",el)?.addEventListener("change",e=>{
-      const id=e.target.value
-      if(!id){e.target.value=server;return}
-      save("server",id)
-      location.hash="#monitor?tab=watch&server="+encodeURIComponent(id)
-    },opts)
     cleanup=()=>{
       life.abort()
       clearTimeout(timer)
@@ -99,7 +85,7 @@ const clusterDashboard = (() => {
       tone?.close().catch(()=>{})
     }
     if(!profile){
-      board.innerHTML=profiles.length?empty("monitor","Выберите сервер 1С",selection?
+      board.innerHTML=profiles.length?empty("monitor","Выберите сервер 1С",server?
         "Выбранный профиль недоступен. Укажите другой сервер в списке выше.":"Дежурный экран показывает один профиль выбранного Диспетчера.",""):
         empty("cluster","Нет профилей с RAS","Настройте сервер администрирования в профиле 1С.",
             panelAccounts.can("settings")?link("#settings/servers","Серверы 1С"):"")
@@ -383,7 +369,7 @@ const clusterDashboard = (() => {
           panel(b.name,dl([["Сеансы",b.total],["Фоновые",b.background],["Спящие",b.sleeping],["Конфигуратор",b.designer],
             ["Ждут блокировку",b.waiting||(s.missing.includes("ожидания")?null:0)],
             ["Вызовы дольше 60 с",b.long||(s.missing.includes("длительность вызова")?null:0)]])+
-            details(s.affected.filter(r=>r.base===b.id)),b.id&&available?link(href("session",b.id),"Сеансы базы"):"")
+            details(s.affected.filter(r=>r.base===b.id)),b.id&&available?link(href("session",{infobase:b.id}),"Сеансы базы"):"")
           break
         }
         case "incident":{
@@ -402,7 +388,7 @@ const clusterDashboard = (() => {
           panel("Сеанс № "+(r.no||"—"),dl([["База",byBase(r.base)?.name],["PID",r.pid],["Вызов, мс",r.call],["Время СУБД, мс",r.sql],
             ["Блокировка 1С",r.ls||"—"],["Ожидание СУБД",r.dbms||"—"],["Наблюдаем с",clock(r.since)],
             ["Блокирующий сеанс",r.holder?"№ "+r.ls+(r.owner_pid?" · PID "+r.owner_pid:""):"Не установлен"]]),
-            (available?link(linkToSession(r.id),"Сеанс в консоли")+(r.holder?link(linkToSession(r.holder),"Открыть № "+r.ls):""):"")+cta("incident","К списку"))
+            (available?link(linkToSession(r.id),"Открыть сеанс")+(r.holder?link(linkToSession(r.holder),"Открыть № "+r.ls):""):"")+cta("incident","К списку"))
           break
         }
         case "resources":
@@ -415,7 +401,7 @@ const clusterDashboard = (() => {
         case "process":{
           const p=s.processes[idx]
           panel("Рабочий процесс · PID "+p.pid,dl([["Узел",p.host],["Память, КБ",p.memory],["Состояние",p.running],
-            ["Соединения",p.connections],["Сеансы",p.total]]),available?link(href("session",p.id),"Сеансы процесса"):"")
+            ["Соединения",p.connections],["Сеансы",p.total]]),available?link(href("session",{process:p.id}),"Сеансы процесса"):"")
           break
         }
         case "licenses":{
@@ -515,5 +501,5 @@ const clusterDashboard = (() => {
     },opts)
     refresh()
   }
-  return {mount,leave}
+  return {mount,leave,preferred,remember:id=>save("server",id)}
 })()

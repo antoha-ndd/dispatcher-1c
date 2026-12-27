@@ -46,6 +46,11 @@ def verify(captures):
                 page.click("#login button")
                 expect(page.locator("#session-exit")).to_contain_text("Ирина")
                 expect(page.locator("#nav a[href='#server']")).to_have_count(0)
+                expect(page.locator("#nav a[href='#servers']")).to_have_count(0)
+                for route in ("servers","monitor","cluster"):
+                    page.goto(url+"/#"+route)
+                    expect(page.locator("#nav a[href='#bases']")).to_have_attribute("aria-current","page")
+                    expect(page.locator("#servers-tools")).to_have_count(0)
                 expect(page.locator('[data-cmd="base"]')).to_have_count(0)
                 assert page.request.get(url+"/api/users").status==403
                 for width in (390,320):

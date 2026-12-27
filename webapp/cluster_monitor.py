@@ -42,7 +42,7 @@ def join_sessions(c, bases, processes, sessions):
     return result
 
 
-def license_rows(c, sessions, processes, errors):
+def license_rows(c, sessions, processes, errors, *, console=False):
     rows = []
     for entity, owners in (("session",sessions),("process",processes)):
         by_id = {r[entity].lower():r for r in owners if r.get(entity)}
@@ -61,6 +61,9 @@ def license_rows(c, sessions, processes, errors):
             key = item.get("full-name") or item.get("license-file") or item.get("series")
             pool = cluster_admin.revision([entity,item.get("license-type"),key.casefold()]) if key else ""
             row.update(owner=entity, label=label, pool=pool)
+            if console and entity=="session":
+                row["properties"] = {k:v for k,v in cluster_admin.safe(item).items()
+                                     if k not in ("license-file","full-name","license")}
             rows.append(row)
     return rows
 
@@ -117,20 +120,30 @@ def configure(c, data):
     return {"ok":True}
 
 
-def snapshot(desk, data):
+def snapshot(desk, data, *, console=False):
     c = cluster_admin.Cluster(desk,dict(server_id=data.get("server_id"),version=data.get("version")))
     section = data.get("section")
     if section == "capacity":
         return configure(c,data)
     result = dict(server=c.id,cluster=c.uuid,context=c.context,version=Path(c.platform).parent.parent.name,
                   warning=c.warning,errors={},name=c.profile["name"],remote_version=c.remote_version)
+    if console:
+        result["console"] = dict(cluster=cluster_admin.safe(c.cluster), context=c.context,
+                                 endpoint=c.access["ras"], temporary=c.access.get("temporary",False))
     def read(kind):
         try:
             return c.rows(kind)
         except (ValueError,OSError) as exc:
             result["errors"][kind] = str(exc)
             return []
-    bases = read("infobase")
+    if console and section=="bases":
+        # Sign the original ordered RAC rows before adding registry and session data.
+        page = cluster_commands.Page(c,dict(view="infobase"))
+        result["console"].update(commands=page.actions,revision=page.stamp(),
+                                 ids=[r["infobase"] for r in page.rows])
+        bases = [dict(r) for r in page.rows]
+    else:
+        bases = read("infobase")
     if section=="bases":
         sessions = Counter(r.get("infobase","").lower() for r in read("session"))
         for row in bases:
@@ -146,17 +159,21 @@ def snapshot(desk, data):
             item["card"] = cards.get((c.profile["host"],c.profile["cluster_port"],item.get("name","").casefold()))
         return dict(result,rows=bases)
     processes = read("process")
-    sessions = join_sessions(c,bases,processes,read("session"))
+    raw_sessions = read("session")
+    sessions = join_sessions(c,bases,processes,raw_sessions)
     if section=="process":
         for p in processes:
             linked = [s for s in sessions if s.get("process","").lower()==p.get("process","").lower()]
             p["bases"] = sorted({s["base"] for s in linked if s["base"]})
             p["sessions"] = len(linked) if "session" not in result["errors"] else None
-        return dict(result,rows=[select(p,"process pid host port memory-size connections avg-call-time started-at running bases sessions") for p in processes])
+        return dict(result,rows=[cluster_admin.safe(p) if console else
+                                 select(p,"process pid host port memory-size connections avg-call-time started-at running bases sessions") for p in processes])
     if section=="licenses":
-        rows = license_rows(c,sessions,processes,result["errors"])
+        rows = license_rows(c,sessions,processes,result["errors"],console=console)
         return dict(result,rows=rows,**history(c,rows,not result["errors"]))
     if section=="session":
+        if console:
+            sessions = [cluster_admin.safe(raw) | joined for raw,joined in zip(raw_sessions,sessions)]
         return dict(result,rows=sessions)
     raise ValueError("Неизвестный раздел мониторинга.")
 
@@ -169,7 +186,7 @@ def registration(desk, data):
     if not cluster_admin.WRITE_LOCK.acquire(blocking=False):
         raise ValueError("Выполняется другая команда управления кластером.")
     try:
-        src = cluster_admin.Cluster(desk,dict(server_id=data.get("server_id"),context=data.get("context")))
+        src = cluster_admin.Cluster(desk,dict(server_id=data.get("server_id"),context=data.get("context"),version=data.get("version")))
         dst = cluster_admin.Cluster(desk,dict(server_id=data.get("destination"),action="manage" if commit else None))
         if src.uuid==dst.uuid or src.id==dst.id or src.context!=data.get("context"):
             raise ValueError("Выберите другой кластер и обновите список.")

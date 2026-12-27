@@ -180,10 +180,31 @@ class Monitor(unittest.TestCase):
         data=self.request("licenses")
         self.assertEqual(data["pools"][0]["reported"],20)
         self.assertNotIn("private-path",json.dumps(data))
+        console=self.request("licenses",console=True)
+        self.assertNotIn("private-path",json.dumps(console))
+        self.assertEqual(console["rows"][0]["properties"]["license-type"],"soft")
         self.request("capacity",context=data["context"],pool=data["pools"][0]["pool"],places=24,expires="2029-01-03")
         self.assertEqual(self.request("licenses")["pools"][0]["places"],24)
         self.assertEqual(data["peaks"][0]["peak"],1)
         self.assertEqual(mcp_cluster.cluster_call(self.desk,mcp_cluster.LICENSES,dict(server_id=self.test.server))["total"],1)
+
+    def test_unified_console_uses_original_rac_revision(self):
+        bases=self.request("bases",console=True)
+        meta=bases["console"]
+        original=self.test.request(view="infobase")
+        for field in ("ids","revision","commands","context","cluster","endpoint"):
+            self.assertEqual(meta[field],original[field],field)
+        self.assertEqual(bases["rows"][0]["card"],self.test.card)
+        self.assertEqual(bases["rows"][0]["sessions"],1)
+        self.assertNotIn("console",self.request("bases"))
+        self.assertNotIn("sensitive",json.dumps(bases))
+        self.assertEqual(self.request("process",console=True)["rows"][0]["turned-on"],"yes")
+        self.test.rows["infobase"][0]["name"]="Renamed"
+        with self.assertRaises(ValueError):
+            self.test.request(view="infobase",action="manage",operation="detach",
+                              context=meta["context"],revision=meta["revision"],
+                              target=meta["ids"][0],phrase="Trade",changes={},confirm=True)
+        self.assertFalse(self.test.writes)
 
     def test_temporary(self):
         sid=self.desk.post("/api/servers",dict(name="Temporary",host="temp.test",temporary=True))["id"]

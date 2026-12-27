@@ -150,7 +150,7 @@ const panelAccounts=(()=>{
     if (key==="nodes") return nodeId || rights.includes("remote") || rights.includes("links")
     if (key==="settings" || key==="packages" || key.startsWith("settings/"))
       return rights.includes("settings") || (key==="settings/application" || key==="settings") && rights.includes("updates")
-    const right={server:"windows",mcp:"mcp",schedules:"schedules",cluster:"cluster",monitor:"cluster",backups:"backups"}[key]
+    const right={server:"windows",mcp:"mcp",schedules:"schedules",servers:"cluster",backups:"backups"}[key]
     return !right || rights.includes(right)
   }
   const controls={

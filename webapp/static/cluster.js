@@ -8,13 +8,10 @@ const clusterTools = (() => {
     admin:"Администраторы кластера", "agent-admin":"Администраторы агента",
     "binary-data-storage":"Хранилища двоичных данных", events:"Журнал команд"
   }
-  const main = Object.keys(tabs).slice(0,8)
   const columns = {
-    session:"session-id base user-name host app-id worker last-active-at calls-last-5min cpu-time-last-5min",
-    process:"pid host port turned-on running count connections memory-size avg-call-time started-at",
-    infobase:"name count descr", server:"name agent-host agent-port using port-range infobases-limit connections-limit",
+    server:"name agent-host agent-port using port-range infobases-limit connections-limit",
     connection:"conn-id base session-number application host worker connected-at",
-    lock:"number base username object descr locked", license:"number base user-name host app-id license-type short-presentation",
+    lock:"number base username object descr locked",
     manager:"pid host port using descr", service:"name descr main-only manager",
     rule:"position object-type infobase-name application-ext rule-type priority",
     events:"created action target fields result"
@@ -63,11 +60,11 @@ const clusterTools = (() => {
   const label = k => labels[k] || tabs[k] || k
   const get = selector => root.querySelector(selector)
   const ask = data => api("/api/cluster",{server_id:server,version,...data})
-  let root,server,version,view,scope,snapshot,filter,query,sort,reverse,offset,timer,epoch=0,loading=false
+  let root,server,version,view,scope,snapshot,filter,query,sort,reverse,offset,context,embeddedRefresh,epoch=0,loading=false
   let child='',objectFilter='',credentials=null,credentialContext=''
-  let all=[], visible=[],interval=0
+  let all=[], visible=[]
   function leave() {
-    clearInterval(timer)
+    context=embeddedRefresh=null
     epoch++
     credentials=null
     root=null
@@ -75,48 +72,49 @@ const clusterTools = (() => {
     all=visible=[]
     loading=false
   }
-  function mount(el) {
-    const servers=(state.servers||[]).filter(s=>s.ras_port || s.temporary)
-    const key=JSON.stringify([servers,state.platforms])
-    if (root===el && root.dataset.profiles===key) return
+  function init(el,ctx) {
     leave()
     root=el
-    root.dataset.profiles=key
+    context=ctx
+    server=ctx.server
+    version=ctx.version
+    child=scope=objectFilter=""
+  }
+  function mount(el,ctx) {
+    init(el,ctx)
     root.onclick=click
     root.onchange=change
-    if (!servers.length) {
-      root.innerHTML=head("Кластеры 1С")+empty("cluster","Нет серверов с настроенным RAS",
-        "Укажите адрес и порт сервера администрирования в настройках 1С.",
-        '<a class="btn primary" href="#settings/servers">Серверы 1С</a>')
-      return
-    }
-    const requested=new URLSearchParams(location.hash.split("?")[1]).get("server")
-    server=servers.find(s=>s.id===requested)?.id || servers[0].id
-    version=""
-    const versions=[...new Set((state.platforms||[]).map(p=>p.split(/[\\/]/).at(-3)).filter(Boolean))]
-    root.innerHTML=head("Кластеры 1С",'<a class="btn" href="#monitor?tab=watch&server='+encodeURIComponent(server)+'">Дежурный экран</a><a class="btn" href="#monitor">Все серверы</a><a class="btn" href="#settings/servers">Настроить серверы</a>')+
-      '<section class="panel rac-bar"><label>Сервер 1С<select id="rac-server">'+servers.map(s=>
-        option(s.id,s.name+" · "+s.host+":"+s.cluster_port,server)).join("")+'</select></label>'+
-      '<label>Версия RAC<select id="rac-version">'+option("","Автоматически","")+versions.map(v=>option(v,v)).join("")+
-      '</select></label><span id="rac-status" role="status"></span><label>Обновление<select id="rac-interval">'+
-      [0,15,30,60].map(n=>option(n,n?"Раз в "+n+" с":"Вручную",interval)).join("")+'</select></label>'+
-      button("reload","Обновить","","btn")+'</section><nav class="rac-tabs" aria-label="Разделы кластера"></nav>'+
-      '<div id="rac-feedback" role="status"></div><div id="rac-body"></div>'
-    const sessionId=new URLSearchParams(location.hash.split("?")[1]).get("session")
-    if(requested===server && /^[a-f0-9-]{36}$/i.test(sessionId||"")){
-      go("session",{key:"session",id:sessionId,title:"Сеанс из мониторинга"})
-    }else go("overview")
-    timer=setInterval(()=>{
-      if (interval && !loading && !document.hidden && !modal.open && Date.now()-last>=interval*1000) refresh(true)
-    },1000)
+    root.innerHTML='<div id="rac-status" role="status"></div><div id="rac-feedback" role="status"></div><div id="rac-body"></div>'
+    ctx.reload.onclick=()=>refresh(true)
+    const key=["session","process","infobase"].find(k=>ctx.url.has(k))
+    const where=key?{key,id:ctx.url.get(key),title:ctx.url.get("label")||"Отбор по объекту"}:{}
+    go(ctx.view,where,ctx.url.get("scope")||"")
+  }
+  // Common lists use one RAC snapshot for both the table and command forms.
+  // Index commands by the original response order, independent of sorting/paging.
+  function bind(el,ctx,data,refreshList) {
+    init(el,ctx)
+    get(".rac-list-actions").replaceChildren()
+    if(!data?.console)return
+    view=ctx.list==="bases"?"infobase":ctx.list
+    embeddedRefresh=refreshList
+    snapshot=data.console
+    all=data.rows
+    visible=all.map(row=>({row,type:view}))
+    get(".rac-list-actions").innerHTML=pageControls(snapshot)
+  }
+  function objectLinks(type,row,index){
+    return button("detail",type==="infobase"?row.name:"Свойства",index)+rowCommands(type,index)
+  }
+  function jump(type,extra={}){
+    const target=type==="infobase"?"bases":type
+    location.hash=["session","process","bases","connection","lock"].includes(target)?
+      context.href(target,{...(target==="lock"?{view:"objects"}:{}),...extra}):
+      context.href("manage",{view:target,...extra})
   }
   function change(e) {
     const v=e.target.value
     switch (e.target.id) {
-      case "rac-server": location.hash="cluster?server="+encodeURIComponent(v); break
-      case "rac-version": version=v; go("overview"); break
-      case "rac-interval": interval=Number(v); break
-      case "rac-more": if (v) go(v); break
       case "rac-scope": go(view,{},v,child); break
       case "rac-child": go(view,{},scope,v); break
     }
@@ -132,14 +130,12 @@ const clusterTools = (() => {
     reverse=false
     offset=0
     snapshot=null
-    get(".rac-tabs").innerHTML=main.map(v=>button("tab",tabs[v],v,"rac-tab"+(v===view?" active":""))).join("")+
-      '<select aria-label="Другие разделы" id="rac-more" class="'+(main.includes(view)?"":"active")+'">'+
-      option("","Ещё…","")+Object.keys(tabs).slice(main.length).map(v=>option(v,tabs[v],view)).join("")+'</select>'
     get("#rac-feedback").textContent=""
     refresh()
   }
-  let last=0
   async function refresh(auto=false) {
+    if(embeddedRefresh)return embeddedRefresh()
+    context.reload.disabled=true
     const ticket=++epoch
     loading=true
     const status=get("#rac-status")
@@ -159,7 +155,7 @@ const clusterTools = (() => {
       snapshot=null
       get("#rac-body").innerHTML='<div class="notice err">'+esc(e.message)+'</div>'
     } finally {
-      if (epoch===ticket) { loading=false;last=Date.now() }
+      if (epoch===ticket) { loading=false;context.reload.disabled=false }
     }
   }
   function decorate(rows,type,d) {
@@ -182,7 +178,7 @@ const clusterTools = (() => {
         row.number=s?.["session-id"]
         row.username=s?.["user-name"]
       }
-      if (columns[type]?.includes(" base ")) row.base=bases[r.infobase||s?.infobase]||""
+      if (type==="session" || columns[type]?.includes(" base ")) row.base=bases[r.infobase||s?.infobase]||""
       return row
     })
   }
@@ -242,7 +238,7 @@ const clusterTools = (() => {
     if (!data.commands) return ""
     const cmds=Object.entries(data.commands).filter(([,v])=>!v.row)
     const login=["agent-admin","binary-data-storage"].includes(view)
-    const group=Object.entries(data.children)
+    const group=Object.entries(data.children||{})
     const options=group.map(([v,name])=>option(v,name,child)).join("")
     const parent=child&&view!=="service-setting"
     const back=child?button("parent","← "+tabs[view],"","btn"):""
@@ -366,7 +362,7 @@ const clusterTools = (() => {
     form.oninput=sync
     form.onsubmit=async e=>{
       e.preventDefault()
-      if (form.ariaBusy==="true") return
+      if (form.ariaBusy==="true" || ticket!==epoch) return
       const changes={}
       for (const input of inputsList) {
         const k=input.dataset.param
@@ -466,7 +462,7 @@ const clusterTools = (() => {
     if (!el) return
     const {rac:cmd,key}=el.dataset
     const {row,type}=visible[Number(key)]||{}
-    if (loading && ["menu","detail","manage","insert","apply","cluster"].includes(cmd)) return
+    if ((loading || context.reload.disabled) && ["menu","detail","manage","insert","apply","cluster"].includes(cmd)) return
     switch (cmd) {
       case "manage": management(key); break
       case "menu": menu(Number(key)); break
@@ -475,17 +471,17 @@ const clusterTools = (() => {
       case "parent": go(view,{},view==="service-setting"?scope:""); break
       case "transfer": go(view,{},scope,"transfer"); break
       case "reload": refresh(); break
-      case "tab": go(key); break
+      case "tab": jump(key); break
       case "cluster": detail("cluster",snapshot.cluster); break
       case "sort": reverse=sort===key?!reverse:false;sort=key;offset=0;draw();break
       case "next": offset+=100;draw();break
       case "prev": offset-=100;draw();break
       case "reset": filter={};offset=0;draw();break
-      case "rules": go("rule",{},row.server);break
-      case "settings": go("service-setting",{},row.server);break
+      case "rules": jump("rule",{scope:row.server});break
+      case "settings": jump("service-setting",{scope:row.server});break
       case "sessions": case "connections":
-        go(cmd==="sessions"?"session":"connection",{key:type,id:row[type],title:row.name||"PID "+row.pid});break
-      case "locks": go("lock",{key:"session",id:row.session,title:"Сеанс "+row["session-id"]});break
+        jump(cmd==="sessions"?"session":"connection",{[type]:row[type],label:row.name||"PID "+row.pid});break
+      case "locks": jump("lock",{session:row.session,label:"Сеанс "+row["session-id"]});break
       case "detail": if (canInspect()) menu(Number(key)); else detail(type,row);break
       case "insert": editor("add-rule","rule",scope,{...snapshot,row:{}});break
       case "apply": detail("cluster",snapshot.cluster,"apply-rules");break
@@ -496,7 +492,7 @@ const clusterTools = (() => {
       row.pid && "PID "+row.pid,row["conn-id"] && "№ "+row["conn-id"],row["object-type"],row["infobase-name"]]
       .filter(Boolean).join(" · ") || label(kind)
   }
-  async function detail(kind,item,operation,login={}) {
+  async function detail(kind,item,operation,login={},summary="") {
     if (!details.has(kind)) {
       openModal(tabs[kind],properties(item))
       return
@@ -515,7 +511,7 @@ const clusterTools = (() => {
       if (kind==="process" && (row["turned-on"]??row["is-enable"])==="no") cmds=[]
       openModal(label(kind)+" · "+caption(kind,row),'<div id="rac-commands" class="actions">'+cmds.map(cmd=>
         button(cmd,cmd==="edit"?"Изменить параметры":actions[cmd][0],"",cmd==="edit"?"btn primary":"btn danger")
-      ).join("")+(kind==="infobase"?button("login","Войти как…"):"")+'</div>'+properties(row,data.fields))
+      ).join("")+(kind==="infobase"?button("login","Войти как…"):"")+'</div>'+summary+properties(row,data.fields))
       $("#rac-commands").onclick=e=>{
         const cmd=e.target.closest("[data-rac]")?.dataset.rac
         if (cmd==="login") return loginForm(item)
@@ -575,11 +571,11 @@ const clusterTools = (() => {
       '<label class="rac-confirm"><input type="checkbox" name="confirm" required>Подтверждаю действие для выбранного объекта</label>'+
       '<div class="actions"><button type="button" class="btn" data-cmd="close">Отмена</button><button type="submit" class="btn '+
       (edit||add?"primary":"danger")+'">'+esc(edit?"Сохранить":title)+'</button></div></form>')
-    const form=$("#rac-form"), error=$("#form-error")
+    const form=$("#rac-form"), error=$("#form-error"), ticket=epoch
     form.oninput=e=>{if (e.target.name!=="confirm") form.elements.confirm.checked=false}
     form.onsubmit=async e=>{
       e.preventDefault()
-      if (form.ariaBusy==="true") return
+      if (form.ariaBusy==="true" || ticket!==epoch) return
       const changes={}
       for (const input of form.querySelectorAll("[data-field]")) {
         const key=input.dataset.field
@@ -589,7 +585,6 @@ const clusterTools = (() => {
       }
       const payload={...d.login,...Object.fromEntries(new FormData(form)),kind,action,target,scope,changes,
         context:d.context,revision:d.revision,confirm:form.elements.confirm.checked}
-      const ticket=epoch
       form.ariaBusy="true"
       form.querySelectorAll("input,select,button").forEach(i=>i.disabled=true)
       error.hidden=true
@@ -612,5 +607,5 @@ const clusterTools = (() => {
       }
     }
   }
-  return {mount,leave}
+  return {mount,leave,tabs,bind,objectLinks,detail,properties,click}
 })()

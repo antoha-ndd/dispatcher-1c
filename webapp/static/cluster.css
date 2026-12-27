@@ -33,9 +33,48 @@ a.sub.rac-link { font-size: .82rem; padding-left: 0; }
 .rac-tabs { margin: 12px 0; gap: 2px; }
 .rac-tab { color: var(--muted); padding: 7px 10px; border-radius: 6px; }
 .rac-tab:hover,.rac-stats button:hover { background: var(--shade); }
-#cluster-tools .rac-tabs select { width: 94px; background: transparent; border-color: transparent; font-weight: 600; }
-#cluster-tools .rac-tabs select.active { width: auto; }
-#cluster-tools .rac-tabs .active { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
+#servers-tools { min-width:0; font-size:14px; font-variant-numeric:tabular-nums }
+#servers-tools .servers-bar { margin:0; gap:12px; }
+.servers-bar label:first-child { flex:1 1 240px; }
+.servers-bar select,.rac-section select {
+  font:inherit; font-size:14px; min-height:36px; border:1px solid var(--control);
+  color:var(--ink); background:var(--paper); border-radius:6px; padding:4px 8px; max-width:100%; min-width:0;
+}
+.servers-bar .ov-check,.rac-section { display:flex; gap:8px; align-items:center; min-height:36px; }
+.servers-bar input[type=checkbox] { width:17px; height:17px; accent-color:var(--accent); }
+.servers-bar .sub { margin-right:auto; }
+.rac-section { flex-wrap:wrap; margin-bottom:12px; color:var(--muted); }
+.servers-bar .btn { min-height:36px; font-size:14px; padding:6px 16px; }
+#servers-tools .rac-tabs a { text-decoration:none; min-height:36px; display:inline-flex; align-items:center; }
+#servers-tools .rac-tabs a.active { background:var(--selected); color:var(--accent); }
+.server-tabs { padding-bottom:8px; border-bottom:1px solid var(--line); }
+.server-tabs a { padding-inline:8px; }
+.server-mobile { display:none; }
+#servers-tools .ov-panel { margin:0; }
+#servers-tools .ov-panel .rac-bar label { flex:1 1 220px; max-width:420px; }
+#servers-tools .ov-meta:not(:empty) { padding:0; margin:0 0 8px auto; }
+#servers-tools .ov-table td:has(small) { min-width:124px; }
+.rac-list-actions .rac-tools { border-bottom:0; }
+#servers-tools .ov-table td .rac-link { text-decoration:none; }
+#servers-tools .ov-table td .rac-link:hover { text-decoration:underline; }
+@media(min-width:761px) {
+  #servers-tools .ov-table :is(td,th) { padding:7px 8px; overflow-wrap:normal; }
+  #servers-tools .ov-table td { font-size:13px; }
+  #servers-tools .ov-table td .rac-link { overflow-wrap:normal; text-align:left; }
+  #servers-tools .ov-table td[data-label="PID"],
+  #servers-tools .ov-table td[data-label="№"],
+  #servers-tools .ov-table td[data-label="Действия"] .rac-link { white-space:nowrap; }
+}
+@media(max-width:760px) {
+  .servers-bar label:first-child { flex-basis:100%; }
+  .servers-bar label { flex:auto; }
+  #servers-tools .ov-panel .rac-bar label { max-width:none; }
+  #servers-tools .ov-meta:not(:empty) { margin:0; }
+  #servers-tools .ov-table td:has(small) { min-width:0; }
+  .server-tabs { display:none; }
+  .server-mobile { display:flex; margin-top:12px; }
+  .server-mobile select { flex:1; }
+}
 .rac-line { padding: 12px 16px; border-bottom: 1px solid var(--line); }
 .rac-line h2 { font-size: 16px; margin: 0 auto 0 0; overflow-wrap: anywhere; }
 .rac-line small { color: var(--muted); font-weight: 400; }

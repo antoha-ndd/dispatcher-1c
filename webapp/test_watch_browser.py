@@ -90,7 +90,7 @@ def run(output):
             with patch.object(t.desk.watch,"machine",return_value=machine):
                 try:
                     page.goto(root+"/#monitor")
-                    q('a[href="#monitor?tab=watch"]').click()
+                    q('a[href="#servers?tab=watch"]').click()
                     expect(q(".cw .db-row")).to_have_count(6)
                     expect(q(".cw .banner")).to_contain_text("6 сеансов")
                     expect(q(".cw .meters")).to_contain_text("120")
@@ -110,8 +110,8 @@ def run(output):
                     expect(q(".watch-dialog")).to_contain_text("4128")
                     snap("monitor-detail")
                     q(".watch-dialog a").first.click()
-                    expect(q("#rac-list tbody tr")).to_have_count(1)
-                    expect(q("#rac-list")).to_contain_text("4128")
+                    expect(q(".ov-table tbody tr")).to_have_count(1)
+                    expect(q(".ov-table")).to_contain_text("4128")
                     expect(q(".sidebar")).to_be_visible()
                     q('a[href*="tab=watch"]').first.click()
                     expect(q(".cw .db-row")).to_have_count(6)

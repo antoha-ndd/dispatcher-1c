@@ -244,8 +244,6 @@
 #watch-board .cw .banner .more{max-width:64em}
 #watch-board .cw .period select:focus-visible{outline:2px solid var(--signal)}
 .watch-picker{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
-.watch-picker label{display:flex;align-items:center;gap:10px;max-width:100%}
-.watch-picker select{font:inherit;min-height:36px;border-radius:6px;border:1px solid var(--control);background:var(--paper);color:var(--ink);padding:4px 8px;max-width:min(65vw,420px)}
 .watch-picker .sub{margin-left:auto}
 .watch-dialog .watch-list{display:grid;gap:2px;margin:12px 0}
 .watch-dialog .watch-list button{display:flex;justify-content:space-between;align-items:center;gap:12px;text-align:left;background:transparent;color:var(--ink);font:inherit;min-height:40px;padding:8px;border:0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}

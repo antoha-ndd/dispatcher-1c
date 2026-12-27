@@ -49,8 +49,7 @@ const routes = {
   schedules: "Расписание",
   mcp: "MCP",
   backups: "Резервные копии",
-  monitor: "Мониторинг 1С",
-  cluster: "Кластеры 1С",
+  servers: "Серверы 1С",
   server: "Сервер",
   nodes: "Связи",
   users: "Пользователи",
@@ -1339,7 +1338,8 @@ function serversPage() {
   const body = servers.length ? table(["Сервер", "Агент 1С", "RAS", ""], servers.map(server => ({ cells: [
     "<strong>"+esc(server.name)+'</strong><span class="sub">'+esc(server.host+":"+server.cluster_port)+"</span>",
     esc((server.agent_host || server.host)+":"+server.agent_port),
-    server.ras_port || server.temporary ? (server.temporary ? "Временный RAS" : esc((server.ras_host || server.host)+":"+server.ras_port))+'<a class="sub rac-link" href="#cluster?server='+esc(server.id)+'">Открыть кластер</a>' : "Отключён",
+    server.ras_port || server.temporary ? (server.temporary ? "Временный RAS" : esc((server.ras_host || server.host)+":"+server.ras_port))+
+      (panelAccounts.can("cluster")?'<a class="sub rac-link" href="#servers?tab=overview&server='+esc(server.id)+'">Открыть кластер</a>':"") : "Отключён",
     '<div class="rowtools">'+btn("Проверить подключение","check-server","check","",server.id)+
       btn("Изменить","edit-server","edit","",server.id)+
       iconBtn("Удалить сервер","remove-server","trash",server.id)+"</div>",
@@ -1610,7 +1610,7 @@ function serverForm(server = null) {
     '<div class="light-section"><h3>Служба администрирования RAS</h3><div class="formcols">'+
     input("Узел службы","ras_host",server?.ras_host,'maxlength="253" placeholder="Узел кластера"')+
     input("Порт службы","ras_port",server?.ras_port,port+' placeholder="Отключён"')+
-    '</div><small>Укажите порт RAS для консоли «Кластеры 1С» и резервного подключения. Стандартный порт — 1545.</small>'+
+    '</div><small>Укажите порт RAS для раздела «Серверы 1С» и резервного подключения. Стандартный порт — 1545.</small>'+
     '<label class="risk-check neutral"><input type="checkbox" name="temporary" '+(server?.temporary ? "checked" : "")+'><span>Запускать временный RAS вместо постоянного. Порт откроется на компьютере Диспетчера и может быть доступен по сети. Ограничьте входящие подключения брандмауэром. Остановка через 2 минуты без запросов.</span></label></div>'+
     '<div class="light-section"><h3>Доступ к кластеру</h3><div class="formcols">'+
     input("Имя администратора","cluster_user",server?.cluster_user,'maxlength="256" autocomplete="off"')+
@@ -2065,9 +2065,8 @@ const pages = {
   jobs: jobsPage,
   schedules: schedulePage,
   mcp: mcpPage,
-  monitor: () => '<div id="monitor-tools"></div>',
+  servers: () => '<div id="servers-tools"></div>',
   backups: () => '<div id="backup-tools"></div>',
-  cluster: () => '<div id="cluster-tools"></div>',
   server: () => '<div id="server-tools"></div>',
   packages: packagesPage,
   settings: settingsPage,
@@ -2148,8 +2147,8 @@ function render() {
     '<div class="settings-layout'+(help ? " with-help" : "")+'">'+settingsNavigation()+'<div class="settings-body">'+content+'</div>'+help+'</div>' : content
   replaceContent($("#content"),(inSettings ? settingsHeader() : "")+body)
   if (page==="mcp" && mcpView==="activity") mcpActivity.mount($("#mcp-activity"))
-  if (page === "monitor" || page === "backups") overviewTools.mount($("#"+(page==="monitor"?"monitor":"backup")+"-tools"),page)
-  if (page === "cluster") clusterTools.mount($("#cluster-tools"))
+  if (page === "servers") oneCServers.mount($("#servers-tools"))
+  if (page === "backups") overviewTools.mount($("#backup-tools"),page)
   if (page === "server") serverTools.mount($("#server-tools"))
   if (page === "bases") syncSelectVisibleBases()
   if (page === "nodes") nodeDirectory.render()
@@ -2172,9 +2171,16 @@ function renderBaseRows() {
 function navigate() {
   const previousPage=page
   if (previousPage==="mcp") mcpActivity.leave()
-  if (previousPage==="cluster") clusterTools.leave()
-  if (previousPage==="monitor" || previousPage==="backups") overviewTools.leave()
-  const [hash, query] = location.hash.slice(1).split("?",2)
+  if (previousPage==="servers") oneCServers.leave()
+  if (previousPage==="backups") overviewTools.leave()
+  let [hash, query] = location.hash.slice(1).split("?",2)
+  if (hash==="monitor" || hash==="cluster") {
+    const old=new URLSearchParams(query)
+    if (hash==="cluster") old.set("tab",old.has("session")?"session":"overview")
+    hash="servers"
+    query=old.toString()
+    history.replaceState(null,"","#servers"+(query?"?"+query:""))
+  }
   if (hash==="settings/nodes" || nodeId && hash==="nodes") return location.replace("/#nodes")
   page = Object.hasOwn(pages, hash) ? hash : "bases"
   if (!panelAccounts.visible(page)) { page="bases";location.replace("#bases");return }
@@ -2219,7 +2225,7 @@ function navigate() {
         '"' +
         (key === navPage ? ' aria-current="page"' : "") +
         ' title="'+esc(title)+'" aria-label="'+esc(title)+'">' +
-        ico(key) + "<span>"+esc(title)+"</span>" +
+        ico(key==="servers"?"cluster":key) + "<span>"+esc(title)+"</span>" +
         "</a>",
     )
     .join("")
@@ -2273,6 +2279,10 @@ window.addEventListener("beforeunload",event=>{
 })
 window.addEventListener("hashchange", event => {
   if (!discardSettings() || !serverTools.leave()) {history.replaceState(null,"",event.oldURL);return}
+  if(page==="servers" && modal.open){
+    if(!allowDiscardModal()){history.replaceState(null,"",event.oldURL);return}
+    modal.close()
+  }
   const focus = ["job-filter","job-base","package-product","package-grouped"].includes(document.activeElement.id) ? document.activeElement.id : ""
   navigate()
   const control=focus && document.getElementById(focus)

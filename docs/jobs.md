@@ -54,4 +54,4 @@
 
 ---
 
-[← Расписание](schedule.md) · [Все разделы](README.md) · [Серверы и кластеры 1С →](cluster.md)
+[← Расписание](schedule.md) · [Все разделы](README.md) · [Серверы 1С →](cluster.md)

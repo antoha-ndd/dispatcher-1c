@@ -1,6 +1,6 @@
 # Хранилища конфигураций 1С через MCP
 
-[Техническое руководство](README.md) · [Выдача токена](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/mcp.md) · [Аргументы и группы прав](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/tools.md) · 1.6.59
+[Техническое руководство](README.md) · [Выдача токена](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/mcp.md) · [Аргументы и группы прав](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/tools.md) · 1.6.60
 
 В карточке информационной базы настройте хранилище основной конфигурации и отдельные хранилища расширений. У каждого профиля свои адрес, пользователь и пароль. Инструменты получают сохранённые реквизиты по `base_id` и необязательному имени `extension`. Если имя указано, требуется профиль именно этого расширения. Передавать адрес или пароль через аргументы MCP нельзя.
 

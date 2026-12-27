@@ -376,11 +376,11 @@ def verify(root):
             lookup.fill("Несуществующее название")
             page.get_by_role("button",name="Сбросить фильтры").click()
             expect(lookup).to_be_focused()
-            assert page.locator("#nav a").count()==11
+            assert page.locator("#nav a").count()==10
             assert page.locator('#nav a[href="#backups"]').inner_text()=="Резервные копии"
-            assert page.locator('#nav a[href="#monitor"]').inner_text()=="Мониторинг 1С"
+            assert page.locator('#nav a[href="#servers"]').inner_text()=="Серверы 1С"
             assert page.locator('#nav a[href="#nodes"]').inner_text()=="Связи"
-            assert page.locator('#nav a[href="#cluster"]').inner_text()=="Кластеры 1С"
+            assert not page.locator('#nav a[href="#cluster"],#nav a[href="#monitor"]').count()
             assert page.locator('#nav a[href="#server"]').inner_text()=="Сервер"
             assert page.get_by_role("button",name="Создать копии",exact=True).count()==0
             archive_button=base_row.get_by_role("button",name="Создать копию",exact=True)

@@ -11,7 +11,7 @@
 | Точка входа, HTTP и очередь | [app.py](../webapp/app.py), [launch.py](../webapp/launch.py), [scheduler.py](../webapp/scheduler.py), [job_reports.py](../webapp/job_reports.py) |
 | Панель и вход | [index.html](../webapp/static/index.html), [login.html](../webapp/static/login.html), [accounts.py](../webapp/accounts.py) |
 | Конфигуратор, COM и правила обновления | [engine.py](../webapp/engine.py), [com_bridge.py](../webapp/com_bridge.py), [update_policy.py](../webapp/update_policy.py) |
-| Кластеры и дежурный экран | [cluster_monitor.py](../webapp/cluster_monitor.py), [cluster_watch.py](../webapp/cluster_watch.py), [rac_io.py](../webapp/rac_io.py) |
+| Серверы 1С и дежурный экран | [servers.js](../webapp/static/servers.js), [cluster_admin.py](../webapp/cluster_admin.py), [cluster_monitor.py](../webapp/cluster_monitor.py), [cluster_watch.py](../webapp/cluster_watch.py), [rac_io.py](../webapp/rac_io.py) |
 | Копии, СУБД и внешние хранилища | [backup_center.py](../webapp/backup_center.py), [native_backups.py](../webapp/native_backups.py), [archive_storage.py](../webapp/archive_storage.py) |
 | MCP, права инструментов и CLI | [mcp_server.py](../webapp/mcp_server.py), [mcp_groups.py](../webapp/mcp_groups.py), [mcp_access.py](../webapp/mcp_access.py), [cli.py](../webapp/cli.py) |
 | Связи и установка обновлений | [nodes.py](../webapp/nodes.py), [node_updates.py](../webapp/node_updates.py), [release_update.py](../webapp/release_update.py) |
@@ -42,6 +42,9 @@ $py = '.\.venv\Scripts\python.exe'
 & $py -m pip install playwright
 & $py -m playwright install chromium
 & $py -B webapp/test_overview_browser.py
+& $py -B webapp/test_cluster_browser.py
+& $py -B webapp/test_commands_browser.py
+& $py -B webapp/test_watch_browser.py
 ~~~
 
 Проверьте итоговое число тестов и строку `skipped`. Для остальных сценариев интерфейса запускайте файлы `webapp/test_*browser.py` по отдельности. Тесты, изменяющие базы и хранилища, запускайте только на стенде. Параметры дополнительных проверок задаются в окружении тестового процесса.
@@ -86,15 +89,15 @@ $buildArgs = @(
 
 ~~~powershell
 $py = '.\.venv\Scripts\python.exe'
-$zip = 'release\github-v1.6.59\Dispatcher1C-1.6.59-win-x64.zip'
+$zip = 'release\github-v1.6.60\Dispatcher1C-1.6.60-win-x64.zip'
 & $py -B webapp/test_distribution.py $zip
 if ($LASTEXITCODE -ne 0) { throw 'Проверка ZIP не прошла' }
 & $py -B webapp/test_fleet_distribution.py $zip
 ~~~
 
-### Объём проверки 1.6.59
+### Проверка раздела «Серверы 1С»
 
-При выпуске прошли 411 тестов Python. На переносимой сборке проверены HTTP, MCP, реальная 1С через COM и Конфигуратор, BSL и копии DT/ZIP. Проверены два изолированных профиля и переход с 1.6.56. Сценарии Chromium охватили 11 файлов проверок. В первом проходе сценарий сервера превысил время ожидания. Два повторных запуска на ZIP прошли.
+Проверьте переход от сводки к конкретному профилю, сохранение выбора на вкладках, поиск сеанса и команды администратора. Убедитесь, что в сводке отсутствуют команды изменения, а старые закладки открывают нужный сервер и вкладку. На узком экране проверьте список **Вкладка** и дежурный экран.
 
 Отдельно проверяйте конфигурацию целевой площадки, включая рабочую СУБД, права VSS, доступ через внешнюю сеть и автоматическое обновление службы по расписанию. Проверка ZIP не охватывает все эти условия. Для установленной службы пройдите [проверку файлов](service.md#verify) и [приёмку после обновления](release.md#установка-и-приёмка).
 

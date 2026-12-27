@@ -50,4 +50,4 @@
 
 ---
 
-[← Серверы и кластеры 1С](cluster.md) · [Все разделы](README.md) · [Сервер Windows →](windows.md)
+[← Серверы 1С](cluster.md) · [Все разделы](README.md) · [Сервер Windows →](windows.md)

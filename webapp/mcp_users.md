@@ -1,6 +1,6 @@
 # Управление пользователями информационной базы 1С
 
-[Техническое руководство](README.md) · [Выдача токена](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/mcp.md) · [Аргументы и группы прав](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/tools.md) · 1.6.59
+[Техническое руководство](README.md) · [Выдача токена](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/mcp.md) · [Аргументы и группы прав](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/tools.md) · 1.6.60
 
 Инструменты работают с учётными записями платформы через COM. Справочники прикладной конфигурации, группы доступа БСП, учётные записи Windows и уже открытые сеансы остаются без изменений. Если конфигурация синхронизирует права по своим правилам, проверьте результат после очередной синхронизации.
 

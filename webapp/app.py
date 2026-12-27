@@ -1425,7 +1425,7 @@ class Desk:
         if guard is None and url=="/api/backups/deadline":
             return backup_center.deadline(self,data)
         if guard is None and url=="/api/cluster/monitor":
-            return cluster_monitor.snapshot(self,data)
+            return cluster_monitor.snapshot(self,data,console=data.get("console") is True)
         if guard is None and url=="/api/cluster/watch":
             return self.watch.read(data)
         if guard is None and url=="/api/cluster/watch/windows":
@@ -4503,6 +4503,7 @@ class Handler(BaseHTTPRequestHandler):
             files["/commander.js"]=("commander.js","text/javascript")
             files["/overview.js"]=("overview.js","text/javascript")
             files["/dashboard.js"]=("dashboard.js","text/javascript")
+            files["/servers.js"]=("servers.js","text/javascript")
             files["/dashboard.css"]=("dashboard.css","text/css")
             files["/mcp-activity.js"]=("mcp-activity.js","text/javascript")
             files["/mcp-activity.css"]=("mcp-activity.css","text/css")

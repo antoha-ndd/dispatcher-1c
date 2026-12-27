@@ -1,7 +1,7 @@
 """Run explicitly with Playwright, against a temporary local registry."""
 if __name__=="__main__":
     from test_cluster_commands import ConsoleCommands
-    import app,threading,tempfile
+    import app,threading,tempfile,re
     from pathlib import Path
     from playwright.sync_api import sync_playwright,expect
     test=ConsoleCommands("test_storage")
@@ -30,8 +30,9 @@ if __name__=="__main__":
                 def click(action):
                     q('[data-rac="'+action+'"]').first.click()
                 def tab(name):
-                    q('.rac-tabs [data-key="'+name+'"]').click()
-                    q("#rac-list").wait_for()
+                    q('.server-tabs a[href*="tab='+name+'"]').click()
+                    expect(q('.server-tabs a[aria-current="page"]')).to_have_attribute("href",re.compile("tab="+name))
+                    expect(q("#rac-reload")).to_be_enabled()
                 def submit():
                     q("#rac-form [name=confirm]").check()
                     q("#rac-form [type=submit]").click()
@@ -42,8 +43,10 @@ if __name__=="__main__":
                     q("a.rac-link").first.click()
                     q(".rac-stats").wait_for()
                     def more(name):
+                        if not q("#rac-more").count(): tab("manage")
                         q("#rac-more").select_option(name)
-                        q("#rac-list").wait_for()
+                        expect(q("#rac-more")).to_have_value(name)
+                        expect(q("#rac-reload")).to_be_enabled()
                     def edit(cmd,params,phrase=None,idx=None):
                         if idx is not None:
                             link="[data-rac=menu]" if q("[data-rac=menu]").count() else "tr td:first-child [data-rac=detail]"
@@ -60,9 +63,11 @@ if __name__=="__main__":
                             q('#rac-form [name=phrase]').fill(phrase)
                         submit()
                         expect(q("#rac-status")).not_to_contain_text("Запрашиваю")
-                    tab("infobase")
+                    tab("bases")
                     edit("register",{"name":"Demo","db-server":"db","db-name":"sales"})
-                    edit("detach",{},"Demo",1)
+                    q('[data-ov="sort"][data-val="name"]').click()
+                    edit("detach",{},"Demo",0)
+                    expect(q(".ov-table")).to_contain_text("Trade")
                     more("profile")
                     click("child")
                     edit("add",{"alias":"Home","physicalPath":"D:\\test","allowedRead":"yes"})
