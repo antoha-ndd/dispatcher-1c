@@ -21,7 +21,7 @@ NOTICES = ("LICENSE.md", "THIRD_PARTY.md")
 RUNTIME_SHA256="90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
 RUNTIME_URL="https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip"
 WEBSOCKETS_WHEEL = "websockets-16.0-py3-none-any.whl"
-FILES=("cluster_watch.py","designer_metadata.py","designer_repository.py","designer_roles.py","code_rag.py","mcp_users.py",
+FILES=("debug_specs.py","debug_dap.py","debug_platform.py","mcp_debug.py","OnecDebugAdapter.exe","debug-notices.txt","cluster_watch.py","designer_metadata.py","designer_repository.py","designer_roles.py","code_rag.py","mcp_users.py",
        "designer_metadata.md","designer_repository.md","mcp_users.md","mcp_development.md",
        "ibcmd_export.py","backup_center.py","cluster_monitor.py","rac_io.py","cluster_admin.py","cluster_commands.py","file_operations.py","server_panel.py","server_windows.py","server_files.py","web_client.py","README.md","version.py","app.py","build_identity.py","operations.py","scheduler.py","restore_targets.py","engine.py","job_control.py","job_reports.py","work_cleanup.py","bsp_monitor.py","com_bridge.py","com_worker.ps1","mcp_server.py","mcp_data.py",
        "accounts.py","node_updates.py","nodes.py","node_rpc.py","mcp_access.py","mcp_groups.py","mcp_cluster.py","mcp_dispatcher.py","mcp_files.py","mcp_jobs.py","mcp_os.py","mcp_scripts.py","mcp_techlog.py","mcp_designer.py","designer_agent.py","designer_code.py","agent-requirements.txt","cloud.py","native_backups.py","legacy.py",
@@ -68,7 +68,7 @@ def source_identity(allow_dirty, *, installer=False):
 
     revision=git("rev-parse","HEAD")
     paths=["webapp/"+name for name in (*FILES,"DispatcherLauncher.cs","DispatcherUpdate.cs","build_release.py")]
-    paths.extend(("webapp/static", *NOTICES))
+    paths.extend(("webapp/static", "debug-adapter", "docs", *NOTICES))
     if installer:
         paths.extend("webapp/"+name for name in SETUP_FILES)
     dirty=bool(git("status","--porcelain","--untracked-files=all","--",*paths))
@@ -136,9 +136,21 @@ def build(runtime, rclone, dest, supplied_wheels=None, *, allow_dirty=False, wix
                 put(name, (ROOT.parent / name).read_bytes())
             for name in FILES:
                 data=(ROOT/name).read_bytes()
+                if name == "README.md":
+                    data = data.replace(b"](../docs/", b"](docs/")
                 if name.endswith(".cmd"):
                     data=data.replace(b"\r\n",b"\n").replace(b"\n",b"\r\n")
                 put(name,data)
+            docs = ROOT.parent / "docs"
+            for path in sorted([*docs.glob("*.md"), *docs.glob("*.png"), *docs.glob("images/*.png"),
+                                docs/"mcp-schemas.json"]):
+                data = path.read_bytes()
+                if path.suffix == ".md":
+                    data = data.replace(b"](../webapp/README.md", b"](../README.md")
+                    for folder in (b"webapp", b"debug-adapter"):
+                        data = data.replace(b"](../"+folder+b"/", b"](https://github.com/antoha-ndd/dispatcher-1c/blob/main/"+folder+b"/")
+                    data = data.replace(b"](Dispatcher1C-", b"](https://github.com/antoha-ndd/dispatcher-1c/blob/main/docs/Dispatcher1C-")
+                put("docs/"+path.relative_to(docs).as_posix(), data)
             for path in sorted((ROOT/"static").iterdir()):
                 if path.is_file():
                     put("static/"+path.name,path.read_bytes())

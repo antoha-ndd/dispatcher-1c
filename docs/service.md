@@ -43,7 +43,7 @@ $health.build.catalog_sha256
 
 ~~~powershell
 $ErrorActionPreference = 'Stop'
-$reference = 'D:\Check\Dispatcher1C-1.6.60'
+$reference = 'D:\Check\Dispatcher1C-1.6.61'
 $installed = 'C:\Program Files\Dispatcher1C'
 $manifest = Join-Path $reference 'release-manifest.json'
 $entries = (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).files
@@ -61,7 +61,7 @@ $localManifest = Join-Path $installed 'release-manifest.json'
 (Get-FileHash -LiteralPath $manifest).Hash -eq (Get-FileHash -LiteralPath $localManifest).Hash
 ~~~
 
-Для неизменённого 1.6.60 ожидаются ноль расхождений и `True` в последней строке. Проверка не выявляет лишние файлы. Если есть отличия, сохраните список, журнал Windows Installer и локальные доработки. Перед восстановлением комплекта [сохраните профиль](#profile). После перезапуска повторите обе проверки.
+Для неизменённого 1.6.61 ожидаются ноль расхождений и `True` в последней строке. Проверка не выявляет лишние файлы. Если есть отличия, сохраните список, журнал Windows Installer и локальные доработки. Перед восстановлением комплекта [сохраните профиль](#profile). После перезапуска повторите обе проверки.
 
 ## Настроить параллельность
 

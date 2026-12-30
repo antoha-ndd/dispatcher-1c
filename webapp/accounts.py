@@ -191,6 +191,8 @@ def peer_user(db, peer, grant, key, revision):
 def allowed(actor, method, path):
     if not actor:
         return False
+    if path == "/api/debug":
+        return actor["admin"] and not actor["peer"]
     if path.startswith("/api/auth/"):
         return not actor["peer"] and (path=="/api/auth/password" or actor["admin"])
     if path.startswith("/api/users"):

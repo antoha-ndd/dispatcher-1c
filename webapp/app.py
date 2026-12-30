@@ -40,6 +40,7 @@ import job_reports
 import mcp_access
 import code_rag
 import mcp_designer
+import mcp_debug
 import mcp_os
 import server_panel
 import mcp_techlog
@@ -324,6 +325,7 @@ class Desk:
             db.execute("UPDATE mcp_journal SET finished=?,status='interrupted' WHERE status='running'",
                        (mcp_access.timestamp(),))
             mcp_designer.prepare(db)
+            mcp_debug.prepare(db)
             code_rag.prepare(db)
             update_policy.prepare(db)
             config_repositories.prepare(db)
@@ -392,6 +394,7 @@ class Desk:
                     self.save_package(db,package,"scan")
                 db.execute("INSERT INTO settings VALUES ('initial_catalog','1')")
         self.designer=mcp_designer.DesignerTools(self)
+        self.debugger=mcp_debug.Debugger(self)
         self.rag_cleanup_at=0
         self.os_management=mcp_os.OSManager(self)
         self.server_panel=server_panel.Panel(self.root)
@@ -4018,7 +4021,7 @@ class Desk:
         day=current.date().isoformat()
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if self.stopping.is_set():
+            if self.stopping.is_set() or self.debugger.changing:
                 return None
             db.execute("DELETE FROM group_schedule_runs WHERE day<date(?,'-30 days')",(day,))
             self.queue_group_schedules(db,current)
@@ -4515,6 +4518,8 @@ class Handler(BaseHTTPRequestHandler):
             files["/xterm.js"]=("xterm.js","text/javascript")
             files["/addon-fit.js"]=("addon-fit.js","text/javascript")
             files["/xterm.css"]=("xterm.css","text/css")
+            files["/debug.js"]=("debug.js","text/javascript")
+            files["/debug.css"]=("debug.css","text/css")
             files["/admin.js"]=("admin.js","text/javascript")
             files["/workspace.js"]=("workspace.js","text/javascript")
             files["/workspace.css"]=("workspace.css","text/css")
@@ -4600,6 +4605,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer({"ok":True})
                 control.active_posts+=1
             try:
+                if path=="/api/debug":
+                    return self.answer(mcp_server.debug_panel(desk, self.actor, data))
                 if path.startswith("/api/users/") or path=="/api/auth/password":
                     return self.answer(desk.accounts.admin(self.actor,path.rsplit("/",1)[1],data))
                 if path.startswith("/api/nodes/") and not getattr(self,"node_id",None):
@@ -4726,6 +4733,7 @@ def main():
                 server.desk.nodes.close()
                 server.desk.delivery_stop.requested.set()
                 server.desk.wake.set()
+                server.desk.debugger.shutdown()
                 server.desk.designer.reap(shutdown=True)
                 for worker in workers:
                     worker.join()

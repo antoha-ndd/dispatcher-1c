@@ -24,7 +24,7 @@ const oneCServers=(()=>{
     const url=new URLSearchParams(location.hash.split("?")[1])
     const tabs={session:"Сеансы",process:"Процессы",bases:"Базы",licenses:"Лицензии",lock:"Блокировки",
       connection:"Соединения",overview:"Обзор",manage:"Администрирование",events:"Журнал команд",
-      ...(panelAccounts.can("windows")?{windows:"Службы Windows"}:{}),watch:"Дежурный экран"}
+      ...(panelAccounts.can("windows")?{windows:"Службы Windows"}:{}),...(state.user.admin&&!nodeId?{debug:"Отладка"}:{}),watch:"Дежурный экран"}
     const tab=Object.hasOwn(tabs,url.get("tab"))?url.get("tab"):"session"
     const view=tab==="manage"?(admin.includes(url.get("view"))?url.get("view"):"server"):tab
     const objects=tab==="lock" && url.get("view")==="objects"
@@ -33,7 +33,7 @@ const oneCServers=(()=>{
     let server=url.get("server")||""
     if(watch&&!server)server=clusterDashboard.preferred(profiles)
     const available=profiles.some(s=>s.id===server)
-    const single=!!server&&available&&!windows
+    const single=!!server&&available&&!windows&&tab!=="debug"
     const fleet=!nodeId&&panelAccounts.can("remote")&&url.get("fleet")==="1"
     const peer=fleet&&!server&&/^\/nodes\/[a-f0-9]{64}\|[a-f0-9]{32}$/.test(url.get("peer"))?url.get("peer"):""
     const versions=[...new Set((state.platforms||[]).map(p=>p.split(/[\\/]/).at(-3)).filter(Boolean))]
@@ -52,7 +52,7 @@ const oneCServers=(()=>{
     const link=(next,title,active,extra={})=>'<a href="'+esc(href(next,extra))+'" class="rac-tab'+
       (active?' active" aria-current="page':'')+'">'+esc(title)+'</a>'
     const setup=panelAccounts.can("settings")?'<a class="btn" href="#settings/servers">Настроить серверы</a>':""
-    const picker=windows?'<span class="sub">Компьютер Диспетчера</span>':
+    const picker=windows||tab==="debug"?'<span class="sub">Компьютер Диспетчера</span>':
       '<label>Сервер 1С<select id="rac-server">'+option("","Все серверы",server||peer)+
       (peer?'<option data-peer="1" value="'+esc(peer)+'" selected>Связанный сервер</option>':"")+
       (server&&!available?option(server,"Сервер недоступен",server):"")+
@@ -77,6 +77,7 @@ const oneCServers=(()=>{
       secondary+'</div><div id="server-pane"></div>'
     $("#server-tab",el).onchange=e=>location.assign(href(e.target.value))
     const pane=$("#server-pane",el)
+    if(tab==="debug")return debugTools.services(pane)
     const sub=view!==tab?{view}:objects?{view:"objects"}:{}
     const navigate=id=>{
       const next=!id&&(!list||watch)?"session":tab

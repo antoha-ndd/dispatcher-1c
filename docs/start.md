@@ -19,7 +19,7 @@
 
 ~~~powershell
 $ErrorActionPreference = 'Stop'
-$file = 'Dispatcher1C-1.6.60-win-x64-Setup.exe'
+$file = 'Dispatcher1C-1.6.61-win-x64-Setup.exe'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw).Trim() -split '\s+')[0]
 $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
 if ($expected -notmatch '^[a-f0-9]{64}$' -or $actual -ne $expected) {

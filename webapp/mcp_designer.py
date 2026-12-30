@@ -303,6 +303,8 @@ class DesignerTools:
             with self.desk.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 base = self.allowed_base(db, base_id, access)
+                if getattr(getattr(self.desk,"debugger",None),"changing",False):
+                    raise ValueError("Идёт изменение режима отладки службы 1С.")
                 if db.execute("SELECT 1 FROM jobs WHERE base_id=? AND status='running'",
                               (base_id,)).fetchone():
                     raise ValueError("Конфигуратор занят заданием Диспетчера.")

@@ -1,5 +1,7 @@
 # Сторонние компоненты
 
+В версии 1.6.61 добавлен OnecDebugAdapter.exe из [yellow-hammer/onec-debug-adapter](https://github.com/yellow-hammer/onec-debug-adapter/tree/216376bccc1f949d5b6d8eb968faf29aff5adfa3) на базе [akpaevj/onec-debug-adapter](https://github.com/akpaevj/onec-debug-adapter) под MIT. Изменения Диспетчера охватывают отбор пользователей, паузу, сопоставление потоков и отключение предметов. Зависимости включают .NET 10.0.16, RestSharp 114.1.0, Newtonsoft.Json 13.0.4 и Microsoft.VisualStudio.Shared.VSCodeDebugProtocol 18.0.10427.1. Уведомления приведены в debug-notices.txt. Для использования библиотеки DAP необходимо принять [условия Microsoft](https://go.microsoft.com/fwlink/?linkid=832965).
+
 [Лицензия Диспетчера](LICENSE.md) относится к собственным материалам проекта. Каждый сторонний компонент сохраняет свои условия использования и уведомления. Ниже приведён состав поставки Windows x64 **1.6.59**, проверенный по [архиву выпуска](https://github.com/antoha-ndd/dispatcher-1c/releases/tag/v1.6.59). Пути отсчитываются от папки с `Dispatcher1C.exe`.
 
 ## Среда, транспорт и терминал

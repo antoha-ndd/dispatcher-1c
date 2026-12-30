@@ -3,12 +3,14 @@ function adminLinks(base) {
   if (!panelAccounts.can("cluster")) return ""
   if (!["file","server"].includes(base.kind)) return ""
   return '<div class="actions admin-links">'+Object.entries({
+    ...(state.user.admin && !nodeId ? {debug:"Отладка"} : {}),
     extensions:"Расширения ИБ", jobs:"Задания 1С", events:"Журнал регистрации",
     ...(base.kind==="server" ? {sessions:"Сеансы и блокировки"} : {})
   }).map(([section,label])=>`<button type="button" class="btn" data-admin="${section}" data-base="${esc(base.id)}">${label}</button>`).join("")+'</div>'
 }
 
 function adminPanel(base, section) {
+  if (section==="debug") return debugTools.open(base)
   const title={extensions:"Расширения ИБ",jobs:"Задания 1С",events:"Журнал регистрации",sessions:"Сеансы и блокировки"}
   const button=(label,action,id="",variant="")=>`<button type="button" class="btn ${variant}" data-admin-action="${action}" data-key="${esc(id)}">${esc(label)}</button>`
   const submit=label=>`<button type="submit" class="btn primary">${label}</button>`

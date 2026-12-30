@@ -2,6 +2,7 @@
 from copy import deepcopy
 
 from mcp_access import Denied
+import debug_specs
 
 
 def group(scope, key, title, read="", write=""):
@@ -9,6 +10,7 @@ def group(scope, key, title, read="", write=""):
 
 
 GROUPS = [
+    *(group(*row) for row in debug_specs.groups()),
     group("bases", "cards", "Карточки баз", "list_infobases list_managed_infobases preview_infobase_unregistration",
           "edit_registered_infobase"),
     group("bases", "data", "Данные и документы", "query_infobase",

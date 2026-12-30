@@ -19,6 +19,7 @@ import mcp_cluster
 import mcp_data
 import mcp_users
 import mcp_designer
+import mcp_debug
 import mcp_dispatcher
 import mcp_files
 import mcp_jobs
@@ -147,6 +148,10 @@ TOOLS = {
 }
 
 
+for name, (_, title, fields, required, write) in mcp_debug.SPECS.items():
+    TOOLS[name] = tool(name, title, fields, required)
+    TOOLS[name]["annotations"].update(readOnlyHint=not write, destructiveHint=write)
+
 TOOLS["write_catalog_item"]["annotations"].update(readOnlyHint=False, destructiveHint=True)
 for name, (description, properties, required) in mcp_data.SPECS.items():
     TOOLS[name] = tool(name, description, dict(base_id=BASE_ID, **properties, confirm=mcp_dispatcher.CONFIRM),
@@ -198,6 +203,8 @@ BASIC_RIGHTS = {
 def base_kinds(name):
     if name in mcp_cluster.RIGHTS or name == mcp_jobs.RUN:
         return ("server",)
+    if name in mcp_debug.SPECS and mcp_debug.SPECS[name][0] != "admin":
+        return ("server","file")
     if name in mcp_designer.TOOLS or name in BASIC_RIGHTS:
         return ("server","file")
     return ()
@@ -215,6 +222,9 @@ def _catalog(*, include_super_only):
     base_groups.update(dict.fromkeys(mcp_users.SPECS, "users"))
     base_groups[mcp_jobs.EVENT_LOG] = "event_log"
     return [
+        *[dict(name=name, group="debug_" + group, description=title,
+               **(dict(group_required=True) if group=="admin" else dict(base_rights=[[mcp_access.CONFIG_READ]])))
+          for name,(group,title,*_) in mcp_debug.SPECS.items()],
         *[dict(name=name, group="registry", description=TOOLS[name]["description"],
                base_rights=[[]] if name == "list_infobases" else None)
           for name in ("list_infobases", mcp_access.REGISTRY_TOOL)],
@@ -240,7 +250,7 @@ def _catalog(*, include_super_only):
 
 
 def explicit_tool(name):
-    return (name in mcp_os.v8.SPECS or name in mcp_users.SPECS or name in mcp_designer.GROUPS
+    return (name in mcp_debug.SPECS or name in mcp_os.v8.SPECS or name in mcp_users.SPECS or name in mcp_designer.GROUPS
             or name in mcp_data.SPECS or name in mcp_dispatcher.TOOLS or name in mcp_scripts.SPECS or name in mcp_jobs.SPECS
             or name in mcp_techlog.SPECS or name in mcp_cluster.SPECS or name == mcp_os.PROGRAM_START)
 
@@ -258,6 +268,9 @@ def available_tool(access, name, policy, *, by_base=False):
     if kinds and "base_kinds" in access and not access.get("super_access"):
         access = dict(access, grants={k:v for k,v in access["grants"].items()
                                       if access["base_kinds"].get(k) in kinds})
+    if name in mcp_debug.SPECS:
+        return (mcp_groups.common_allowed(access, name) if not kinds else access.get("super_access")
+                or bool(access.get("permissions") and access["grants"]))
     if name in mcp_techlog.SPECS or name in mcp_cluster.GLOBAL_TOOLS:
         return mcp_groups.common_allowed(access, name)
     if dispatcher:
@@ -389,6 +402,8 @@ def catalog_options(arguments):
 
 
 def call_tool(desk, access, name, arguments):
+    if name in mcp_debug.SPECS:
+        return desk.debugger.call(access, name, arguments)
     if name in mcp_techlog.SPECS:
         if not mcp_groups.common_allowed(access, name):
             raise mcp_access.Denied("Для технологического журнала требуется право группы или супер-токен.")
@@ -586,7 +601,7 @@ def invoke_tool(desk, access, params, version, modern, *, client=("", "")):
         identifier = args.get("scheduled_job_id", args.get("background_job_id"))
         if isinstance(identifier, str) and re.fullmatch(r"[a-fA-F0-9-]{36}", identifier):
             target = identifier
-    if known and name in mcp_techlog.SPECS and isinstance(args, dict):
+    if known and (name in mcp_techlog.SPECS or name in mcp_debug.SPECS) and isinstance(args, dict):
         identifier = args.get("session_id")
         if isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{32}", identifier):
             target = identifier
@@ -870,3 +885,53 @@ def handle_file(handler,control,access,identifier,query):
         if event is not None:
             with desk.db() as db:
                 mcp_access.finish_event(db,event,status)
+
+
+def debug_panel(desk, actor, data):
+    if not actor["admin"] or actor["peer"]:
+        raise ValueError("Доступно только локальному администратору.")
+    name, args = data.get("name"), data.get("arguments", {})
+    if not isinstance(name, str) or not isinstance(args, dict):
+        raise ValueError("Проверьте команду.")
+    bid = args.get("base_id", "")
+    scope = mcp_designer.PanelOperation(id="web", owner="Веб · " + actor["id"],
+        digest="web-" + actor["id"], revision=actor.get("revision"), grants={}, tools=[name], connection=data.get("connection"), legacy=None)
+    if name == "debug_services":
+        with desk.debugger.lock, desk.db() as db:
+            labels = dict(db.execute("SELECT id,name FROM bases"))
+            sessions = [dict(base=labels.get(s.bid), host=s.host, port=s.port, stopped=len(s.dap.paused()))
+                        for s in desk.debugger.active.values()]
+        return dict(items=mcp_cluster.agent_services(), sessions=sessions)
+    if name in ("debug_profile","debug_save"):
+        if not isinstance(bid,str) or not re.fullmatch("[a-f0-9]{32}",bid):
+            raise ValueError("Выберите базу.")
+        with desk.db() as db:
+            row = db.execute("SELECT * FROM bases WHERE id=? AND kind IN ('file','server') AND id NOT IN "
+                             "(SELECT id FROM archived_bases)",(bid,)).fetchone()
+        if not row or scope["connection"] != row["connection"]:
+            raise ValueError("Обновите карточку базы.")
+        if name == "debug_profile":
+            return desk.debugger.profile(row)
+        if args.get("confirm") is not True or not isinstance(args.get("settings"), dict):
+            raise ValueError("Подтвердите настройки.")
+        with desk.db() as db:
+            event = mcp_access.start_event(db,scope,name,bid)
+        state = "error"
+        try:
+            result = desk.debugger.profile(row, args["settings"])
+            state = "success"
+            return result
+        finally:
+            with desk.db() as db:
+                mcp_access.finish_event(db,event,state)
+    if name not in mcp_debug.SPECS:
+        raise ValueError("Неизвестная команда отладки.")
+    if isinstance(bid,str) and bid:
+        scope["grants"][bid] = [mcp_access.CONFIG_READ]
+    # Avoid filling the action journal with periodic read-only refreshes of the dialog.
+    if name == "debug_status":
+        return desk.debugger.call(scope, name, args)
+    result = invoke_tool(desk,scope,dict(name=name, arguments=args), MODERN, True)
+    if "structuredContent" not in result:
+        raise ValueError(result["content"][0]["text"])
+    return result["structuredContent"]

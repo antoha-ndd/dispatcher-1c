@@ -260,6 +260,1271 @@
     }
   },
   {
+    "name": "debug_status",
+    "description": "Состояние отладки и собственный сеанс.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_diagnose",
+    "description": "Проверить платформу, адаптер и доступность сервера отладки.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_start",
+    "description": "Проверить и выгрузить конфигурацию, открыть отладчик тестовой базы.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_stop",
+    "description": "Продолжить выполнение и закрыть отладчик.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_targets",
+    "description": "Получить предметы отладки и подключённые потоки.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_attach",
+    "description": "Подключить выбранный предмет.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "target_id",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_detach",
+    "description": "Возобновить и отключить предмет.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "target_id",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_auto_attach",
+    "description": "Подключать новые предметы выбранных типов. Пустой список отключает.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400,
+            "enum": [
+              "Client",
+              "ManagedClient",
+              "WebClient",
+              "ComConnector",
+              "Server",
+              "ServerEmulation",
+              "WebService",
+              "HttpService",
+              "OData",
+              "Job",
+              "JobFileMode"
+            ]
+          },
+          "maxItems": 11
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "types",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_client",
+    "description": "Открыть тонкий клиент на рабочем столе с разрешённым параметром запуска.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_breakpoint_set",
+    "description": "Установить точку. Для условия требуется также debug_evaluate.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "condition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "path",
+        "line",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_breakpoint_list",
+    "description": "Список своих точек без текста условий.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_breakpoint_remove",
+    "description": "Удалить точку по модулю и строке.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "path",
+        "line",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_breakpoint_clear",
+    "description": "Удалить свои точки во всех модулях.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_break_on_error",
+    "description": "Останавливаться при ошибке с необязательным фильтром текста.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "enabled",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_wait",
+    "description": "Ждать остановки до 25 секунд.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 25
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_pause",
+    "description": "Остановиться на следующем операторе сеанса отладки.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_continue",
+    "description": "Продолжить. При нескольких остановках укажите thread_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_step_into",
+    "description": "Шаг с заходом. При нескольких остановках укажите thread_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_step_over",
+    "description": "Шаг с обходом. При нескольких остановках укажите thread_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_step_out",
+    "description": "Выйти из процедуры. При нескольких остановках укажите thread_id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_stack",
+    "description": "Получить стек вызовов.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_variables",
+    "description": "Локальные переменные кадра.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "frame_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_expand",
+    "description": "Раскрыть свойства по variablesReference.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "reference",
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_evaluate",
+    "description": "Вычислить выражение в кадре. Возможны изменения данных.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "frame_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "expression": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "expression",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_set_variable",
+    "description": "Присвоить переменной результат выражения. Требуется также debug_evaluate.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "reference",
+        "name",
+        "value",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_modules",
+    "description": "Модули текущей выгрузки.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "search": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_source",
+    "description": "Исходный код вокруг строки или выбранного кадра.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "frame_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_snapshot",
+    "description": "Получить и сохранить снимок остановки до конца сеанса.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "thread_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "frame_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "snapshot_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        }
+      },
+      "required": [
+        "base_id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_scenario",
+    "description": "Запустить клиент, дождаться точки, сравнить переменную и продолжить. Требуется debug_inspect.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "wait_only": {
+          "type": "boolean",
+          "description": "Ожидать внешний запуск вместо открытия тонкого клиента."
+        },
+        "variable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "expected": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 25
+        },
+        "base_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "pattern": "[a-f0-9]{32}"
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "path",
+        "line",
+        "variable",
+        "expected",
+        "base_id",
+        "session_id",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_server_status",
+    "description": "Режим отладки локальной службы агента.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
+      },
+      "required": [
+        "service"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "debug_server_mode",
+    "description": "Изменить HTTP-отладку с перезапуском всей службы.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "restart": {
+          "type": "boolean",
+          "const": true
+        },
+        "confirm": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "service",
+        "enabled",
+        "restart",
+        "confirm"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "write_infobase_object",
     "description": "Создать или изменить объект 1С по UUID. Запись без проведения. Указанные табличные части заменяются целиком, остальные сохраняются. Поля см. describe_infobase.",
     "inputSchema": {
